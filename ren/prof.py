@@ -12,11 +12,6 @@ from typing import Any, Generator
 from ren.context import PROFILE, NVTX
 
 
-def profiling_enabled() -> bool:
-    """Return True when profiling is enabled via the PROFILE context var."""
-    return bool(PROFILE.value)
-
-
 def _nvtx():
     try:
         return import_module("nvtx")
@@ -58,15 +53,21 @@ class ProfilePointEvent(ProfileEvent):
 cpu_events: list[ProfileEvent] = []
 
 
-@contextlib.contextmanager
-def trace(name: str, device: str = "REN", **args) -> Generator[ProfileRangeEvent | None, None, None]:
-    """
-    Record a timed span if profiling is enabled. When disabled, this is a no-op.
+# Reuse one context manager for every disabled trace in the execution loop.
+_NO_TRACE: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
 
-    If NVTX=1, also emits NVTX markers for nsys/Nsight visualization.
-    """
+
+def trace(name: str, device: str = "REN", **args) -> contextlib.AbstractContextManager[ProfileRangeEvent | None]:
+    """PROFILE records a timed span in Ren. NVTX emits a range for Nsight. Either flag can be used on its own."""
+    if PROFILE or NVTX:
+        return _trace(name, device, args)
+    return _NO_TRACE
+
+
+@contextlib.contextmanager
+def _trace(name: str, device: str, args: dict[str, Any]) -> Generator[ProfileRangeEvent | None, None, None]:
     ev = None
-    if profiling_enabled():
+    if PROFILE:
         ev = ProfileRangeEvent(device=device, name=name, st=_perf_counter_us(), args=args)
 
     with _nvtx_ctx(name):
@@ -79,12 +80,11 @@ def trace(name: str, device: str = "REN", **args) -> Generator[ProfileRangeEvent
 
 
 def profile_marker(name: str, device: str = "REN", arg: dict[str, Any] | None = None) -> None:
-    """Emit a point-in-time marker when profiling is enabled."""
+    """Emit a point-in-time marker to each enabled profiler."""
     if NVTX:
         _nvtx().mark(name)
-    if not profiling_enabled():
-        return
-    cpu_events.append(ProfilePointEvent(device=device, name=name, arg=arg or {}))
+    if PROFILE:
+        cpu_events.append(ProfilePointEvent(device=device, name=name, arg=arg or {}))
 
 
 def clear_events() -> None:
@@ -189,7 +189,6 @@ atexit.register(finalize_profile)
 __all__ = [
     "trace",
     "profile_marker",
-    "profiling_enabled",
     "clear_events",
     "print_summary",
     "ProfileEvent",

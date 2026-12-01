@@ -8,6 +8,5 @@ from .prof import (
     clear_events as clear_events,
     print_summary as print_summary,
     export_chrome_trace as export_chrome_trace,
-    profiling_enabled as profiling_enabled,
 )
 from . import random as random
