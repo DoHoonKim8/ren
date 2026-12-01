@@ -239,9 +239,10 @@ __device__ __forceinline__ void ren_ntt_radix8(T (&local)[8], const T *roots,
 // N=65536 forward phase 0: view each prime's coefficients as 128 rows
 // by 512 columns, src[512*row+column]. Each block tiles 64 bytes per row:
 // 16 uint32 or 8 uint64 columns, with eight register values per thread. The seven stages are
-// grouped 3+3+1; uint32 uses a warp shuffle for the second exchange.
+// grouped 3+3+1; the first exchange goes through shared memory and the second,
+// which stays within a warp, uses warp shuffles.
 // Shared layout is [row][column]. A thread overwrites only addresses it has
-// finished reading, with a barrier before each change of ownership.
+// finished reading, with a barrier before the change of ownership.
 // grid=(512/Columns,1,K), block=(16*Columns,1), shared=8192 bytes. The global layout, canonical
 // Montgomery residues, and in-place/out-of-place ABI match the merge kernel.
 template <typename T, bool Lazy = false>
@@ -283,27 +284,18 @@ __global__ void ren_ntt_forward_radix8_phase0(
   for (int j = 0; j < 8; ++j)
     local[j] = phase0_shared[(middle + 2 * j) * Columns + c];
   ren_ntt_radix8<T, Lazy>(local, roots, 8 + row_thread / 2, q, pinv);
-  if constexpr (sizeof(T) == 4) {
-    const bool odd = row_thread & 1;
-    T pairs[8];
+  const bool odd = row_thread & 1;
+  T pairs[8];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const T peer = __shfl_xor_sync(0xffffffff, odd ? local[j] : local[j + 4], Columns);
-      pairs[2 * j] = odd ? peer : local[j];
-      pairs[2 * j + 1] = odd ? local[j + 4] : peer;
-    }
-#pragma unroll
-    for (int j = 0; j < 8; ++j)
-      local[j] = pairs[j];
-  } else {
-#pragma unroll
-    for (int j = 0; j < 8; ++j)
-      phase0_shared[(middle + 2 * j) * Columns + c] = local[j];
-    __syncthreads();
-#pragma unroll
-    for (int j = 0; j < 8; ++j)
-      local[j] = phase0_shared[(8 * row_thread + j) * Columns + c];
+  for (int j = 0; j < 4; ++j) {
+    const T peer =
+        __shfl_xor_sync(0xffffffff, odd ? local[j] : local[j + 4], Columns);
+    pairs[2 * j] = odd ? peer : local[j];
+    pairs[2 * j + 1] = odd ? local[j + 4] : peer;
   }
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    local[j] = pairs[j];
   T w[4];
   ren_ntt_load4(roots + 64 + 4 * row_thread, w[0], w[1], w[2], w[3]);
 #pragma unroll
@@ -666,7 +658,8 @@ __global__ void ren_ntt_inverse_radix8_phase1(
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const T even_value = local[2 * j], odd_value = local[2 * j + 1];
-    const T peer = __shfl_xor_sync(0xffffffff, odd ? even_value : odd_value, Columns);
+    const T peer =
+        __shfl_xor_sync(0xffffffff, odd ? even_value : odd_value, Columns);
     halves[j] = odd ? peer : even_value;
     halves[j + 4] = odd ? odd_value : peer;
   }
