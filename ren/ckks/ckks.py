@@ -1,7 +1,8 @@
 import math
 import operator
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections import deque
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from functools import cache, reduce
 from operator import add
@@ -558,6 +559,32 @@ def _switch_secret(
     return ks_ct + ct.replace(a=Poly.zero(ct.ring))
 
 
+def _shortest_rotation_path(known: Collection[int], targets: set[int], base_elts: Sequence[int], modulus: int) -> list[tuple[int, int, int]]:
+    """Find a shortest path from a known Galois element to an unreached target.
+
+    Each edge is (source, base, destination). Return an empty list if no such path exists.
+    """
+    parents: dict[int, tuple[int, int] | None] = dict.fromkeys(known)
+    queue = deque(known)
+    while queue:
+        source = queue.popleft()
+        for base in base_elts:
+            dest = source * base % modulus
+            if dest in parents:
+                continue
+            parents[dest] = (source, base)
+            if dest in targets:
+                path = []
+                while (edge := parents[dest]) is not None:
+                    parent, base_elt = edge
+                    path.append((parent, base_elt, dest))
+                    dest = parent
+                path.reverse()
+                return path
+            queue.append(dest)
+    return []
+
+
 @dataclass(slots=True, frozen=True)
 class Ciphertext(SlotArithmetic[Plaintext | Scalar], RLWECiphertext):
     """Encrypted CKKS value backed by two polynomial components.
@@ -763,104 +790,6 @@ class Ciphertext(SlotArithmetic[Plaintext | Scalar], RLWECiphertext):
         combined = _switch_secret(self, gk, hoisted=hoisted)
         return combined.map_polys(lambda poly: poly.automorphism(galois_elt))
 
-    def _rotate_by_slot_counts(self, slot_counts: list[int], max_ks: int | None = None) -> list[Ciphertext]:
-        """
-        Rotate by multiple slot counts efficiently by reusing intermediate rotations.
-
-        Uses BFS to find the minimum number of base rotations needed to reach each
-        target from the set of already-computed rotations. Intermediate rotations
-        are added to the reachable set to potentially help reach other targets.
-        """
-        ctx = context()
-
-        n = self.ring.n
-        half_n = n // 2
-        galois_modulus = 2 * n
-        base_galois_elts = list(ctx.keyset._rotation_galois_elts_at(self.level))
-
-        normalized_slot_counts = [slot_count % half_n for slot_count in slot_counts]
-        galois_elts_by_slot_count = {slot_count: steps_to_galois_elt(slot_count, n) for slot_count in normalized_slot_counts}
-        targets = set(galois_elts_by_slot_count.values())
-        targets.discard(1)
-
-        total_rotations = 0
-
-        rotated_ciphertexts: dict[int, Ciphertext] = {1: self}
-
-        # Hoist phase: any target we hold a *direct* key for is reached in one hop,
-        # so all such targets share a single decompose+mod-raise of `self.a`.
-        # Reaching each target is bit-identical to the BFS path; we just skip the
-        # repeated base conversion.
-        # Hoisted results seed `rotated_ciphertexts`, so the BFS below can also
-        # compose from them when reaching the non-direct targets.
-        hoistable = targets & set(base_galois_elts)
-        if len(hoistable) >= 2:
-            hoisted = _decompose_and_modraise(self.a, ctx.keyset.get_galois_key(next(iter(hoistable))))
-            for galois_elt in hoistable:
-                rotated_ciphertexts[galois_elt] = self._rotate_by_galois_elt(galois_elt, hoisted=hoisted)
-                total_rotations += 1
-            targets -= hoistable
-
-        while targets:
-            # BFS to find the closest target from any reachable state
-            # visited[g] = (source_g, path) where path is a list of Galois elements to apply
-            visited: dict[int, tuple[int, list[int]]] = {}
-            for galois_elt in rotated_ciphertexts:
-                visited[galois_elt] = (galois_elt, [])
-
-            queue = list(rotated_ciphertexts.keys())
-            found_target: int | None = None
-            found_source: int | None = None
-            found_path: list[int] | None = None
-
-            while queue and found_target is None:
-                next_queue: list[int] = []
-                for current_galois_elt in queue:
-                    source, path = visited[current_galois_elt]
-                    for base_galois_elt in base_galois_elts:
-                        new_galois_elt = (current_galois_elt * base_galois_elt) % galois_modulus
-                        if new_galois_elt not in visited:
-                            new_path = path + [base_galois_elt]
-                            visited[new_galois_elt] = (source, new_path)
-                            if new_galois_elt in targets:
-                                found_target = new_galois_elt
-                                found_source = source
-                                found_path = new_path
-                                break
-                            next_queue.append(new_galois_elt)
-                    if found_target is not None:
-                        break
-                queue = next_queue
-
-            if found_target is None:
-                raise RuntimeError(f"Could not reach slot rotations {slot_counts} with Galois keys {base_galois_elts}")
-
-            assert found_source is not None and found_path is not None
-
-            current_ct = rotated_ciphertexts[found_source]
-            current_galois_elt = found_source
-            for base_galois_elt in found_path:
-                next_ct = current_ct._rotate_by_galois_elt(base_galois_elt)
-                total_rotations += 1
-
-                current_galois_elt = (current_galois_elt * base_galois_elt) % galois_modulus
-                current_ct = next_ct
-
-                if current_galois_elt not in rotated_ciphertexts:
-                    rotated_ciphertexts[current_galois_elt] = current_ct
-
-            targets.remove(found_target)
-
-        if max_ks is not None and total_rotations > max_ks:
-            raise RuntimeError(f"Total rotations ({total_rotations}) exceeded max_ks ({max_ks}) when rotating by {slot_counts}")
-
-        if self._values is not None:
-            for slot_count, galois_elt in galois_elts_by_slot_count.items():
-                ct = rotated_ciphertexts[galois_elt]
-                rotated_ciphertexts[galois_elt] = ct.replace(_values=self._map_values(lambda values: np.roll(values, -slot_count)))
-
-        return [rotated_ciphertexts[galois_elts_by_slot_count[slot_count]] for slot_count in normalized_slot_counts]
-
     @overload
     def rotate(self, step: int, *, max_ks: int | None = None) -> Ciphertext: ...
 
@@ -874,11 +803,41 @@ class Ciphertext(SlotArithmetic[Plaintext | Scalar], RLWECiphertext):
 
         Positive steps rotate left; negative steps rotate right.
         For each step, a value at slot i moves to slot (i - step) % slot_count.
+        For a list of steps, return the rotations in the requested order and reuse intermediate ciphertexts where possible.
         """
+        offsets = [step] if isinstance(step, int) else step
+        keyset = context().keyset
+        n = self.ring.n
+        base_elts = list(keyset._rotation_galois_elts_at(self.level))
+        elts = [steps_to_galois_elt(offset % (n // 2), n) for offset in offsets]
+        targets = set(elts)
+        targets.discard(1)
+
+        rotated: dict[int, Ciphertext] = {1: self}
+        direct = targets & set(base_elts)
+        # Direct keys with the same P basis and digit layout use identical mod-raised digits of self.a.
+        hoisted = _decompose_and_modraise(self.a, keyset.get_galois_key(next(iter(direct)))) if len(direct) > 1 else None
+        for elt in direct:
+            rotated[elt] = self._rotate_by_galois_elt(elt, hoisted=hoisted)
+
+        while not targets <= rotated.keys():
+            path = _shortest_rotation_path(rotated, targets, base_elts, 2 * n)
+            if not path:
+                raise RuntimeError(f"Could not reach slot rotations {offsets} with Galois keys {base_elts}")
+            for source, base, dest in path:
+                rotated[dest] = rotated[source]._rotate_by_galois_elt(base)
+
+        total_rotations = len(rotated) - 1
+        if max_ks is not None and total_rotations > max_ks:
+            raise RuntimeError(f"Total rotations ({total_rotations}) exceeded max_ks ({max_ks}) when rotating by {offsets}")
+
+        if self._values is not None:
+            for elt, offset in dict(zip(elts, offsets)).items():
+                rotated[elt] = rotated[elt].replace(_values=self._map_values(lambda values: np.roll(values, -offset)))
+
         if isinstance(step, int):
-            return self._rotate_by_slot_counts([step], max_ks=max_ks)[0]
-        else:
-            return self._rotate_by_slot_counts(step, max_ks=max_ks)
+            return rotated[elts[0]]
+        return [rotated[elt] for elt in elts]
 
     @count_calls
     def conjugate(self) -> Ciphertext:
