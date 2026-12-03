@@ -2,7 +2,6 @@ from collections import defaultdict
 
 from ren.dtype import dtypes
 from ren.buffer import Buffer, BufferSpec
-from ren.engine.realize import buffer_binding
 from ren.ir import Op
 from ren.ir.node import Node
 from ren.engine.tlsf import TLSFAllocator, round_up
@@ -25,9 +24,7 @@ def plan_memory(linear: Node, noopt_buffers: set[Buffer] | None = None) -> dict[
 
     def binding_storage(node: Node) -> Buffer | None:
         if node not in storage:
-            base = buffer_binding(node)
-            while base.op is Op.BUFFER_VIEW:
-                base = base.src[0]
+            base = node.storage_base
             assert base.op in {Op.BUFFER, Op.PARAM}
             storage[node] = base.buffer if base.op is Op.BUFFER else None
         return storage[node]

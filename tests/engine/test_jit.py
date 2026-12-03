@@ -835,38 +835,18 @@ def test_jit_constant_input_poly_value_change_recaptures():
 
 
 def test_jit_capture_replans_intermediate_buffers(monkeypatch: pytest.MonkeyPatch):
-    """
-    Regression test: capture-time replanning should find optimizable intermediates.
-
-    If capture stores live runtime buffers directly, all candidates appear allocated
-    and the planner returns an empty assignment map.
-    """
+    """Capture must bind its planned arena buffers to the calls saved for replay."""
     ring = large_prime_ring(256)
     jit_module = importlib.import_module("ren.engine.jit")
+    plan_memory = jit_module.plan_memory
+    planned: set[Buffer] = set()
 
-    planner_results: list[int] = []
-    real_planner = jit_module.plan_memory
-    from ren.engine.realize import buffer_binding, rewrite_buffers
-
-    rewrites, normalized = [], []
-
-    def tracking_planner(linear, noopt_buffers=None):
-        assigned = real_planner(linear, noopt_buffers)
-        planner_results.append(len(assigned))
+    def track_plan(linear, noopt_buffers):
+        assigned = plan_memory(linear, noopt_buffers)
+        planned.update(assigned.values())
         return assigned
 
-    monkeypatch.setattr(jit_module, "plan_memory", tracking_planner)
-
-    def tracking_rewrite(*args):
-        rewrites.append(None)
-        return rewrite_buffers(*args)
-
-    def tracking_binding(node):
-        normalized.append(node)
-        return buffer_binding(node)
-
-    monkeypatch.setattr(jit_module, "rewrite_buffers", tracking_rewrite)
-    monkeypatch.setattr(importlib.import_module("ren.engine.schedule"), "buffer_binding", tracking_binding)
+    monkeypatch.setattr(jit_module, "plan_memory", track_plan)
 
     @ren.jit
     def chained_views(x: Poly) -> Poly:
@@ -876,13 +856,11 @@ def test_jit_capture_replans_intermediate_buffers(monkeypatch: pytest.MonkeyPatc
         return y
 
     x = Poly([1] * ring.n, ring).realize()
-    normalized.clear()
-    _ = chained_views(x)
+    chained_views(x)
 
-    assert planner_results, "capture-time replanning was not invoked"
-    assert planner_results[-1] > 0, "expected capture-time memory planner to remap at least one intermediate buffer"
-    assert len(rewrites) == 1
-    assert normalized and len(normalized) == len(set(normalized))
+    (plan,) = chained_views._plans.values()
+    bound = {arg.buffer for unit in plan.units for arg in unit.call.inputs if arg.op is Op.BUFFER}
+    assert planned and planned <= bound
 
 
 @pytest.mark.parametrize("realize", [ren.realize, Poly.realize], ids=["function", "method"])

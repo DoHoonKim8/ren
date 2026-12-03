@@ -568,6 +568,23 @@ class Node(ScalarMixin, metaclass=CacheMeta):
             return self.src[0].base
         return self
 
+    @property
+    def buffer_binding(self) -> Node:
+        """Strip scheduling wrappers while preserving buffer views."""
+        if self.op in GroupOp.Metadata:
+            return self.src[0].buffer_binding
+        if self.op is Op.BUFFER_VIEW and (source := self.src[0].buffer_binding) is not self.src[0]:
+            return self.replace(src=(source,))
+        return self
+
+    @property
+    def storage_base(self) -> Node:
+        """Follow views and scheduling wrappers to the underlying BUFFER, ALLOC, or PARAM."""
+        node = self
+        while node.op in GroupOp.Metadata or node.op is Op.BUFFER_VIEW:
+            node = node.src[0]
+        return node
+
     @recursive_property
     def const_val(self) -> int | None:
         if self.op is Op.CONST:

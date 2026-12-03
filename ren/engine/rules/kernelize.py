@@ -1,13 +1,13 @@
-from collections.abc import Callable
-
+from ren.context import DEBUG
 from ren.kernel import KernelInfo
 from ren.engine.pattern import Gate, RuleSet, pat, rewrite, rules
 from ren.ir import GroupOp, Op
 from ren.ir.node import Node
 from ren.dtype import dtypes
 
-from .indexing import is_conversion_store_value
-from .lowering import lower_ops
+from .indexing import indexify, is_conversion_store_value
+from .lowering import lower_ops, strip_ring
+from .ring_lowering import analyze_ring_lowering, lower_ring
 
 
 def add_buffer(bindings: dict[Node, tuple[Node, Node]], dep: Node) -> Node:
@@ -51,7 +51,7 @@ def _parameterize(bindings: dict[Node, tuple[Node, Node]]) -> RuleSet:
     ])
 
 
-def kernelize(prepare_kernel: Callable[[Node], Node], reuse_outputs: RuleSet) -> RuleSet:
+def kernelize(reuse_outputs: RuleSet) -> RuleSet:
     """Turn each top-level STORE into a compute or copy CALL, with the output buffer in slot 0."""
 
     def split_store(store: Node) -> Node | None:
@@ -76,9 +76,25 @@ def kernelize(prepare_kernel: Callable[[Node], Node], reuse_outputs: RuleSet) ->
         elif stored.op is Op.COPY:
             lowered = stored
         else:
-            body = Node(Op.SINK, dtypes.void, src=(lowered,), arg=KernelInfo(device=store.device, ring=ring, domain=domain))
-            lowered = prepare_kernel(body)
+            lowered = Node(Op.SINK, dtypes.void, src=(lowered,), arg=KernelInfo(device=store.device, ring=ring, domain=domain))
 
         return lowered.call(*(dep for _, dep in bindings.values()))
 
     return rules([(pat.store(Op.STORE), split_store)])
+
+
+def prepare_kernel(body: Node) -> Node | None:
+    """Lower ring operations and index a kernel's buffer accesses before dot fusion."""
+    if body.op is Op.LINEAR:
+        return body  # Nested function calls already have scheduled kernels.
+    if body.op is not Op.SINK or not isinstance(body.arg, KernelInfo):
+        return None
+    if DEBUG:
+        for n in body.toposort():
+            assert n.op not in GroupOp.Lowered, f"{n.op} should not exist after lower_ops"
+    # Analyze polynomial bounds before expanding constants and indexing views.
+    analysis = analyze_ring_lowering(body)
+    body = rewrite(body, lower_ring(analysis), bottom_up=True, name="lower_ring")
+    body = rewrite(body, indexify, name="indexify")
+    # Quotient views need the ring to compute their offsets in indexify.
+    return rewrite(body, strip_ring, name="strip_ring")

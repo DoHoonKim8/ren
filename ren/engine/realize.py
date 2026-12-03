@@ -53,19 +53,9 @@ def rewrite_buffers(root: Node, replace_buffer: Callable[[Node, Buffer], Node | 
     )
 
 
-def buffer_binding(node: Node) -> Node:
-    """Collapse scheduling wrappers into a self-contained buffer binding."""
-    if node.op in {Op.AS_RING, Op.AFTER}:
-        return buffer_binding(node.src[0])
-    if node.op is Op.BUFFER_VIEW:
-        source = buffer_binding(node.src[0])
-        return node if source is node.src[0] else node.replace(src=(source,))
-    return node
-
-
 def unwrap_view(node: Node) -> tuple[Node, int, int]:
     """Return base storage, size, and element offset, validating each view."""
-    node = buffer_binding(node)
+    node = node.base
     if node.op is Op.BUFFER_VIEW:
         base, parent_size, parent_offset = unwrap_view(node.src[0])
         size, offset = node.arg

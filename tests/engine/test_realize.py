@@ -9,7 +9,7 @@ import pytest
 from ren.backends.python import PythonBackend
 from ren.buffer import Buffer, BufferSpec
 from ren.dtype import DType, dtypes, to_np_dtype
-from ren.engine.realize import buffer_binding, resolve_buffer
+from ren.engine.realize import resolve_buffer
 from ren.ir import Node, Op
 from ren.kernel import KernelInfo
 from ren.ring import RingSpec
@@ -142,8 +142,12 @@ def test_view_binding_releases_producer_inputs():
     source_ref = weakref.ref(source.buffer)
     target, operand = Node.param(0, output), Node.param(1, source)
     producer = Node(Op.CALL, src=(Node.sink(target.store(operand)), output, source))
-    binding = buffer_binding(_view(output.after(producer), 8, 3))
-    del source, producer
+    wrapped = output.after(producer)
+    view = _view(wrapped, 8, 3)
+    binding = view.buffer_binding
+    assert output.buffer_binding is wrapped.buffer_binding is output
+    assert binding.op is Op.BUFFER_VIEW and binding.src[0] is output
+    del view, wrapped, source, producer
     gc.collect()
 
     assert source_ref() is None

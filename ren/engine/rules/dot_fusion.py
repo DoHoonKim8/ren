@@ -4,9 +4,8 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator
 from functools import cache
 
-from ren.context import DOT_TILE
 from ren.dtype import dtypes
-from ren.engine.pattern import RuleSet, pat, rules
+from ren.engine.pattern import pat, rewrite, rules
 from ren.ir import Op
 from ren.ir.node import Node
 from ren.ring import Domain
@@ -114,11 +113,15 @@ def _merge(tile: list[Node]) -> Node:
     return tile[0].src[0].replace(src=tuple(stores)).call(*(dep for _, dep in bindings.values()))
 
 
-def dot_fusion(root: Node) -> RuleSet | None:
+def fuse_dots(root: Node, tile_size: int) -> Node:
     """Replace every CALL in a dot tile with the same fused CALL before buffer binding."""
-    if (tile_size := DOT_TILE.value) <= 1:
-        return None
+    if tile_size <= 1:
+        return root
     replacements = {}
     for tile in _dot_tiles(root, tile_size):
         replacements.update(dict.fromkeys(tile, _merge(tile)))
-    return rules([(pat.n(Op.CALL), lambda n: replacements.get(n))]) if replacements else None
+    if not replacements:
+        return root
+    # Replace before descending so dependencies introduced by a merged kernel are visited too.
+    fusion = rules([(pat.n(Op.CALL), lambda n: replacements.get(n))])
+    return rewrite(root, fusion, bottom_up=True, name="dot_fusion")

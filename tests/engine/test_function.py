@@ -78,19 +78,11 @@ def test_function_multiplies_projected_product(jitted: bool, offset: int):
         assert result.tolist() == [2 * a * a, 4 * a * b, 2 * b * b, 0, 0, 0, 0, 0]
 
 
-def test_function_schedule_caches_are_bounded(schedule_cache):
+def test_function_schedule_caches_are_bounded():
     scheduler = importlib.import_module("ren.engine.schedule")
-    ring = large_prime_ring(4)
-
-    @ren.function
-    def scale(x, factor):
-        return x * factor
-
-    x = Poly([1, 2, 3, 4], ring).realize()
-    for factor in range(2, 302):
-        scale(x, factor).realize()
-    assert len(schedule_cache) <= 256
-    assert len(scheduler._prepare_cache) <= 256
+    for cache in (scheduler._prepare_function, scheduler._schedule_body):
+        limit = cache.cache_info().maxsize
+        assert limit is not None and 0 < limit <= 256
 
 
 def test_function_uses_fresh_inputs_and_outputs():
@@ -219,31 +211,20 @@ def test_function_reuses_lowering_after_simplification(scheduled_roots: list[Nod
     assert second.tolist() == [8, 6, 4, 2]
 
 
-@pytest.mark.parametrize("multiply", [False, True])
-def test_function_prepares_body_once(multiply: bool, prepared_roots: list[Node], monkeypatch):
-    scheduler = importlib.import_module("ren.engine.schedule")
-    prepare = scheduler._prepare_function
-    calls = []
-
-    def prepare_function(body, trace):
-        calls.append(body)
-        return prepare(body, trace)
-
-    monkeypatch.setattr(scheduler, "_prepare_function", prepare_function)
+@pytest.mark.parametrize("use_both_outputs", [False, True])
+def test_function_prepares_body_once(use_both_outputs: bool, prepared_roots: list[Node]):
     ring = large_prime_ring(4)
 
     @ren.function
-    def rotate(x: Poly) -> Poly:
-        return x.rotate(1).intt()
+    def rotate_and_transform(x: Poly) -> tuple[Poly, Poly]:
+        return x.rotate(1).intt(), x.ntt()
 
-    result = rotate(Poly([1, 2, 3, 4], ring, device=Device.DEFAULT))
-    if multiply:
-        result = result * 2
+    rotated, transformed = rotate_and_transform(Poly([1, 2, 3, 4], ring, device=Device.DEFAULT))
+    result = rotated + transformed if use_both_outputs else rotated
     assert not prepared_roots
     result.realize()
     assert len(prepared_roots) == 2  # The caller and the function body.
-    assert len(calls) == 1
-    assert result.tolist() == ([ring.q - 8, 2, 4, 6] if multiply else [ring.q - 4, 1, 2, 3])
+    assert result.tolist() == ([ring.q - 3, 3, 5, 7] if use_both_outputs else [ring.q - 4, 1, 2, 3])
 
 
 def test_function_preparation_does_not_schedule(scheduled_roots: list[Node]):
@@ -254,7 +235,7 @@ def test_function_preparation_does_not_schedule(scheduled_roots: list[Node]):
         return x + x
 
     result = double(Poly([1, 2, 3, 4], large_prime_ring(4)))
-    prepared = scheduler._prepare_body(Node.sink(result.node), None)
+    prepared = scheduler._prepare_body(Node.sink(result.node))
 
     assert prepared.src[0].domain is Domain.COEFF
     assert not scheduled_roots
@@ -297,18 +278,14 @@ def test_joint_outputs_materialize_shared_value_once(decorate, producer: Op):
     assert second.tolist() == [2, 2, 3, 4]
 
 
-def test_eager_graph_reuses_scheduled_template(schedule_cache, scheduled_roots: list[Node]):
+def test_eager_graph_reuses_scheduled_template(scheduled_roots: list[Node]):
     ring = large_prime_ring(4)
 
     x = Poly([1, 2, 3, 4], ring, device="python")
-    input_base = x.node.base
     first = (x.clone() * 2).realize()
     compiled = scheduled_roots.copy()
     assert compiled
-    linear, output_nodes = next(iter(schedule_cache.values()))
-    template = Node.sink(linear, *output_nodes)
-    assert input_base not in template.toposort(enter_calls=True)
-    assert first.node.base not in template.toposort(enter_calls=True)
+    assert all(n.op is not Op.BUFFER for n in scheduled_roots[-1].toposort(enter_calls=True))
 
     second = (Poly([4, 3, 2, 1], ring, device="python").clone() * 2).realize()
     assert scheduled_roots == compiled

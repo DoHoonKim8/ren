@@ -1,5 +1,4 @@
 import importlib
-from collections import OrderedDict
 
 import pytest
 
@@ -7,12 +6,14 @@ from ren.ir import Node
 
 
 @pytest.fixture
-def schedule_cache(monkeypatch: pytest.MonkeyPatch) -> OrderedDict[tuple[Node, int], tuple[Node, tuple[Node, ...]]]:
+def schedule_cache():
     scheduler = importlib.import_module("ren.engine.schedule")
-    monkeypatch.setattr(scheduler, "_prepare_cache", OrderedDict())
-    cache = OrderedDict()
-    monkeypatch.setattr(scheduler, "_schedule_cache", cache)
-    return cache
+    caches = scheduler._prepare_function, scheduler._schedule_body
+    for cache in caches:
+        cache.cache_clear()
+    yield
+    for cache in caches:
+        cache.cache_clear()
 
 
 @pytest.fixture
@@ -21,9 +22,9 @@ def prepared_roots(monkeypatch: pytest.MonkeyPatch, schedule_cache) -> list[Node
     roots: list[Node] = []
     prepare = scheduler._prepare_body
 
-    def record(root: Node, trace):
+    def record(root: Node):
         roots.append(root)
-        return prepare(root, trace)
+        return prepare(root)
 
     monkeypatch.setattr(scheduler, "_prepare_body", record)
     return roots
@@ -33,11 +34,12 @@ def prepared_roots(monkeypatch: pytest.MonkeyPatch, schedule_cache) -> list[Node
 def scheduled_roots(monkeypatch: pytest.MonkeyPatch, schedule_cache) -> list[Node]:
     scheduler = importlib.import_module("ren.engine.schedule")
     roots: list[Node] = []
-    bufferize_plan = scheduler.rules.bufferize_plan
+    fuse_dots = scheduler.rules.fuse_dots
 
-    def record(root: Node):
-        roots.append(root)
-        return bufferize_plan(root)
+    def record(root: Node, tile_size: int):
+        result = fuse_dots(root, tile_size)
+        roots.append(result)
+        return result
 
-    monkeypatch.setattr(scheduler.rules, "bufferize_plan", record)
+    monkeypatch.setattr(scheduler.rules, "fuse_dots", record)
     return roots

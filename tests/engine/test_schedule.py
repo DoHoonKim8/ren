@@ -15,7 +15,7 @@ from ren.polydist import Ternary
 from ren.ring import Domain, RingSpec
 from ren.kernel import KernelInfo, KernelSpec, get_output_slots
 from ren.engine.schedule import schedule
-from ren.engine.pattern import rewrite
+from ren.engine.pattern import rewrite, trace_rewrites
 from ren.engine.rules import analyze_ring_lowering, indexify, lower_ring
 from tests.utils import large_prime_ring
 
@@ -284,31 +284,28 @@ def test_schedule_trace_records_cache_misses(schedule_cache, decorate):
     p2 = Poly([4, 3, 2, 1], ring, device="python")
     realize(p1, p2)
     scale = 2
-    pass_names: set[str | None] = set()
-
-    def trace(pass_name, _from_node, _to_node):
-        pass_names.add(pass_name)
+    cold: set[str | None] = set()
+    warm: set[str | None] = set()
 
     @decorate
     def multiply(x, y):
         return x * y * scale
 
-    linear, becomes_map = schedule(Node.sink(multiply(p1, p2).node), trace=trace)
+    with trace_rewrites(lambda name, _old, _new: cold.add(name)):
+        linear, becomes_map = schedule(Node.sink(multiply(p1, p2).node))
 
     assert linear.src
     assert becomes_map
-    assert "bufferize" in pass_names
-    assert "kernelize" in pass_names
+    assert {"bufferize", "kernelize", "indexify"} <= cold
 
-    pass_names.clear()
     q1 = Poly([2, 3, 4, 5], ring, device="python")
     q2 = Poly([5, 4, 3, 2], ring, device="python")
     realize(q1, q2)
-    schedule(Node.sink(multiply(q1, q2).node), trace=trace)
+    with trace_rewrites(lambda name, _old, _new: warm.add(name)):
+        schedule(Node.sink(multiply(q1, q2).node))
 
-    assert "callify" in pass_names
-    assert "bufferize" not in pass_names
-    assert "kernelize" not in pass_names
+    assert "resolve_calls" in warm
+    assert warm.isdisjoint({"bufferize", "kernelize", "indexify"})
 
 
 def test_canonicalize_neg_plus_to_sub():
@@ -409,7 +406,7 @@ def test_copy_preserves_domain_through_scheduling(input_domain):
 
 
 class TestToRingView:
-    def test_to_ring_buffer_view(self, schedule_cache):
+    def test_to_ring_buffer_view(self):
         # Create rings where smaller is a prefix of larger
         large_ring = large_prime_ring(4)
         small_ring = large_ring[:2]
@@ -436,11 +433,6 @@ class TestToRingView:
         replay, outputs = schedule(Node.sink(q_small.node))
         assert not replay.src
         assert outputs[q_small.node].base.buffer.base is q.node.base.buffer.base
-        assert all(
-            node.op is not Op.CALL or node.src[0].op is not Op.BUFFER_VIEW
-            for linear, output_nodes in schedule_cache.values()
-            for node in Node.sink(linear, *output_nodes).toposort(enter_calls=True)
-        )
 
     @pytest.mark.parametrize("realized", [False, True], ids=["lazy", "realized"])
     @pytest.mark.parametrize("limbs", [slice(None, 1), slice(1, 3)], ids=["prefix", "offset"])

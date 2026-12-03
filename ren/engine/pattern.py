@@ -1,5 +1,7 @@
 import itertools
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, fields
 from functools import lru_cache, partial
 from typing import Any
@@ -349,15 +351,26 @@ def rules(values: Sequence[tuple[Pat, RuleAction]]) -> RuleSet:
     return RuleSet(Rule(pat, action) for pat, action in values)
 
 
+TraceCallback = Callable[[str | None, Node, Node], None]
+_active_trace: ContextVar[TraceCallback | None] = ContextVar("ren_rewrite_trace", default=None)
+
+
+@contextmanager
+def trace_rewrites(callback: TraceCallback) -> Generator[None]:
+    """Report (pass name, old node, new node) for replacements made within this scope."""
+    with _active_trace.set(callback):
+        yield
+
+
 def rewrite(
     root: Node,
     ruleset: RuleSet,
     *,
     bottom_up: bool = False,
     enter_calls: bool = False,
-    trace: Callable[[str | None, Node, Node], None] | None = None,
     name: str | None = None,
 ) -> Node:
+    trace = _active_trace.get()
     index, actions = ruleset._compiled()
     results: dict[Node, Node] = {}
     bottom_up_cache: dict[Node, Node | Gate | None] = {}
@@ -449,4 +462,4 @@ def rewrite(
     return results[root]
 
 
-__all__ = ["Gate", "Pat", "Rule", "RuleSet", "pat", "rewrite", "rules"]
+__all__ = ["Gate", "Pat", "Rule", "RuleSet", "TraceCallback", "pat", "rewrite", "rules", "trace_rewrites"]

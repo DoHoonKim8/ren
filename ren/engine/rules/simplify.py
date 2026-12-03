@@ -201,3 +201,5 @@ ring = rules([
         lambda outer, inner: inner.replace(arg=(inner.arg * outer.arg) % (2 * inner.ring.n)),
     ),
 ])
+
+simplify_graph = algebraic + ring + const + copy

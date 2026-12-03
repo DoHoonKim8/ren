@@ -153,7 +153,7 @@ def test_store_converts_value_to_target_domain(target_domain: Domain):
     target = Node.new_buffer("python", size=4, dtype=dtypes.uint64).as_ring(ring, target_domain)
     value = Node.new_buffer("python", size=4, dtype=dtypes.uint64).as_ring(ring, value_domain)
 
-    store = rewrite(target.store(value), rules.inject_domains)
+    store = rewrite(target.store(value), rules.domain.inject)
 
     assert store.src[0] is target
     assert store.src[1].op is (Op.NTT if target_domain is Domain.NTT else Op.INTT)
@@ -169,7 +169,7 @@ def test_after_dependencies_do_not_change_value_metadata():
 
     assert after.ring == ring
     assert after.domain is Domain.COEFF
-    assert rewrite(after, rules.inject_domains) is after
+    assert rewrite(after, rules.domain.inject) is after
 
 
 @pytest.mark.parametrize("input_domain", [Domain.COEFF, Domain.NTT])

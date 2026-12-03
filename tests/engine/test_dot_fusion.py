@@ -8,8 +8,7 @@ from ren.poly import Poly, realize
 from ren.backends.cuda.renderer import CUDARenderer, KernelSpec
 from ren.context import Context
 from ren.dtype import dtypes
-from ren.engine.pattern import rewrite
-from ren.engine.rules.dot_fusion import dot_fusion, dot_steps
+from ren.engine.rules.dot_fusion import dot_steps, fuse_dots
 from ren.engine.codegen import lower_kernel
 from ren.backends.cuda import SUPPORTED_DTYPES
 from ren.engine.schedule import schedule
@@ -70,8 +69,7 @@ def test_dot_fusion_requires_compatible_indices(offsets, target_offset, fused, s
     body = Node.sink(target.index(idx + target_offset if target_offset else idx).store(value)).replace(arg=KernelInfo("cuda:0", ring, Domain.NTT))
     root = Node.sink(*(body.call(output, *inputs) for output in outputs))
 
-    with Context(DOT_TILE=8):
-        assert (dot_fusion(root) is not None) is fused
+    assert (fuse_dots(root, 8) is not root) is fused
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
@@ -168,8 +166,7 @@ def test_dot_fusion_recognizes_repeated_body_once(monkeypatch):
         return original(self, node)
 
     monkeypatch.setattr(type(fusion_module._operands), "match", bounded)
-    with Context(DOT_TILE=8):
-        assert dot_fusion(root) is not None
+    assert fuse_dots(root, 8) is not root
 
 
 def test_dot_steps_visits_shared_dag_once(monkeypatch):
@@ -271,7 +268,7 @@ def test_dot_fusion_projects_all_digit_segments(dtype, nested):
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 @pytest.mark.parametrize("views", [False, True])
 @pytest.mark.parametrize("boundary", [None, "bufferize", "contiguous"])
-def test_dot_fusion_keeps_outputs_and_dependencies(dtype, views, boundary, schedule_cache):
+def test_dot_fusion_keeps_outputs_and_dependencies(dtype, views, boundary, scheduled_roots):
     ring = large_prime_ring(128, dtype)[:3]
 
     def fresh():
@@ -287,26 +284,19 @@ def test_dot_fusion_keeps_outputs_and_dependencies(dtype, views, boundary, sched
     left, right = (getattr(n, boundary)() if boundary else n for n in (outputs[0], outputs[-1]))
     downstream = left * fresh() + right * fresh()
     root = Node.sink(*outputs, downstream)
-    rewrites = []
-    with Context(DOT_TILE=4):
-        fused_root, _ = schedule(root, trace=lambda name, before, after: rewrites.append((name, before, after)))
-    fused_root = next(after for name, _, after in reversed(rewrites) if name == "dot_fusion")
-    # Fusion operates on abstract storage; concrete buffers are bound afterward.
-    assert all(n.op is not Op.BUFFER for n in fused_root.toposort(enter_calls=True))
-    graph_tiles = [n for n in fused_root.toposort() if n.op is Op.CALL and n.src[0].op is Op.SINK and len(n.src[0].src) > 1]
-    assert len(graph_tiles) == 1 and len(graph_tiles[0].src[0].src) == 4
-    assert all(n.ring is None for n in graph_tiles[0].src[0].toposort())
-    assert any(name == "dot_fusion" and before.op is Op.CALL for name, before, after in rewrites)
-    with Context(DOT_TILE=0):
-        plain, _ = schedule(root)
     with Context(DOT_TILE=4):
         tiled, becomes = schedule(root)
+    fused_root = scheduled_roots[-1]
+    # Fusion operates on abstract storage; concrete buffers are bound afterward.
+    assert all(n.op is not Op.BUFFER for n in fused_root.toposort(enter_calls=True))
+    with Context(DOT_TILE=0):
+        plain, _ = schedule(root)
     multi = [call for call in tiled.src if len(get_output_slots(call.src[0])) > 1]
     assert len(multi) == 1 and len(get_output_slots(multi[0].src[0])) == 4
     assert len(tiled.src) == len(plain.src) - 3
     assert {multi[0].src[i + 1].base for i in get_output_slots(multi[0].src[0])} == {becomes[n].base for n in outputs}
     assert tiled.src.index(multi[0]) < len(tiled.src) - 1
-    assert all(n.op is not Op.AS_RING for n in multi[0].src[0].toposort())
+    assert all(n.ring is None for n in multi[0].src[0].toposort())
 
 
 def test_dot_fusion_keeps_all_dependencies_of_shared_input():
@@ -327,12 +317,8 @@ def test_dot_fusion_keeps_all_dependencies_of_shared_input():
     marked = [k.replace(src=(k.src[0], *(x.base.after(marker) if s.base is x.base else s for s in k.src[1:]))) for k, marker in zip(kernels, markers)]
     root = root.substitute(dict(zip(kernels, marked)))
     for tile_size in (0, 1):
-        with Context(DOT_TILE=tile_size):
-            assert dot_fusion(root) is None
-    with Context(DOT_TILE=8):
-        fusion = dot_fusion(root)
-        assert fusion is not None
-        fused = rewrite(root, fusion, bottom_up=True)
+        assert fuse_dots(root, tile_size) is root
+    fused = fuse_dots(root, 8)
     order = list(fused.toposort())
     tiles = [n for n in order if n.op is Op.CALL and len(n.src[0].src) > 1]
     assert len(tiles) == 1

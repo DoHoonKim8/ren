@@ -1,5 +1,4 @@
 import importlib
-from collections import OrderedDict
 from dataclasses import replace
 from math import prod
 
@@ -563,8 +562,8 @@ def test_high_precision_bootstrap_jit_replays_meta_bootstrap_calls(monkeypatch: 
     assert params.boot_params is not None
     iterations = len(params.boot_params.bounds(0))
     assert iterations > 1
-    monkeypatch.setattr(scheduler, "_prepare_cache", OrderedDict())
-    monkeypatch.setattr(scheduler, "_schedule_cache", OrderedDict())
+    scheduler._prepare_function.cache_clear()
+    scheduler._schedule_body.cache_clear()
     bufferize_plan = scheduler.rules.bufferize_plan
     outer_calls = outer_compilations = 0
 

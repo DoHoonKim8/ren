@@ -1,4 +1,5 @@
 from ren.engine.pattern import pat, rules
+from ren.engine.rules.simplify import const
 from ren.ir import Op
 from ren.ir.node import Node
 from ren.ir.op import GroupOp
@@ -63,10 +64,7 @@ def _input_domain(n: Node) -> Domain | None:
         return Domain.COEFF
     if n.op is Op.TO_RING:
         src_ring = n.src[0].ring
-        if src_ring is not None and not n.arg.ring.is_quotient_of(src_ring):
-            return Domain.COEFF
-    if n.op not in GroupOp.ALU:
-        return None
+        return Domain.COEFF if src_ring is not None and not n.arg.ring.is_quotient_of(src_ring) else None
 
     domains = (source.domain for source in n.src if source.domain is not None)
     first = next(domains, None)
@@ -98,4 +96,4 @@ def _inject_domain(n: Node) -> Node | None:
 #
 #   RESCALE(x:NTT)
 #     -> RESCALE(INTT(x))             (selected implementation uses coefficients)
-inject = rules([(pat.n(), _inject_domain)])
+inject = simplify + const + rules([(pat.n(GroupOp.ALU | {Op.STORE, Op.ROTATE, Op.RESCALE, Op.FROM_RNS, Op.TO_RING}), _inject_domain)])

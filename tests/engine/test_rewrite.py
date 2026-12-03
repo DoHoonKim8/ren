@@ -4,7 +4,7 @@ import operator
 
 import pytest
 
-from ren.engine.pattern import Gate, pat, rewrite, rules
+from ren.engine.pattern import Gate, pat, rewrite, rules, trace_rewrites
 from ren.engine.rules import algebraic, domain, fold, ring as ring_rules
 from ren.ir import Op
 from ren.ir.node import Node, ToRnsArg, from_rns_limb_count
@@ -138,26 +138,21 @@ def test_outer_and_name_bind_wrapper_and_base():
     assert matcher.match(mul) == (mul, mul)
 
 
-def test_rewrite_trace_receives_optional_name():
+def test_trace_rewrites_scopes_nested_callbacks():
     x = _dummy()
-    expr = Node(Op.ADD, dtype=dtypes.uint64, src=(x, Node.const(0)))
-    seen: list[tuple[str | None, Node, Node]] = []
+    expr = x + 0
+    simplify = rules([(pat.x + 0, lambda x: x)])
+    outer, inner = [], []
+    with trace_rewrites(lambda *event: outer.append(event)):
+        rewrite(expr, simplify, name="first")
+        with pytest.raises(ValueError, match="stop"), trace_rewrites(lambda *event: inner.append(event)):
+            rewrite(expr, simplify)
+            raise ValueError("stop")
+        rewrite(expr, simplify, name="last")
+    rewrite(expr, simplify, name="outside")
 
-    out = rewrite(expr, rules([(pat.x + 0, lambda x: x)]), name="simplify", trace=lambda name, old, new: seen.append((name, old, new)))
-
-    assert out is x
-    assert ("simplify", expr, x) in seen
-
-
-def test_rewrite_trace_allows_unnamed_rewrites():
-    x = _dummy()
-    expr = Node(Op.ADD, dtype=dtypes.uint64, src=(x, Node.const(0)))
-    seen: list[tuple[str | None, Node, Node]] = []
-
-    out = rewrite(expr, rules([(pat.x + 0, lambda x: x)]), trace=lambda name, old, new: seen.append((name, old, new)))
-
-    assert out is x
-    assert (None, expr, x) in seen
+    assert outer == [("first", expr, x), ("last", expr, x)]
+    assert inner == [(None, expr, x)]
 
 
 def test_rewrite_processes_shared_dependency_once():
@@ -480,7 +475,7 @@ class TestDomainTransforms:
         x = _dummy()
         intt_x = Node(Op.INTT, dtype=dtypes.uint64, src=(x,))
         ntt_intt = Node(Op.NTT, dtype=dtypes.uint64, src=(intt_x,))
-        out = rewrite(ntt_intt, domain)
+        out = rewrite(ntt_intt, domain.simplify)
         assert out is x
 
     def test_intt_ntt_cancel(self):
@@ -488,7 +483,7 @@ class TestDomainTransforms:
         x = _dummy()
         ntt_x = Node(Op.NTT, dtype=dtypes.uint64, src=(x,))
         intt_ntt = Node(Op.INTT, dtype=dtypes.uint64, src=(ntt_x,))
-        out = rewrite(intt_ntt, domain)
+        out = rewrite(intt_ntt, domain.simplify)
         assert out is x
 
     @pytest.mark.parametrize("op", [Op.NTT, Op.INTT])
@@ -496,7 +491,7 @@ class TestDomainTransforms:
         converted = Node(op, dtype=dtypes.uint64, src=(_dummy(),))
         repeated = Node(op, dtype=dtypes.uint64, src=(converted,))
 
-        assert rewrite(repeated, domain) is converted
+        assert rewrite(repeated, domain.simplify) is converted
 
 
 class TestRnsTransforms:
@@ -543,7 +538,7 @@ class TestRuleIsolation:
         # Domain rules shouldn't affect algebraic expressions
         x = _dummy()
         expr = Node(Op.ADD, dtype=dtypes.uint64, src=(x, Node.const(0)))
-        out = rewrite(expr, domain)
+        out = rewrite(expr, domain.simplify)
         assert out.op is Op.ADD  # Should be unchanged
 
 
@@ -709,7 +704,6 @@ class TestCanonicalization:
 
     def test_commutative_dedup(self):
         """a + b and b + a should become the same node after canonicalization."""
-        Node._cache.clear()
         a, b = _dummy(), _dummy()
 
         c = a + b
