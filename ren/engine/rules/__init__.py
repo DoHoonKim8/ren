@@ -8,7 +8,7 @@ from .modular import lower_modular
 from .ring_lowering import RingLoweringAnalysis, analyze_ring_lowering, lower_ring
 from .kernelize import kernelize, prepare_kernel
 from .dot_fusion import fuse_dots
-from .callify import prepare_calls, resolve_calls, schedule_calls
+from .callify import capture, number_allocs, instantiate, resolve_calls
 
 
 __all__ = [
@@ -33,8 +33,9 @@ __all__ = [
     "kernelize",
     "prepare_kernel",
     "fuse_dots",
-    "prepare_calls",
     "resolve_calls",
-    "schedule_calls",
+    "capture",
+    "number_allocs",
+    "instantiate",
     "RingLoweringAnalysis",
 ]

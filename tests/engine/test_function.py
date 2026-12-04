@@ -80,7 +80,7 @@ def test_function_multiplies_projected_product(jitted: bool, offset: int):
 
 def test_function_schedule_caches_are_bounded():
     scheduler = importlib.import_module("ren.engine.schedule")
-    for cache in (scheduler._prepare_function, scheduler._schedule_body):
+    for cache in (scheduler._schedule_function, scheduler._schedule_body):
         limit = cache.cache_info().maxsize
         assert limit is not None and 0 < limit <= 256
 
@@ -227,18 +227,30 @@ def test_function_prepares_body_once(use_both_outputs: bool, prepared_roots: lis
     assert result.tolist() == ([ring.q - 3, 3, 5, 7] if use_both_outputs else [ring.q - 4, 1, 2, 3])
 
 
-def test_function_preparation_does_not_schedule(scheduled_roots: list[Node]):
-    scheduler = importlib.import_module("ren.engine.schedule")
+def test_nested_schedule_lookup_uses_input_domain_and_rebinds_captures(schedule_cache):
+    schedule_function = importlib.import_module("ren.engine.schedule")._schedule_function
+    ring = large_prime_ring(4)
 
     @ren.function
-    def double(x: Poly) -> Poly:
-        return x + x
+    def inner(x: Poly) -> Poly:
+        return x.ntt() + bias
 
-    result = double(Poly([1, 2, 3, 4], large_prime_ring(4)))
-    prepared = scheduler._prepare_body(Node.sink(result.node))
+    @ren.function
+    def outer(x: Poly) -> Poly:
+        return inner(x)
 
-    assert prepared.src[0].domain is Domain.COEFF
-    assert not scheduled_roots
+    for i, domain in enumerate((Domain.COEFF, Domain.NTT, Domain.COEFF, Domain.NTT), 1):
+        x = Poly([i, 2, 3, 4], ring).realize()
+        if domain is Domain.NTT:
+            x = x.ntt().realize()
+        bias = Poly([5 * i, 0, 0, 0], ring).ntt().realize()
+        before = schedule_function.cache_info()
+        result = outer(x).realize()
+        assert result.domain is Domain.NTT
+        assert result.tolist() == [6 * i, 2, 3, 4]
+        if i > 2:
+            after = schedule_function.cache_info()
+            assert after.hits == before.hits + 1 and after.misses == before.misses
 
 
 @pytest.mark.parametrize("argument", ["conversion", "function"])
@@ -294,16 +306,37 @@ def test_eager_graph_reuses_scheduled_template(scheduled_roots: list[Node]):
     assert list(second) == [8, 6, 4, 2]
 
 
-def test_nested_function_keeps_temporary_allocations_separate():
-    ring = large_prime_ring(4)
+def test_nested_functions_reuse_both_caches_with_fresh_storage(prepared_roots: list[Node], scheduled_roots: list[Node]):
+    ring = RingSpec(n=4, moduli=(17, 97))
+    first, second = (Poly(values, ring).realize() for values in ([1, 2, 3, 4], [4, 3, 2, 1]))
+
+    def bias_view(value: int, moduli: tuple[int, ...]) -> Poly:
+        source = Poly([value] * ring.n, RingSpec(n=ring.n, moduli=moduli)).realize()
+        return source.to_quotient_ring(ring).realize()
+
+    bias = bias_view(1, (17, 97, 113))
+    next_bias = bias_view(2, (113, 17, 97))
+    assert bias.node.base.op is next_bias.node.base.op is Op.BUFFER_VIEW
+    assert bias.node.base.arg[1] != next_bias.node.base.arg[1]
 
     @ren.function
     def inner(x: Poly) -> Poly:
         temporary = (x + 1).clone()
-        return (temporary + 1).clone()
+        return (temporary + bias).clone()
 
-    temporary = Poly([1, 2, 3, 4], ring, device=Device.DEFAULT).clone()
-    assert (temporary + inner(temporary)).tolist() == [4, 4, 6, 8]
+    @ren.function
+    def outer(x: Poly) -> Poly:
+        temporary = x.clone()
+        return temporary + inner(temporary)
+
+    assert outer(first).realize().tolist() == [4, 5, 7, 9]
+    prepared_roots.clear()
+    scheduled_roots.clear()
+    bias = next_bias
+    result = outer(second).realize()
+    assert not scheduled_roots
+    assert len(prepared_roots) == 1  # Only the eager caller needs preparation.
+    assert result.tolist() == [11, 8, 6, 4]
 
 
 @pytest.mark.parametrize("lazy", [False, True])

@@ -102,19 +102,17 @@ def test_python_kernel_preserves_modular_and_word_arithmetic(dtype):
 def test_reusable_multi_output_call_allocates_each_output_per_invocation():
     from ren.engine.pattern import rewrite
     from ren.engine.rules.callify import resolve_calls
-    from ren.kernel import KernelInfo
 
     source = Node.new_buffer("python", 4, dtypes.uint32)
     left, right = (Node.alloc("python", 4, dtypes.uint32) for _ in range(2))
     out0, operand, out1 = (Node.param(i, source) for i in range(3))
     body = Node.sink(out0.store(operand), out1.store(operand)).replace(arg=KernelInfo("python"))
     call = body.call(left, Node.param(0, source), right)
-    graph = Node.sink(left.after(call), right.after(call))
-    first, second = (rewrite(graph.call(source), resolve_calls).src[0].src[1] for _ in range(2))
+    linear = Node(Op.LINEAR, src=(call,))
+    first, second = (rewrite(linear.call(source), resolve_calls).src[0] for _ in range(2))
 
     assert first.src[2] is second.src[2] is source
-    assert first.src[1] is not second.src[1]
-    assert first.src[3] is not second.src[3]
+    assert len({first.src[1], first.src[3], second.src[1], second.src[3]}) == 4
 
 
 def _view(source: Node, size: int, offset: int, dtype: DType | None = None) -> Node:

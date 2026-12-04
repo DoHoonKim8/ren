@@ -1,10 +1,13 @@
 import functools
 from collections.abc import Callable
+from itertools import chain
 from typing import Any
 
 from ren.container import PolyContainer
 from ren.device import Device
-from ren.ir import Node, Op, ParamArg
+from ren.engine import rules
+from ren.engine.pattern import rewrite
+from ren.ir import Node, Op
 from ren.poly import Poly, _function_tracing
 
 
@@ -48,32 +51,27 @@ class function[ReturnT]:
             raise TypeError("ren.function: outputs must contain at least one Poly")
 
         parametric_root = Node.sink(*(poly.node for poly in out_polys)).substitute(params)
-        root_nodes = parametric_root.toposort()
-        if any(node.op is Op.RANDOM for node in root_nodes):
+        if any(node.op is Op.RANDOM for node in parametric_root.toposort()):
             raise RuntimeError("ren.function: random values must be created outside the function")
 
-        implicit = [node for node in root_nodes if node.op is Op.BUFFER]
-        replacements = {node: Node.param(len(actuals) + slot, node) for slot, node in enumerate(implicit)}
-        allocations = (node for node in root_nodes if node.op is Op.ALLOC)
-        replacements.update({node: node.replace(arg=ParamArg(-slot - 1, node.arg.size, node.arg.device)) for slot, node in enumerate(allocations)})
-        parametric_root = parametric_root.substitute(replacements)
-        outputs = tuple(dict.fromkeys(parametric_root.src))
-        buffers: list[Node] = []
+        parametric_root = rewrite(parametric_root, rules.capture(actuals), bottom_up=True)
+        buffers: dict[Node, Node] = {}
         stores: list[Node] = []
-        device = next((value.device for value in (*outputs, *actuals) if value._device is not None), None) or Device.DEFAULT
-        for slot, value in enumerate(outputs, len(actuals) + len(implicit)):
-            value = value.src[0] if value.op is Op.CONTIGUOUS else value
+        device = next((value.device for value in chain(parametric_root.src, actuals) if value._device is not None), None) or Device.DEFAULT
+        for source in parametric_root.src:
+            if source in buffers:
+                continue
+            value = source.src[0] if source.op is Op.CONTIGUOUS else source
             ring = value.ring
             assert ring is not None, "function output missing ring metadata"
             output = Node.alloc(value._device or device, value._storage_size(), value.dtype).as_ring(ring, value.domain)
-            buffers.append(output)
-            stores.append(Node.param(slot, output).store(value))
-        call = Node.sink(*stores).call(*actuals, *implicit, *(output.base for output in buffers))
-        results = {source: output.after(call) for source, output in zip(outputs, buffers, strict=True)}
+            stores.append(Node.param(len(actuals) + len(buffers), output).store(value))
+            buffers[source] = output
+        call = Node.sink(*stores).call(*actuals, *(output.base for output in buffers.values()))
         output_replacements: dict[int, Poly] = {}
         for poly, source in zip(out_polys, parametric_root.src, strict=True):
             if id(poly) not in output_replacements:
-                output_replacements[id(poly)] = Poly(results[source])
+                output_replacements[id(poly)] = Poly(buffers[source].after(call))
         return output_spec.unflatten(output_replacements[id(poly)] for poly in out_polys)
 
 

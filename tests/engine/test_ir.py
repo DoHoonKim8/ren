@@ -25,9 +25,7 @@ def test_cached_node():
 
 
 def test_node_removed_from_cache_on_del():
-    Node._cache.clear()
-
-    n = Node(Op.ADD)
+    n = Node.alloc("python", 1, dtypes.uint64)
     key = Node.__cache_key__(n.op, n.dtype, n.src, n.arg)
     assert key in Node._cache
 
@@ -53,7 +51,6 @@ def test_toposort_orders_shared_dependencies_once():
 
 
 def test_uncached_node_does_not_evict_cached_twin():
-    Node._cache.clear()
     uncached = Node._uncached(Op.CONST, dtypes.weakint, (), 12345)
     cached = Node(uncached.op, uncached.dtype, uncached.src, uncached.arg)
     assert cached is not uncached

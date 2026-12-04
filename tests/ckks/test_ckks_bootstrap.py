@@ -562,17 +562,13 @@ def test_high_precision_bootstrap_jit_replays_meta_bootstrap_calls(monkeypatch: 
     assert params.boot_params is not None
     iterations = len(params.boot_params.bounds(0))
     assert iterations > 1
-    scheduler._prepare_function.cache_clear()
+    scheduler._schedule_function.cache_clear()
     scheduler._schedule_body.cache_clear()
     bufferize = scheduler.rules.bufferize
     outer_calls = outer_compilations = 0
 
     def function_calls(root: Node) -> list[Node]:
-        return [
-            node
-            for node in root.toposort()
-            if node.op is Op.CALL and (node.src[0].op is Op.LINEAR or (node.src[0].op is Op.SINK and node.src[0].arg is None))
-        ]
+        return [node for node in root.toposort() if node.op is Op.CALL and node.src[0].op is Op.LINEAR]
 
     def track_compilation(root):
         nonlocal outer_calls, outer_compilations

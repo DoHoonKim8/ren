@@ -8,7 +8,7 @@ from ren.ir import Node
 @pytest.fixture
 def schedule_cache():
     scheduler = importlib.import_module("ren.engine.schedule")
-    caches = scheduler._prepare_function, scheduler._schedule_body
+    caches = scheduler._schedule_function, scheduler._schedule_body
     for cache in caches:
         cache.cache_clear()
     yield

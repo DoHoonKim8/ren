@@ -392,7 +392,7 @@ def test_schedule_trace_records_cache_misses(schedule_cache, decorate):
     with trace_rewrites(lambda name, _old, _new: warm.add(name)):
         schedule(Node.sink(multiply(q1, q2).node))
 
-    assert "resolve_calls" in warm
+    assert {"export", "resolve_calls"} <= warm
     assert warm.isdisjoint({"bufferize", "kernelize", "indexify"})
 
 

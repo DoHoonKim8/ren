@@ -97,3 +97,18 @@ def _inject_domain(n: Node) -> Node | None:
 #   RESCALE(x:NTT)
 #     -> RESCALE(INTT(x))             (selected implementation uses coefficients)
 inject = simplify + const + rules([(pat.n(GroupOp.ALU | {Op.STORE, Op.ROTATE, Op.RESCALE, Op.FROM_RNS, Op.TO_RING}), _inject_domain)])
+
+
+def bind_inputs(call: Node) -> Node:
+    """Give the body's parameters the rings and domains of the call's arguments."""
+    inputs = call.inputs
+
+    def resolve(node: Node) -> Node | None:
+        if node.op is not Op.AS_RING or (param := node.src[0]).op is not Op.PARAM:
+            return None
+        if param.arg.slot >= len(inputs):
+            raise RuntimeError(f"ren.function: missing argument for parameter {param.arg.slot}")
+        source = inputs[param.arg.slot]
+        return node.replace(arg=(source.ring, source.domain)) if source.ring is not None else None
+
+    return call.src[0].map(resolve)
