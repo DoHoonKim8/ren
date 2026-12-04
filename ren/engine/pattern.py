@@ -33,7 +33,7 @@ class Pat(ScalarMixin):
     - Pat: variadic, match any number of children with this pattern
     - tuple[tuple[Pat, ...], ...]: flattened orderings (each ordering is flat)
 
-    unwrap names wrapper ops (AS_RING, AFTER, ...) to see through, however
+    .unwrap() names wrapper ops (AS_RING, AFTER, ...) to see through, however
     deeply stacked, before the structural checks. `name` binds the node the
     checks ran on; `outer` binds the node as encountered, which is the outermost
     wrapper when there was one. `.const()` captures use `outer`, so they keep
@@ -46,7 +46,7 @@ class Pat(ScalarMixin):
     op: tuple[Op, ...] | None
     outer: str | None
     src: tuple[tuple[Pat, ...], ...] | Pat | None
-    unwrap: tuple[Op, ...] | None
+    _unwrap: tuple[Op, ...]
 
     def __init__(
         self,
@@ -55,15 +55,13 @@ class Pat(ScalarMixin):
         arg: Any = None,
         dtype: DType | tuple[DType, ...] | None = None,
         name: str | None = None,
-        outer: str | None = None,
-        unwrap: Op | Iterable[Op] | None = None,
     ):
         object.__setattr__(self, "op", _ops(op))
         object.__setattr__(self, "dtype", None if dtype is None else (dtype,) if isinstance(dtype, DType) else tuple(dtype))
         object.__setattr__(self, "arg", arg)
         object.__setattr__(self, "name", name)
-        object.__setattr__(self, "outer", outer)
-        object.__setattr__(self, "unwrap", _ops(unwrap))
+        object.__setattr__(self, "outer", None)
+        object.__setattr__(self, "_unwrap", ())
 
         if src is None or isinstance(src, Pat):
             normalized: tuple[tuple[Pat, ...], ...] | Pat | None = src
@@ -91,9 +89,8 @@ class Pat(ScalarMixin):
     def _match_ordering(self, node: Node, bindings: dict[str, Node]) -> bool:
         """Match against node; self must hold a single child ordering (see _orderings)."""
         outer = node
-        if self.unwrap is not None:
-            while node.op in self.unwrap and node.src:
-                node = node.src[0]
+        while node.op in self._unwrap and node.src:
+            node = node.src[0]
 
         # Structural checks
         if self.op is not None and node.op not in self.op:
@@ -127,10 +124,8 @@ class Pat(ScalarMixin):
         *,
         arg: Any = None,
         dtype: DType | tuple[DType, ...] | None = None,
-        outer: str | None = None,
-        unwrap: Op | Iterable[Op] | None = None,
     ) -> Pat:
-        return Pat(op=op, src=src, arg=arg, dtype=dtype, name=self.name, outer=outer, unwrap=unwrap)
+        return Pat(op=op, src=src, arg=arg, dtype=dtype, name=self.name)
 
     def _binop(self, op: Op, other: Pat | int, reverse: bool = False) -> Pat:
         other_pat = _to_pat(other)
@@ -141,7 +136,7 @@ class Pat(ScalarMixin):
         return Pat(op=op, src=(self,), arg=arg)
 
     def const(self, value: int | None = None, *, dtype: DType | tuple[DType, ...] | None = None) -> Pat:
-        return Pat(op=Op.CONST, arg=value, dtype=dtype, outer=self.name, unwrap=(Op.AS_RING, Op.CAST))
+        return Pat(op=Op.CONST, arg=value, dtype=dtype).unwrap((Op.AS_RING, Op.CAST), outer=self.name)
 
     def cast(self, dtype: DType | tuple[DType, ...] | None = None, *, name: str | None = None) -> Pat:
         return Pat(Op.CAST, (self,), dtype=dtype, name=name)
@@ -161,9 +156,14 @@ class Pat(ScalarMixin):
     def store(self, value: Pat | int | None = None) -> Pat:
         return Pat(op=Op.STORE, src=(self, _to_pat(value) if value is not None else Pat()))
 
+    def unwrap(self, ops: Op | Iterable[Op], *, outer: str | None = None) -> Pat:
+        """Match through these wrappers. Bind the original node to `outer` when supplied."""
+        wrappers = (ops,) if isinstance(ops, Op) else ops
+        return self._replace(_unwrap=_ops((*self._unwrap, *wrappers)), outer=self.outer if outer is None else outer)
+
     def base(self) -> Pat:
         """Also match through any stack of metadata wrappers, like `Node.base`; `name` binds the node underneath."""
-        return self._replace(unwrap=_ops((*(self.unwrap or ()), *GroupOp.Metadata)))
+        return self.unwrap(GroupOp.Metadata)
 
 
 class PatNamespace:
@@ -226,7 +226,7 @@ class Gate:
 
 def _compile_matcher(pattern: Pat) -> Matcher:
     """Create a matcher closure for a pattern."""
-    if pattern.src is None and pattern.arg is None and pattern.dtype is None and pattern.outer is None and pattern.unwrap is None:
+    if pattern.src is None and pattern.arg is None and pattern.dtype is None and pattern.outer is None and not pattern._unwrap:
         # Nothing to check beyond the op, which the dispatch index already filtered on.
         if pattern.name is None:
             return lambda node: ({},)
@@ -236,8 +236,8 @@ def _compile_matcher(pattern: Pat) -> Matcher:
     patterns = pattern._orderings()
     # Per op-constrained child, the ops (own or wrapper) some child of a matching node must carry.
     early_reject: tuple[frozenset[Op], ...] = ()
-    if isinstance(pattern.src, tuple):
-        early_reject = tuple(frozenset(c.op) | frozenset(c.unwrap or ()) for c in pattern.src[0] if c.op is not None)
+    if isinstance(pattern.src, tuple) and not pattern._unwrap:
+        early_reject = tuple(frozenset((*c.op, *c._unwrap)) for c in pattern.src[0] if c.op is not None)
 
     def matcher(node: Node) -> Sequence[Bindings]:
         for child_ops in early_reject:
@@ -271,7 +271,7 @@ def _compile_patterns(patterns: tuple[Pat, ...]) -> dict[Op | None, tuple[tuple[
             wildcard.append(entry)
         else:
             # A node reaches the rule by its own op, or by a wrapper op the pattern sees through.
-            for op in {*pattern.op, *(pattern.unwrap or ())}:
+            for op in {*pattern.op, *pattern._unwrap}:
                 by_op.setdefault(op, []).append(entry)
     index: dict[Op | None, tuple[tuple[int, Matcher], ...]] = {op: tuple(entries + wildcard) for op, entries in by_op.items()}
     index[None] = tuple(wildcard)

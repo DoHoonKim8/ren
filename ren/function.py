@@ -66,9 +66,8 @@ class function[ReturnT]:
             ring = value.ring
             assert ring is not None, "function output missing ring metadata"
             output = Node.alloc(value._device or device, value._storage_size(), value.dtype).as_ring(ring, value.domain)
-            target = Node.param(slot, output)
             buffers.append(output)
-            stores.append(target.after(target.store(value)))
+            stores.append(Node.param(slot, output).store(value))
         call = Node.sink(*stores).call(*actuals, *implicit, *(output.base for output in buffers))
         results = {source: output.after(call) for source, output in zip(outputs, buffers, strict=True)}
         output_replacements: dict[int, Poly] = {}

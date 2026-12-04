@@ -156,6 +156,18 @@ def test_contiguous_output_does_not_add_kernels(decorate):
     assert result.tolist() == [5, 5, 5, 5]
 
 
+@pytest.mark.parametrize("decorate", [lambda fn: fn, function], ids=["eager", "function"])
+def test_contiguous_store_after_redundant_ntt(decorate):
+    ring = RingSpec(n=4, moduli=(17, 97))
+    x = Poly([1, 1, 0, 0], ring).ntt().realize()
+
+    @decorate
+    def square(y):
+        return (y * y).contiguous().ntt()
+
+    assert square(x).clone().realize().tolist() == [1, 2, 1, 0]
+
+
 def test_domain_injection_converts_fan_in_output():
     ring = large_prime_ring(4)
     x = Poly([1, 2, 3, 4], ring, device="python")
@@ -224,12 +236,88 @@ def test_deferred_materialization_reuses_requested_output():
     consumer = rotated.intt() + x
 
     linear, outputs = schedule(Node.sink(output.node, consumer.node))
-    assert len(linear.src) == 3
-    intt = next(call for call in linear.src if call_op(call) is Op.INTT)
-    assert intt.inputs[1].base is outputs[output.node].base
+    (intt,) = (call for call in linear.src if call_op(call) is Op.INTT)
+    assert intt.inputs[1].buffer is outputs[output.node].buffer
     realize(output, consumer)
     assert output.tolist() == [0, 7, 0, 0]
     assert consumer.tolist() == [1, 9, 3, 4]
+
+
+def test_overwriting_a_clone_preserves_the_shared_value():
+    ring = RingSpec(n=4, moduli=(17, 97))
+    x = Poly([1, 2, 3, 4], ring).realize()
+    rotated = Poly.const(7, ring).ntt().rotate(1)
+    clone = rotated.clone(x.device)
+    write = clone.node.store(x.ntt().realize().node)
+    changed = Poly(clone.node.after(write))
+    consumer = rotated.intt() + Poly(x.node.after(write))
+
+    realize(clone, changed, consumer)
+    assert changed.tolist() == [1, 2, 3, 4]
+    assert consumer.tolist() == [1, 9, 3, 4]
+
+
+@pytest.mark.parametrize("quotient", [False, True], ids=["source", "source-view"])
+def test_jointly_realized_clone_has_independent_storage(quotient):
+    ring = RingSpec(n=4, moduli=(17, 97))
+    value = Poly([1, 2, 3, 4], ring).realize().ntt()
+    source = value.to_quotient_ring(ring[1:]) if quotient else value
+    clone = value.clone()
+    realize(source, clone)
+
+    replacement = Poly([4, 3, 2, 1], ring).ntt().realize()
+    Poly(clone.node.after(clone.node.store(replacement.node))).realize()
+    assert clone.tolist() == [4, 3, 2, 1]
+    assert source.tolist() == [1, 2, 3, 4]
+
+
+def test_function_shares_ntt_with_rotated_output():
+    ring = RingSpec(n=4, moduli=(17, 97))
+    x = Poly([1, 2, 3, 4], ring).realize()
+
+    @function
+    def transform(x):
+        y = x.ntt()
+        return y, y.rotate(1)
+
+    y, rotated = transform(x)
+    linear, outputs = schedule(Node.sink(y.node, rotated.node))
+    (ntt,) = (call for call in linear.src if call_op(call) is Op.NTT)
+    assert ntt.inputs[0].buffer is outputs[y.node].buffer
+    realize(y, rotated)
+    assert y.tolist() == [1, 2, 3, 4]
+    assert rotated.tolist() == [ring.q - 4, 1, 2, 3]
+
+
+def test_two_stores_share_a_contiguous_transform():
+    ring = RingSpec(n=4, moduli=(17, 97))
+    x = Poly([1, 2, 3, 4], ring).realize()
+    value = x.ntt().contiguous().node
+    a, b = value.empty_like(), value.empty_like()
+    outputs = Node.sink(a.after(a.store(value)), b.after(b.store(value)))
+
+    linear, _ = schedule(outputs)
+    assert sum(call_op(call) is Op.NTT for call in linear.src) == 1
+
+
+@pytest.mark.requires_cuda
+@pytest.mark.parametrize("cuda_first", [False, True])
+def test_shared_deviceless_value_is_materialized_on_each_device(cuda_device, cuda_first):
+    ring = RingSpec(n=4, moduli=(17, 97))
+    rotated = Poly.const(7, ring).ntt().rotate(1)
+    cpu = Poly([1, 2, 3, 4], ring, device="python").realize()
+    gpu = Poly([4, 3, 2, 1], ring, device=cuda_device.device).realize()
+    cpu_sum, gpu_sum = rotated.intt() + cpu, rotated.intt() + gpu
+    cpu_output, gpu_output = rotated.clone(cpu.device), rotated.clone(gpu.device)
+    outputs = [cpu_output, cpu_sum, gpu_output, gpu_sum]
+    if cuda_first:
+        outputs.reverse()
+
+    realize(*outputs)
+    assert (cpu_output.device, gpu_output.device) == (cpu.device, gpu.device)
+    assert cpu_output.tolist() == gpu_output.tolist() == [0, 7, 0, 0]
+    assert cpu_sum.tolist() == [1, 9, 3, 4]
+    assert gpu_sum.tolist() == [4, 10, 2, 1]
 
 
 @pytest.mark.parametrize("kind", ["computed", "constant", "view"])

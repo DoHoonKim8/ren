@@ -1,50 +1,49 @@
-from ren.engine.pattern import RuleSet, pat, rules
+from collections import Counter
+from collections.abc import Iterator
+
+from ren.engine.pattern import pat, rewrite, rules
 from ren.ir import GroupOp, Op
 from ren.ir.node import Node
 from ren.ring import Domain
 
 
-def collect_realize(realize: set[Node]) -> RuleSet:
-    """Collect nodes that must be materialized before indexification.
+def _realize_conversion(n: Node) -> Iterator[Node]:
+    if n.view_offset is None:
+        yield n
+        # Conversion kernels read their inputs from buffers, even when an input is constant.
+        yield from (s for s in n.src if s.base.op not in GroupOp.AlwaysRealized - {Op.CONST})
 
-    A node needs realization when it sits at a materialization boundary:
-      - SINK outputs (final results consumed externally)
-      - Conversion ops (NTT, INTT, TO_RING, etc.) and their inputs
-      - CALL inputs and AFTER values
-      - BUFFERIZE / CONTIGUOUS values and random polynomials
 
-    Existing buffers are reused. Constants stay inline unless an input requires storage.
+def _realize_outputs(n: Node) -> Iterator[Node]:
+    for output in n.src:
+        if output.op is Op.STORE:
+            output = output.src[1]
+        if output._device is not None and output.base.op not in GroupOp.AlwaysRealized:
+            yield output
 
-    For example, a chain like:
-        SINK(ADD(NTT(x), y))
-    marks ADD and NTT, plus x if it is not already realized (NTT is a conversion boundary).
+
+_collect_realize = rules([
+    (pat.n(Op.SINK), _realize_outputs),
+    (pat(Op.BUFFERIZE, pat.x), lambda x: (x,) if x.base.op not in GroupOp.AlwaysRealized else None),
+    (pat.n(GroupOp.Conversion), _realize_conversion),
+    (pat.n(Op.CONTIGUOUS), lambda n: (n,)),
+    (pat.n(Op.AS_RING, pat(Op.RANDOM)), lambda n: (n,)),
+    (pat.n(Op.AFTER), lambda n: (n.src[0],) if n._device is not None and n.src[0].base.op not in GroupOp.AlwaysRealized else None),
+    (pat.n(Op.CALL), lambda n: (s for s in n.inputs if s.base.op is not Op.BUFFERIZE and not s.has_buffer_identity)),
+])
+
+
+def bufferize(root: Node) -> Node:
+    """Mark values that need buffers, choose their devices, and reuse output buffers where possible.
+
+    In SINK(ADD(NTT(x), y)), both ADD and NTT need buffers. Materialize x first
+    if it has no buffer for NTT to read. ADD can use a constant y directly.
     """
-
-    def realize_conversion(n: Node) -> None:
-        if n.view_offset is None:
-            realize.add(n)
-            # Conversion inputs need concrete buffers, including constants. Their
-            # storage size can differ from the output's iteration space (e.g. FROM_RNS).
-            realize.update(s for s in n.src if s.base.op not in GroupOp.AlwaysRealized - {Op.CONST})
-
-    return rules([
-        (pat.n(Op.SINK), lambda n: realize.update(s for s in n.src if s._device is not None and s.base.op not in GroupOp.AlwaysRealized)),
-        (pat(Op.BUFFERIZE, pat.x), lambda x: realize.add(x) if x.base.op not in GroupOp.AlwaysRealized else None),
-        (pat.n(GroupOp.Conversion), realize_conversion),
-        (pat.n(Op.CONTIGUOUS), lambda n: realize.add(n)),
-        (pat.n(Op.AS_RING, pat(Op.RANDOM)), lambda n: realize.add(n)),
-        (pat.n(Op.AFTER), lambda n: realize.add(n.src[0]) if n._device is not None and n.src[0].base.op not in GroupOp.AlwaysRealized else None),
-        (pat.n(Op.CALL), lambda n: realize.update(s for s in n.inputs if s.base.op is not Op.BUFFERIZE and not s.has_buffer_identity)),
-    ])
-
-
-def bufferize_plan(root: Node) -> set[Node]:
-    """Determine which nodes under a SINK root must be materialized before indexification."""
     realize: set[Node] = set()
     nodes = root.toposort()
-    collect = collect_realize(realize)
     for node in nodes:
-        collect.match(node)
+        if (candidates := _collect_realize.match(node)) is not None:
+            realize.update(candidates)
 
     # Preserve metadata and view boundaries around materialized values.
     # Dependencies precede their wrappers, so one forward pass covers nested views.
@@ -52,44 +51,87 @@ def bufferize_plan(root: Node) -> set[Node]:
         if (n.op in GroupOp.Metadata or n.view_offset is not None) and n.src[0] in realize:
             realize.add(n)
 
-    return realize
+    uses = Counter(s for n in nodes for s in n.inputs)
 
+    def mark(s: Node) -> Node:
+        return s.bufferize() if s in realize else s
 
-def reuse_outputs(root: Node) -> RuleSet:
-    """If a consumer needs a value that is also an output, read it from that output's buffer."""
-    outputs: dict[Node, Node] = {}
-    for output in root.src:
-        if output.op is not Op.AFTER:
-            continue
-        for store in output.src[1:]:
-            if store.op is Op.STORE and store.src[0] is output.src[0]:
-                value = store.src[1]
-                value = value.src[0] if value.op is Op.CONTIGUOUS else value
-                storage = output.as_ring(value.ring, value.domain) if value.ring is not None else output
-                outputs[value.bufferize(output.device)] = outputs[value.contiguous().bufferize(output.device)] = storage
-
-    return rules([(pat.b(Op.BUFFERIZE), lambda b: outputs.get(b))])
-
-
-def bufferize(realize: set[Node]) -> RuleSet:
-    """Mark inputs that need a buffer. For example, x becomes BUFFERIZE(x) in x + y.
-    If x has no device yet, the STORE that uses it supplies one.
-    """
-
-    def materialize(source: Node, device: str | None) -> Node:
-        return source.bufferize(source._device or device) if source in realize else source
-
-    return rules([
-        # Only the first input to AFTER carries a value.
-        (pat.n(Op.AFTER), lambda n: n.replace(src=(materialize(n.src[0], n._device), *n.src[1:]))),
-        (pat(Op.STORE, (pat.target, pat(Op.CONTIGUOUS, pat.value))), lambda target, value: target.store(value)),
-        (pat.n(Op.CALL), lambda n: n.replace(src=(n.src[0], *(materialize(s, n._device) for s in n.inputs)))),
-        (pat.n(Op.SINK), lambda n: n.replace(src=tuple(materialize(s, s._device) if s._device is not None else s for s in n.src))),
+    insert = rules([
+        (pat(Op.STORE, (pat.dst, pat.x)), lambda dst, x: dst.store(mark(x)) if uses[x] > 1 else None),
+        (pat.n(Op.AFTER), lambda n: n.replace(src=(mark(n.src[0]), *n.src[1:]))),
+        (pat.n(Op.CALL), lambda n: n.src[0].call(*map(mark, n.inputs))),
+        (pat.n(Op.SINK), lambda n: n.replace(src=tuple(mark(s) if s._device is not None else s for s in n.src))),
         (
             pat.n(GroupOp.Elementwise | GroupOp.Conversion | GroupOp.Ring | {Op.AS_RING, Op.CONTIGUOUS}),
-            lambda n: n.replace(src=tuple(materialize(s, n._device) for s in n.src)),
+            lambda n: n.replace(src=tuple(map(mark, n.src))),
         ),
     ])
+    root = rewrite(root, insert, bottom_up=True, name="bufferize")
+    if any((n.op is Op.BUFFERIZE or n in realize) and n._device is None for n in nodes):
+        root = rewrite(root, _place_buffers, bottom_up=True, name="place_buffers")
+    return _forward_call_outputs(root)
+
+
+def _place_inputs(n: Node) -> Node | None:
+    """Give unplaced buffer requests the device of their nearest consumer."""
+    if n.op is Op.SINK or (device := n._device) is None:
+        return None
+
+    def assign(s: Node) -> Node | None:
+        if s is not n and s._device is not None:
+            return s
+        if s.op is Op.BUFFERIZE and s._device is None:
+            return s.replace(arg=device)
+        return None
+
+    return n.map(assign)
+
+
+_place_buffers = rules([(pat.n(), _place_inputs)])
+
+
+_output_store = rules([
+    (pat.dst(Op.PARAM).store(pat.value(Op.BUFFERIZE)), lambda dst, value: (dst, value)),
+    (pat(Op.AFTER, (pat(Op.ALLOC).unwrap(Op.AS_RING, outer="dst"), pat.dst.store(pat.value(Op.BUFFERIZE)))), lambda dst, value: (dst, value)),
+])
+
+
+def _forward_call_outputs(root: Node) -> Node:
+    """Write a shared value directly into a function output or clone when its other consumers can read it there."""
+    inputs = list(root.src)
+    stores: dict[Node, tuple[Node, Node, Node]] = {}
+    for i, item in enumerate(root.src):
+        if (store := _output_store.match(item)) is None:
+            continue
+        target, value = store
+        if target.base not in stores and target.device == value._device:
+            stores[target.base] = (item, target, value)
+            inputs[i] = value
+    if not stores:
+        return root
+
+    # Writing to a clone must leave the returned source and its views intact.
+    returned_storage: set[Node] = set()
+    for output in root.src:
+        value = output.storage_base
+        while value.op in {Op.BUFFERIZE, Op.CONTIGUOUS} or value.view_offset is not None:
+            returned_storage.add(value)
+            value = value.src[0].storage_base
+
+    # Ignore each output store's own reference to its destination. Any remaining
+    # reference can read or overwrite that buffer independently.
+    referenced = Node.sink(*inputs).toposort()
+    placed: dict[Node, Node] = {}
+    for base, (item, target, value) in stores.items():
+        if base in referenced or value in returned_storage or value in placed:
+            continue
+        assert value.ring is not None
+        placed[value] = target.as_ring(value.ring, value.domain).after(target.store(value.src[0]))
+        placed[item] = value
+    if not placed:
+        return root
+    forward = rules([(pat.n({Op.STORE, Op.AFTER, Op.BUFFERIZE}), lambda n: placed.get(n))])
+    return rewrite(root, forward, bottom_up=True, name="forward_call_outputs")
 
 
 def _to_store(b: Node, x: Node) -> Node | None:
@@ -110,6 +152,7 @@ def _to_store(b: Node, x: Node) -> Node | None:
 #     -> dst = AS_RING(ALLOC(size=n*L), ring, domain)
 #       AFTER(dst, STORE(dst, ADD(x, y)))
 bufferize_to_store = rules([
+    (pat.dst.store(pat(Op.CONTIGUOUS, pat.x)), lambda dst, x: dst.store(x)),
     (pat.b(Op.BUFFERIZE, pat(Op.CONTIGUOUS, pat.x)), _to_store),
     (pat.b(Op.BUFFERIZE, pat.x), _to_store),
 ])

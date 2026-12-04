@@ -342,6 +342,9 @@ def test_bidirectional_replays_protect_reused_sources(monkeypatch, fallback):
         runner = next(iter(transfer._plans.values())).runner
         assert isinstance(runner, CUDAQueueGraphRunner)
         assert (runner._graph_exec is None) == fallback
+    # Collect old buffers now. Freeing one with a lower address during the loop
+    # could change which address the allocator reuses.
+    gc.collect()
     current = producers[0](seeds[0])
     for backend in backends:
         # Allocate before launch so the work stays pending during the reuse check.

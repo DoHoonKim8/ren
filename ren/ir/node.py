@@ -65,14 +65,6 @@ class recursive_property[TNode: Node, TValue]:
         return node.__dict__[self.attrname]
 
 
-@dataclass(frozen=True, slots=True)
-class BufferizeArg:
-    """Argument for BUFFERIZE op - captures materialization metadata."""
-
-    device: str | None
-    ring: RingSpec | None
-
-
 @dataclass(frozen=True, slots=True, order=True)
 class ParamArg:
     """Storage identity, extent, device, and optional backing buffer."""
@@ -212,9 +204,9 @@ class Node(ScalarMixin, metaclass=CacheMeta):
 
     @recursive_property
     def _device(self) -> str | None:
-        if self.op is Op.DEVICE:
+        if self.op in {Op.DEVICE, Op.BUFFERIZE}:
             return self.arg
-        if self.op in GroupOp.Defines or self.op is Op.BUFFERIZE:
+        if self.op in GroupOp.Defines:
             return self.arg.device
         if self.op in {Op.SINK, Op.AFTER}:
             return self.src[0]._device
@@ -259,10 +251,8 @@ class Node(ScalarMixin, metaclass=CacheMeta):
     def ring(self) -> RingSpec | None:
         if self.op is Op.AS_RING:
             return self.arg[0]
-        if self.op is Op.AFTER:
+        if self.op in {Op.AFTER, Op.BUFFERIZE}:
             return self.src[0].ring
-        if self.op is Op.BUFFERIZE:
-            return self.arg.ring
         if self.op is Op.TO_RING:
             return self.arg.ring
         if self.op in {Op.RESCALE, Op.MOD_REDUCE}:
@@ -654,10 +644,8 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         return None
 
     def bufferize(self, device: str | None = None) -> Node:
-        """Create a BUFFERIZE node capturing this node's materialization metadata."""
-        ring = self.ring
-        arg = BufferizeArg(device=device or self._device, ring=ring)
-        return Node(Op.BUFFERIZE, self.dtype, src=(self,), arg=arg)
+        """Mark this value for materialization on the requested or inferred device."""
+        return Node(Op.BUFFERIZE, self.dtype, src=(self,), arg=device or self._device)
 
     def contiguous(self) -> Node:
         """Ensure this node has contiguous buffer access."""

@@ -131,8 +131,8 @@ def test_base_binds_node_under_wrapper():
 def test_outer_and_name_bind_wrapper_and_base():
     x, y = _dummy(), _dummy()
     mul = x * y
-    wrapped = mul.after(_dummy())
-    matcher = rules([(pat.m(Op.MUL, (pat.a, pat.b), outer="w").base(), lambda m, w, a, b: (m, w))])
+    wrapped = mul.as_ring(large_prime_ring(4), Domain.COEFF)
+    matcher = rules([(pat.m(Op.MUL, (pat(Op.BUFFER), pat(Op.BUFFER))).unwrap(Op.AS_RING, outer="w"), lambda m, w: (m, w))])
 
     assert matcher.match(wrapped) == (mul, wrapped)
     assert matcher.match(mul) == (mul, mul)

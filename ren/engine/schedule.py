@@ -19,7 +19,7 @@ def _prepare_body(root: Node) -> Node:
     return rewrite(root, rules.domain.inject + rules.prepare_calls(_prepare_function), name="prepare")
 
 
-_store_rules = rules.bufferize_to_store + rules.buffer_views + rules.copy + rules.algebraic + rules.ring + rules.domain.simplify
+_kernelize_rules = rules.bufferize_to_store + rules.buffer_views + rules.copy + rules.algebraic + rules.ring + rules.domain.simplify + rules.kernelize
 
 
 def _schedule(root: Node) -> tuple[Node, tuple[Node, ...]]:
@@ -31,10 +31,8 @@ def _schedule(root: Node) -> tuple[Node, tuple[Node, ...]]:
 @lru_cache(maxsize=256)
 def _schedule_body(root: Node, tile_size: int) -> tuple[Node, tuple[Node, ...]]:
     # First decide materialization boundaries, then lower them to STORE/AFTER.
-    bplan = rules.bufferize_plan(root)
-    reuse_outputs = rules.reuse_outputs(root)
-    root = rewrite(root, rules.bufferize(bplan) + reuse_outputs, bottom_up=True, name="bufferize")
-    root = rewrite(root, _store_rules + rules.kernelize(reuse_outputs), name="kernelize")
+    root = rules.bufferize(root)
+    root = rewrite(root, _kernelize_rules, name="kernelize")
     root = root.map(rules.prepare_kernel, enter_calls=True)
     root = rules.fuse_dots(root, tile_size)
 

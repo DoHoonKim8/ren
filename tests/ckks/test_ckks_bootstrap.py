@@ -564,7 +564,7 @@ def test_high_precision_bootstrap_jit_replays_meta_bootstrap_calls(monkeypatch: 
     assert iterations > 1
     scheduler._prepare_function.cache_clear()
     scheduler._schedule_body.cache_clear()
-    bufferize_plan = scheduler.rules.bufferize_plan
+    bufferize = scheduler.rules.bufferize
     outer_calls = outer_compilations = 0
 
     def function_calls(root: Node) -> list[Node]:
@@ -582,9 +582,9 @@ def test_high_precision_bootstrap_jit_replays_meta_bootstrap_calls(monkeypatch: 
                 outer_calls += len(calls)
             else:
                 outer_compilations += 1
-        return bufferize_plan(root)
+        return bufferize(root)
 
-    monkeypatch.setattr(scheduler.rules, "bufferize_plan", track_compilation)
+    monkeypatch.setattr(scheduler.rules, "bufferize", track_compilation)
 
     with ctx:
 

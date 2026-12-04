@@ -64,11 +64,10 @@ def _lower_automorphism_store(n: Node, target: Node, auto: Node, x: Node) -> Nod
 
 
 def lower_ops(device: str) -> RuleSet:
-    """Place buffer requests and rotation tables on the destination device.
+    """Lower ring operations for the destination device.
     In NTT form, ROTATE(x, k) becomes x * rotation_factors[k]. AUTOMORPHISM writes to permuted indices.
     """
     return rules([
-        (pat.b(Op.BUFFERIZE, pat.x), lambda b, x: x.bufferize(device) if b._device is None else None),
         (pat.n(Op.ROTATE, pat.x), lambda n, x: _lower_rotate(n, x, device)),
         (pat.n(Op.STORE, (pat.target, pat.auto(Op.AUTOMORPHISM, pat.x))), _lower_automorphism_store),
     ])

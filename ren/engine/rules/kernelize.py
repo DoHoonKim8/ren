@@ -46,41 +46,40 @@ def _parameterize(bindings: dict[Node, tuple[Node, Node]]) -> RuleSet:
         return None
 
     return rules([
-        (pat.node(GroupOp.Defines | {Op.BUFFER_VIEW, Op.BUFFERIZE}), parameter),
+        (pat.node(GroupOp.Defines | {Op.BUFFER_VIEW}), parameter),
         (pat.after(Op.AFTER), handle_after),
     ])
 
 
-def kernelize(reuse_outputs: RuleSet) -> RuleSet:
-    """Turn each top-level STORE into a compute or copy CALL, with the output buffer in slot 0."""
+def _split_store(store: Node) -> Node | None:
+    """Turn a STORE into a compute or copy CALL, with the output buffer in slot 0."""
+    target, value = store.src
+    out_buf = (target.src[0] if target.op is Op.INDEX else target).base
+    if out_buf.op not in GroupOp.Defines:
+        return None
 
-    def split_store(store: Node) -> Node | None:
-        target, value = store.src
-        out_buf = (target.src[0] if target.op is Op.INDEX else target).base
-        if out_buf.op not in GroupOp.Defines:
-            return None
+    conv = value.base
+    conv_src = conv.src[0] if is_conversion_store_value(value) and conv.src else None
+    ring = conv_src.ring if conv_src is not None and conv_src.ring is not None else value.ring
+    assert ring is not None or conv.op is Op.COPY
 
-        conv = value.base
-        conv_src = conv.src[0] if is_conversion_store_value(value) and conv.src else None
-        ring = conv_src.ring if conv_src is not None and conv_src.ring is not None else value.ring
-        assert ring is not None or conv.op is Op.COPY
+    domain = conv_src.domain if conv_src is not None else value.domain
+    bindings: dict[Node, tuple[Node, Node]] = {}
+    add_buffer(bindings, out_buf)
 
-        domain = conv_src.domain if conv_src is not None else value.domain
-        bindings: dict[Node, tuple[Node, Node]] = {}
-        add_buffer(bindings, out_buf)
+    lowered = rewrite(store, lower_ops(store.device) + _parameterize(bindings), bottom_up=True)
+    stored, target_base = lowered.src[1].base, lowered.src[0].base
+    if target_base.op is Op.PARAM and stored.op is Op.PARAM:
+        lowered = stored.copy_to_device(target_base.device)
+    elif stored.op is Op.COPY:
+        lowered = stored
+    else:
+        lowered = Node(Op.SINK, dtypes.void, src=(lowered,), arg=KernelInfo(device=store.device, ring=ring, domain=domain))
 
-        lowered = rewrite(store, lower_ops(store.device) + reuse_outputs + _parameterize(bindings), bottom_up=True)
-        stored, target_base = lowered.src[1].base, lowered.src[0].base
-        if target_base.op is Op.PARAM and stored.op is Op.PARAM:
-            lowered = stored.copy_to_device(target_base.device)
-        elif stored.op is Op.COPY:
-            lowered = stored
-        else:
-            lowered = Node(Op.SINK, dtypes.void, src=(lowered,), arg=KernelInfo(device=store.device, ring=ring, domain=domain))
+    return lowered.call(*(dep for _, dep in bindings.values()))
 
-        return lowered.call(*(dep for _, dep in bindings.values()))
 
-    return rules([(pat.store(Op.STORE), split_store)])
+kernelize = rules([(pat.store(Op.STORE), _split_store)])
 
 
 def prepare_kernel(body: Node) -> Node | None:

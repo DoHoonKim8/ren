@@ -24,8 +24,7 @@ def prepare_calls(prepare_body: Callable[[Node], Node]) -> RuleSet:
 
         body = prepare_body(body.map(resolve))
         for output in body.src:
-            target, store = output.src
-            value = store.src[1]
+            target, value = output.src
             assert value.ring is not None and value.domain is not None, "function output missing ring/domain metadata"
             bindings[target.arg.slot] = inputs[target.arg.slot].as_ring(value.ring, value.domain)
         result = body.call(*bindings)
