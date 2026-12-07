@@ -4,10 +4,10 @@ import operator
 import pytest
 
 from ren import function, jit, realize
-from ren.backends.python import PythonBackend, SUPPORTED_DTYPES
+from ren.backends.python import SUPPORTED_DTYPES
 from ren.buffer import Buffer, BufferSpec
 from ren.dtype import dtypes
-from ren.engine.realize import make_exec_units, run_exec_units, call_buffers, call_op
+from ren.engine.realize import call_buffers, call_op, compile_linear, run_call, run_linear
 from ren.poly import Poly
 from ren.ir import Op, spec
 from ren.ir.node import Node, ParamArg, RandomArg, ToRingArg, ToRnsArg
@@ -34,7 +34,7 @@ def test_lower_wide_rejects_unsupported_ops(build, message):
     out = Node(Op.PARAM, dtypes.uint64, arg=ParamArg(0, 4, "python")).index(Node(Op.GIDX, dtypes.index))
     info = KernelInfo("python", large_prime_ring(4)[:1], Domain.NTT)
     with pytest.raises(NotImplementedError, match=message):
-        PythonBackend().make_kernel(Node.sink(out.store(build(a).cast(dtypes.uint64))).replace(arg=info))
+        lower_kernel(Node.sink(out.store(build(a).cast(dtypes.uint64))).replace(arg=info), SUPPORTED_DTYPES)
 
 
 def test_mul_inserts_rns_ntt_pipeline_python():
@@ -901,34 +901,40 @@ def test_execution_uses_bound_outputs_without_return_values(device, op):
     else:
         ast = operand.copy_to_device(device)
     call = Node(Op.CALL, src=(ast, Node.from_buffer(output), Node.from_buffer(source)))
-    (unit,) = make_exec_units(Node(Op.LINEAR, src=(call,)))
-    units = [unit]
-    calls = (lambda: unit.program([buf.ensure_allocated() for buf in unit.resolve()]), unit, lambda: run_exec_units(units))
+    linear = compile_linear(Node(Op.LINEAR, src=(call,)))
 
-    for iteration, execute in enumerate(calls, 1):
+    def run_each():
+        for lowered in linear.src:
+            assert run_call(lowered) is None
+            assert get_output_slots(lowered.src[0]) == (0,)
+
+    for iteration, execute in enumerate((run_each, lambda: run_linear(linear)), 1):
         payload = bytes((i + iteration) % 256 for i in range(source.nbytes))
         source.copyin(memoryview(payload))
         assert execute() is None
         offset = output.offset * ring.dtype.itemsize
         assert bytes(output.as_buffer()) == payload[offset : offset + output.nbytes]
-        assert get_output_slots(unit.call.src[0]) == (0,)
 
-    assert not units
-    assert run_exec_units([]) is None
+    assert run_linear(Node(Op.LINEAR)) is None
 
 
-def test_backend_compilation_cache_precedes_lowering(monkeypatch):
+def test_kernel_is_lowered_and_compiled_once(monkeypatch):
+    from unittest.mock import patch
+
+    from ren.backends import python
+    from ren.device import Device
     from ren.engine import codegen
 
     ring = RingSpec(n=4, moduli=(17,))
-    source = Poly([1, 2, 3, 4], ring, device="python")
-    calls, _ = schedule(Node.sink((source + 1).node))
-    body = calls.src[-1].src[0]
-    backend = PythonBackend()
-    program = backend.make_kernel(body)
+    source = Poly([1, 2, 3, 4], ring, device="python").realize()
+    linear, _ = schedule(Node.sink((source + 1).node))
 
-    def unexpected(*args):
-        raise AssertionError("cached kernel was lowered again")
-
-    monkeypatch.setattr(codegen, "lower_kernel", unexpected)
-    assert backend.make_kernel(body) is program
+    monkeypatch.setitem(Device._backends, "python", python.PythonBackend())
+    with (
+        patch.object(codegen.rules, "lower_modular", wraps=codegen.rules.lower_modular) as lower,
+        patch.object(python, "PythonProgram", wraps=python.PythonProgram) as build,
+    ):
+        for _ in range(2):
+            compile_linear(linear)
+            lower.assert_called_once()
+            build.assert_called_once()

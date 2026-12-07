@@ -135,7 +135,7 @@ def test_ntt_make_kernel_reuses_backend_caches(arch, dtype, k, inverse, monkeypa
 
 @pytest.mark.parametrize("dtype,k", [(dtypes.uint32, 2), (dtypes.uint64, 4), (dtypes.uint64, 5)])
 @pytest.mark.parametrize("inverse", [False, True])
-def test_launch_builder_preserves_functions_and_owns_mutable_args(dtype, k, inverse, monkeypatch: pytest.MonkeyPatch):
+def test_ntt_launch_functions_geometry_and_buffer_slots(dtype, k, inverse, monkeypatch: pytest.MonkeyPatch):
     pytest.importorskip("cuda.bindings")
     from ren.backends.cuda.backend import CUDABackend
 
@@ -170,11 +170,7 @@ def test_launch_builder_preserves_functions_and_owns_mutable_args(dtype, k, inve
         assert a.shared_mem == b.shared_mem == phase.shared_bytes
         assert a.buf_indices == ((0, 1) if i == 0 else (1, 1))
         assert b.buf_indices == ((0, 2) if i == 0 else (2, 2))
-        assert [arg.value for arg in a.args[-3:]] == [16, phase.logm, phase.outer_count]
-        a.args[0].value = 100 + i
-        assert b.args[0].value is None
-    assert first[0].args[0].value == 100
-    assert first[1].args[0].value == 101
+        assert [arg.value for arg in a.fixed_args[-3:]] == [16, phase.logm, phase.outer_count]
     with pytest.raises(ValueError):
         build(specs[0], funcs[:-1])
 

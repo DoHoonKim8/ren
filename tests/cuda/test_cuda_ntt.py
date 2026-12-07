@@ -94,7 +94,7 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
             grid=(*phase.grid_xy, len(moduli)),
             block=phase.block,
             shared_mem=phase.shared_bytes,
-            args=launch.args[:-2] + [ctypes.c_int(phase.logm), ctypes.c_int(phase.outer_count)],
+            fixed_args=launch.fixed_args[:-2] + [ctypes.c_int(phase.logm), ctypes.c_int(phase.outer_count)],
         )
         for launch, phase in zip(launches, baseline, strict=True)
     )
@@ -116,7 +116,7 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
     backend.synchronize()
 
     def run(launch: CUDAKernelSpec, src: int, dst: int) -> None:
-        args = [ctypes.c_void_p(int(bufs[i]._buf)) for i in (src, dst)] + launch.args[2:]
+        args = [ctypes.c_void_p(int(bufs[i]._buf)) for i in (src, dst)] + launch.fixed_args
         cuda.ctx_set_current(backend.context)
         cuda.launch_kernel(launch.func, launch.grid, launch.block, args, backend.compute_queue.stream, launch.shared_mem)
 

@@ -41,7 +41,7 @@ class KernelSpec:
         return self.ast.arg.domain
 
     @property
-    def argument_slots(self) -> tuple[int, ...]:
+    def slots(self) -> tuple[int, ...]:
         return tuple(n.arg.slot for n in self.params)
 
     @property

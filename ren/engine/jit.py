@@ -16,7 +16,7 @@ from ren.context import DEBUG, GRAPH
 from ren.device import Device
 from ren.dtype import DType
 from ren.engine.memory import bind_alloc, plan_memory
-from ren.engine.realize import ExecUnit, capturing, make_exec_units, resolve_buffer, run_exec_units
+from ren.engine.realize import capturing, compile_linear, resolve_buffer, run_linear
 from ren.ir import Node, Op
 from ren.kernel import get_output_slots
 from ren.poly import Poly, realize
@@ -94,6 +94,13 @@ def _storage(binding: Node) -> Buffer | Node:
     return base.buffer.base if base.op is Op.BUFFER else base
 
 
+def _bound_outputs(linear: Node) -> Generator[Node]:
+    for call in linear.src:
+        for slot in get_output_slots(call.src[0]):
+            if (output := call.inputs[slot]).storage_base.op is Op.BUFFER:
+                yield output
+
+
 def _bind_capture(linear: Node, storage: dict[Node, Node], slots: dict[Buffer, int]) -> Node:
     """Replace allocation requests with planned storage and captured inputs and outputs with PARAMs."""
 
@@ -122,7 +129,7 @@ def _prepare_prune(linear: Node, bindings: list[Buffer]) -> Node:
     # Keep values computed once in dedicated buffers so replay can read them on every invocation.
     once = linear.replace(src=tuple(onetime))
     kept = {alloc: bind_alloc(alloc) for alloc in once.toposort() if alloc.op is Op.ALLOC}
-    run_exec_units(make_exec_units(once.substitute(kept)))
+    run_linear(compile_linear(once.substitute(kept)))
     return linear.replace(src=tuple(replay)).substitute(kept)
 
 
@@ -226,39 +233,40 @@ class _OutputBuffer(Buffer):
 class CapturedPlan:
     """Parameterized replay plan for one argument and context specialization."""
 
-    units: tuple[ExecUnit, ...]
+    linear: Node
     bindings: InitVar[list[Buffer]]
     output_plan: _OutputPlan
-    reused_output_bases: set[Buffer]
+    fixed_writes: set[Buffer] = field(init=False)
     frozen_scalars: tuple = ()
     owner: object | None = None  # Keeps resources referenced by the specialization key alive.
     runner: GraphRunner | None = field(init=False, default=None)
 
     def __post_init__(self, bindings: list[Buffer]) -> None:
-        """Build backend-specific runner for single-device captures when available."""
-        if self.units and GRAPH:
-            devices = {unit.device for unit in self.units}
+        """Track fixed storage written on replay and build the single-device runner when available."""
+        self.fixed_writes = {output.storage_base.buffer.base for output in _bound_outputs(self.linear)}
+        if self.linear.src and GRAPH:
+            devices = {call.device for call in self.linear.src}
             if len(devices) != 1:
                 if DEBUG >= 1:
                     print(f"graph runner: rejected, multi-device {devices}")
             elif (graph := Device[next(iter(devices))].graph) is not None:
                 try:
-                    self.runner = graph(self.units, bindings)
+                    self.runner = graph(self.linear, bindings)
                 except (ValueError, RuntimeError) as exc:
                     if DEBUG >= 1:
                         print(f"graph runner: rejected, {exc}")
         if self.runner is not None:
             if DEBUG >= 1:
-                copies = sum(unit.root_op is Op.COPY for unit in self.units)
-                print(f"graph runner: created with {len(self.units)} units ({copies} copies)")
+                copies = sum(call.src[0].op is Op.COPY for call in self.linear.src)
+                print(f"graph runner: created with {len(self.linear.src)} calls ({copies} copies)")
             _CAPTURED_PLANS.add(self)
 
     def replay(self, bindings: list[Buffer]) -> Any:
         """Resolve replay inputs and re-run this captured plan."""
         with trace("jit.replay"):
-            if self.reused_output_bases:
+            if self.fixed_writes:
                 for input_idx, input_buf in enumerate(bindings):
-                    if input_buf.base not in self.reused_output_bases:
+                    if input_buf.base not in self.fixed_writes:
                         continue
                     snapshot = Buffer(input_buf.spec)
                     _snapshot_into(snapshot, input_buf)
@@ -269,8 +277,7 @@ class CapturedPlan:
             if self.runner is not None:
                 self.runner(bindings)
             else:
-                for unit in self.units:
-                    unit(bindings)
+                run_linear(self.linear, bindings)
             return self.output_plan.build(output_bufs)
 
     def close(self) -> None:
@@ -410,30 +417,21 @@ class jit[**P, R]:
             if self.prune:
                 linear = _prepare_prune(linear, input_bufs)
 
-            output_bases = {p.node.base.buffer.base for p in out_polys if p.node.base.op is Op.BUFFER}
-
-            # Only writes to bound buffers can overwrite a captured output.
-            written: set[Buffer] = set()
-            for call in linear.src:
-                outputs = (call.inputs[slot] for slot in get_output_slots(call.src[0]))
-                written.update(resolve_buffer(output, ()) for output in outputs if output.storage_base.op is Op.BUFFER)
-
             if self.static_output:
                 output_plan = _OutputPlan(pool={}, build=lambda _: ret)
                 output_bufs: list[Buffer] = []
-                reused_output_bases = output_bases & {buf.base for buf in written}
             else:
+                written = {resolve_buffer(output, ()) for output in _bound_outputs(linear)}
                 output_plan, output_bufs = _OutputPlan.capture(output_spec, out_polys, written)
-                reused_output_bases = set()
 
             for buf in output_bufs:
                 if buf in input_bufs:
                     raise RuntimeError("ren.jit: output buffer still doubles as an input")
             capture_bindings = input_bufs + output_bufs
             binding_slots = {buf: slot for slot, buf in enumerate(capture_bindings)}
-            units = tuple(make_exec_units(_bind_capture(linear, plan_memory(linear), binding_slots)))
+            linear = compile_linear(_bind_capture(linear, plan_memory(linear), binding_slots))
 
-            plan = CapturedPlan(units, capture_bindings, output_plan, reused_output_bases, frozen_scalars, owner)
+            plan = CapturedPlan(linear, capture_bindings, output_plan, frozen_scalars, owner)
 
             self._plans[plan_key] = plan
             return ret

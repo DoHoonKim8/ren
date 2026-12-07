@@ -17,7 +17,7 @@ from ren.buffer import Buffer, BufferSpec
 from ren.context import Context
 from ren.dtype import dtypes
 from ren.device import Device
-from ren.engine.realize import ExecUnit
+from tests.utils import run_kernel
 from ren.ir import Op
 from ren.ir.node import Node, ParamArg
 from ren.kernel import KernelInfo, KernelSpec
@@ -133,7 +133,7 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, monkeypatch
         for value in ((ac + bd).mod_reduce(None), (ad + bc).mod_reduce(None))
     ]
     spec = KernelSpec(asts[0])
-    assert spec.argument_slots == (0, 2, 4, 5, 7, 9)
+    assert spec.slots == (0, 2, 4, 5, 7, 9)
     assert spec.output_slots == (4, 7)
 
     backend = object.__new__(CUDABackend)
@@ -150,21 +150,19 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, monkeypatch
 
     first, repeated, changed = [backend.make_kernel(ast) for ast in (asts[0], asts[0], asts[1])]
     assert backend.renderer.render.call_count == compile_mock.call_count == prepare.call_count == 2
-    assert first.specs[0].func is repeated.specs[0].func
+    assert first is repeated
     assert changed.specs[0].func is not first.specs[0].func
     rendered, changed_rendered = [call.args[0] for call in compile_mock.call_args_list]
     assert rendered.cache_key != changed_rendered.cache_key
     params = rendered.source.split("void ren_generated_", 1)[1].split("(", 1)[1].split(")", 1)[0]
-    assert tuple(map(int, re.findall(r"\bbuf(\d+)\b", params))) == first.specs[0].buf_indices == spec.argument_slots
+    assert tuple(map(int, re.findall(r"\bbuf(\d+)\b", params))) == first.specs[0].buf_indices == spec.slots
     assert f"const {dtype.name}* __restrict__ buf0" in params
     assert f"{dtype.name}* buf4" in params and f"{dtype.name}* buf7" in params
 
-    bufs = [SimpleNamespace(_buf=100 + i) for i in range(10)]
-    first.specs[0].bind_bufs(cast(list[Buffer], bufs))
-    repeated.specs[0].bind_bufs(cast(list[Buffer], [SimpleNamespace(_buf=200 + i) for i in range(10)]))
-    assert [arg.value for arg in first.specs[0].args[:-1]] == [100 + i for i in spec.argument_slots]
-    assert [arg.value for arg in repeated.specs[0].args[:-1]] == [200 + i for i in spec.argument_slots]
-    assert all(a is not b for a, b in zip(first.specs[0].args, repeated.specs[0].args, strict=True))
+    buffers = [[SimpleNamespace(_buf=base + i) for i in range(10)] for base in (100, 200)]
+    first_args, second_args = (first.specs[0].args(cast(list[Buffer], bufs)) for bufs in buffers)
+    assert [arg.value for arg in first_args] == [100 + i for i in spec.slots] + [ring.storage_size]
+    assert [arg.value for arg in second_args] == [200 + i for i in spec.slots] + [ring.storage_size]
 
 
 @pytest.mark.parametrize("case", ["slot", "split_mul", "split_neg"])
@@ -267,7 +265,7 @@ def test_cuda_single_output_scalar_after_executes_in_dependency_order(cuda_devic
     arrays = [np.full(ring.storage_size, x, dtype=np_dtype) for x in (3, 5, 7)]
     for buf, values in zip(bufs[1:], arrays):
         buf.copyin(memoryview(values).cast("B"))
-    ExecUnit(backend.make_kernel(ast), Node(Op.CALL, src=(ast, *(Node.from_buffer(buf) for buf in bufs))))()
+    run_kernel(ast, bufs)
     backend.synchronize()
     expected = 3 if chained else (3 * 7 * pow(1 << (dtype.itemsize * 8), -1, ring.moduli[0])) % ring.moduli[0]
     assert bytes(bufs[0].as_buffer()) == np.full(ring.storage_size, expected, dtype=np_dtype).tobytes()
@@ -309,7 +307,7 @@ def test_cuda_mod_reduce_consumes_after_value(cuda_device, dtype, case):
     for buf, data in zip(bufs[1:], (left, right, np.full(ring.storage_size, 7, dtype=np_dtype))):
         buf.copyin(memoryview(data).cast("B"))
     backend = Device[device]
-    ExecUnit(backend.make_kernel(ast), Node(Op.CALL, src=(ast, *(Node.from_buffer(buf) for buf in bufs))))()
+    run_kernel(ast, bufs)
     backend.synchronize()
     expected = []
     radix = 1 << (dtype.itemsize * 8)
@@ -370,7 +368,7 @@ def test_shared_lazy_prefix_can_feed_reduced_and_longer_outputs(dtype):
     for buf, data in zip(bufs[2:], arrays):
         buf.copyin(memoryview(data))
     backend = Device[Device.DEFAULT]
-    ExecUnit(backend.make_kernel(ast), Node(Op.CALL, src=(ast, *(Node.from_buffer(buf) for buf in bufs))))()
+    run_kernel(ast, bufs)
     backend.synchronize()
     p = ring.moduli[0]
     r_inv = pow(1 << (dtype.itemsize * 8), -1, p)
@@ -429,7 +427,7 @@ def test_sparse_dot_tile_gpu_replay(dtype, prune, graph, terms, function, monkey
         retained_bytes = actual_bytes
     for fn, expected_outputs in ((baseline, 1), (tiled, 8)):
         plan = next(iter(fn._plans.values()))
-        assert max(len(unit.call.src[0].src) for unit in plan.units if unit.root_op is Op.SINK) == expected_outputs
+        assert max(len(call.src[0].src) for call in plan.linear.src if call.src[0].op is Op.SINK) == expected_outputs
         runner = plan.runner
         if graph == 0:
             assert runner is None

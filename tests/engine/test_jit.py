@@ -11,7 +11,7 @@ import ren
 from ren.allocator import BufferSpec
 from ren.buffer import Buffer
 from ren.dtype import dtypes
-from ren.engine.realize import ExecUnit
+from ren.engine.realize import call_buffers
 from ren.ir import Node, Op
 from ren.poly import Poly
 from ren.ring import Domain, RingSpec
@@ -99,7 +99,7 @@ def test_jit_view_output_computes_producer_once(prune: bool):
         x = Poly(values, ring).realize()
         assert step(x, y).tolist() == (x * y).intt().to_quotient_ring(small).tolist()
     plan = next(iter(step._plans.values()))
-    assert sum(call_op(unit.call) is Op.INTT for unit in plan.units) == 1
+    assert sum(call_op(call) is Op.INTT for call in plan.linear.src) == 1
 
 
 @pytest.mark.parametrize("record", [dataclass, lambda cls: cls], ids=["dataclass", "annotated-class"])
@@ -859,7 +859,7 @@ def test_jit_capture_replans_intermediate_buffers(monkeypatch: pytest.MonkeyPatc
     chained_views(x)
 
     (plan,) = chained_views._plans.values()
-    bound = {arg.buffer for unit in plan.units for arg in unit.call.inputs if arg.op is Op.BUFFER}
+    bound = {arg.buffer for call in plan.linear.src for arg in call.inputs if arg.op is Op.BUFFER}
     assert planned and planned <= bound
 
 
@@ -929,7 +929,7 @@ def test_jit_capture_rejects_random():
         add_noise(x)
 
 
-def test_jit_replay_does_not_mutate_or_retain_inputs_after_exception():
+def test_jit_replay_does_not_mutate_or_retain_inputs_after_exception(monkeypatch: pytest.MonkeyPatch):
     jit_module = importlib.import_module("ren.engine.jit")
     spec = BufferSpec(dtype=dtypes.uint8, size=1, device="python")
     output = Buffer(spec)
@@ -943,24 +943,24 @@ def test_jit_replay_does_not_mutate_or_retain_inputs_after_exception():
         raise RuntimeError("boom")
 
     body = Node.param(1, param).copy_to_device(output.device)
+    monkeypatch.setattr(importlib.import_module("ren.engine.realize"), "run_call", lambda call, bindings: fail(call_buffers(call, bindings)))
     plan = jit_module.CapturedPlan(
-        units=(ExecUnit(fail, Node(Op.CALL, src=(body, output_node, param))),),
+        linear=Node(Op.LINEAR, src=(Node(Op.CALL, src=(body, output_node, param)),)),
         bindings=[bound_input],
         output_plan=jit_module._OutputPlan(pool={}, build=lambda _: None),
-        reused_output_bases=set(),
     )
 
     with pytest.raises(RuntimeError, match="boom"):
         plan.replay([bound_input])
 
-    assert plan.units[0].call.src[2] is param
+    assert plan.linear.src[0].src[2] is param
     input_ref = weakref.ref(bound_input)
     del bound_input
     gc.collect()
     assert input_ref() is None
 
 
-def test_jit_replay_builds_fresh_output_after_execution():
+def test_jit_replay_builds_fresh_output_after_execution(monkeypatch: pytest.MonkeyPatch):
     jit_module = importlib.import_module("ren.engine.jit")
     ring = large_prime_ring(4)
     output = Buffer(BufferSpec(dtype=ring.dtype, size=ring.storage_size, device="python"))
@@ -981,11 +981,13 @@ def test_jit_replay_builds_fresh_output_after_execution():
 
     param = Node.param(0, Node.from_buffer(output))
     body = Node.sink(param.store(Node.const(0, output.dtype)))
+    from ren.device import Device
+
+    monkeypatch.setattr(Device["python"], "make_kernel", lambda body: execute)
     plan = jit_module.CapturedPlan(
-        units=(ExecUnit(execute, Node(Op.CALL, src=(body, param))),),
+        linear=Node(Op.LINEAR, src=(Node(Op.CALL, src=(body, param)),)),
         bindings=[output],
         output_plan=jit_module._OutputPlan(pool={Buffer(output.spec): None}, build=build),
-        reused_output_bases=set(),
     )
 
     assert plan.replay([]) == "result"
@@ -1015,7 +1017,7 @@ def test_jit_prune_livein_data_preserved():
     assert y2.tolist() == [16, 27, 38, 49]
 
     plan = next(iter(f._plans.values()))
-    assert all(source.op in {Op.BUFFER, Op.BUFFER_VIEW, Op.PARAM} for unit in plan.units for source in unit.call.src[1:])
+    assert all(source.op in {Op.BUFFER, Op.BUFFER_VIEW, Op.PARAM} for call in plan.linear.src for source in call.src[1:])
 
 
 def test_jit_prune_retains_latest_livein_write():
@@ -1071,7 +1073,7 @@ def test_jit_replay_preserves_buffer_view_base_invariant():
     expected1 = transform(x1).tolist()
     y1 = f(x1)
     assert y1.tolist() == expected1
-    assert all(unit.root_op is not Op.BUFFER_VIEW for unit in next(iter(f._plans.values())).units)
+    assert all(call.src[0].op is not Op.BUFFER_VIEW for call in next(iter(f._plans.values())).linear.src)
 
     x2 = Poly([2] * ring3.n, ring3)
     expected2 = transform(x2).tolist()
@@ -1197,6 +1199,21 @@ def test_snapshot_into_materializes_view_source(monkeypatch: pytest.MonkeyPatch)
     assert list(snapshot.as_buffer()) == [2, 3]
 
 
+@pytest.mark.parametrize("static_output", [False, True])
+def test_jit_replay_reads_captured_intermediate_as_input(static_output: bool):
+    ring = large_prime_ring(4)
+    intermediates: list[Poly] = []
+
+    @ren.jit(static_output=static_output)
+    def step(x: Poly) -> Poly:
+        doubled = (x + x).realize()
+        intermediates.append(doubled)
+        return doubled + x
+
+    step(Poly([1] * ring.n, ring))
+    assert step(intermediates[0]).tolist() == [6] * ring.n
+
+
 def test_jit_reused_output_feedback_snapshots_input(monkeypatch: pytest.MonkeyPatch):
     ring = large_prime_ring(64)
     jit_module = importlib.import_module("ren.engine.jit")
@@ -1272,7 +1289,7 @@ def test_jit_prune_removes_input_independent_branch():
     y1 = with_prune(x1)
     without_prune(x1)
     assert y1.tolist() == y0.tolist()
-    assert len(next(iter(with_prune._plans.values())).units) < len(next(iter(without_prune._plans.values())).units)
+    assert len(next(iter(with_prune._plans.values())).linear.src) < len(next(iter(without_prune._plans.values())).linear.src)
 
     x2 = Poly([5, 6, 7, 8], ring)
     y0_2 = reference(x2)
@@ -1549,13 +1566,14 @@ def test_prune_preserves_nonfirst_constant_output(monkeypatch):
         (call,) = onetime.src
         assert call.src[0] is first.src[0] and all(source.op is Op.BUFFER for source in call.inputs)
 
-        def constants(bufs):
-            for value, buf in enumerate(bufs, 1):
-                buf.copyin(memoryview(bytes([value]) * buf.nbytes))
+        return onetime
 
-        return [ExecUnit(constants, call)]
+    def constants(call, bindings=()):
+        for value, buf in enumerate(call_buffers(call, bindings), 1):
+            buf.copyin(memoryview(bytes([value]) * buf.nbytes))
 
-    monkeypatch.setattr(importlib.import_module("ren.engine.jit"), "make_exec_units", lower)
+    monkeypatch.setattr(importlib.import_module("ren.engine.jit"), "compile_linear", lower)
+    monkeypatch.setattr(importlib.import_module("ren.engine.realize"), "run_call", constants)
     replay = _prepare_prune(linear, [x.buffer])
     (call,) = replay.src
     assert call.src[0] is second.src[0] and call.inputs[:2] == (y, x)

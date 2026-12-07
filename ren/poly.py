@@ -13,7 +13,7 @@ from ren.prof import trace
 from ren.random import ChaChaRng, global_rng
 from ren.utils import disable_gc
 from ren.engine.schedule import schedule
-from ren.engine.realize import ExecUnit, capturing, make_exec_units, run_exec_units
+from ren.engine.realize import capturing, compile_linear, run_linear
 from ren.engine.memory import plan_memory
 from ren.ir.node import Node, Op
 from ren.mixin import OpMixin
@@ -115,8 +115,8 @@ def _apply_map_to_polys(becomes_map: dict[Node, Node]) -> None:
             _pending_polys.discard(poly)
 
 
-def _schedule_and_lower(polys: list[Poly]) -> list[ExecUnit]:
-    """Schedule polynomial graphs, update their wrappers, and lower executable units."""
+def _schedule_and_lower(polys: list[Poly]) -> Node:
+    """Update the polynomial wrappers and return the compiled schedule for execution."""
     root = Node.sink(*(poly.node for poly in polys))
 
     with trace("schedule"):
@@ -125,7 +125,7 @@ def _schedule_and_lower(polys: list[Poly]) -> list[ExecUnit]:
     _apply_map_to_polys(becomes_map)
 
     if not linear.src:
-        return []
+        return linear
 
     for calls in capturing.values():
         calls.extend(linear.src)
@@ -133,7 +133,7 @@ def _schedule_and_lower(polys: list[Poly]) -> list[ExecUnit]:
     # Drop the rewrite map before memory planning.
     del becomes_map
 
-    return make_exec_units(linear.substitute(plan_memory(linear)))
+    return compile_linear(linear.substitute(plan_memory(linear)))
 
 
 def realize(*values: object) -> None:
@@ -148,7 +148,7 @@ def realize(*values: object) -> None:
     to_realize = [poly for poly in {id(poly): poly for poly in polys}.values() if poly.device is not None and not poly.is_realized]
     if to_realize:
         with disable_gc(), trace("poly.realize"):
-            run_exec_units(_schedule_and_lower(to_realize))
+            run_linear(_schedule_and_lower(to_realize))
 
 
 class Poly(OpMixin):

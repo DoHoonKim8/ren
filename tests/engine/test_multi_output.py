@@ -4,12 +4,11 @@ import pytest
 from ren.buffer import Buffer, BufferSpec
 from ren.device import Device
 from ren.dtype import dtypes
-from ren.engine.realize import ExecUnit
 from ren.ir import Node, Op
 from ren.ir.node import ParamArg
 from ren.kernel import KernelInfo
 from ren.ring import Domain
-from tests.utils import large_prime_ring
+from tests.utils import large_prime_ring, run_kernel
 
 
 @pytest.fixture(params=["python", pytest.param("cuda:0", marks=pytest.mark.requires_cuda)])
@@ -35,14 +34,13 @@ def test_generated_kernel_indexing_and_conditionals(device, dtype, outputs):
     values = [value, (-value).mod_reduce(None)]
     ast = Node(Op.SINK, src=tuple(s.index(rotated).store(v) for s, v in zip(slots[:outputs], values)), arg=KernelInfo(device, ring, Domain.COEFF))
     backend = Device[device]
-    kernel = backend.make_kernel(ast)
     bufs = [Buffer(BufferSpec(dtype=dtype, size=size, device=device)) for size in sizes]
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
     a = np.concatenate([np.arange(ring.n, dtype=np_dtype) + p - ring.n for p in ring.moduli])
     b = np.tile(np.arange(ring.n, dtype=np_dtype), len(ring.moduli))
     bufs[-2].copyin(memoryview(np.concatenate([np.zeros(ring.n, dtype=np_dtype), a])).cast("B"))
     bufs[-1].copyin(memoryview(b).cast("B"))
-    ExecUnit(kernel, ast.call(*(Node.from_buffer(buf) for buf in bufs)))()
+    run_kernel(ast, bufs)
     backend.synchronize()
     expected = []
     for p, row in zip(ring.moduli, a.reshape(-1, ring.n)):
@@ -72,14 +70,13 @@ def test_generic_multi_output_kernel_executes_load_and_add(device, dtype, materi
         ast = ast.replace(
             src=(slots[0].index(idx).store(defined), slots[3].index(idx).store((defined + b).mod_reduce(None).after(defined).mod_reduce(None)))
         )
-    kernel = backend.make_kernel(ast)
     bufs = [Buffer(BufferSpec(dtype=dtype, size=slot.arg.size, device=device)) for slot in slots]
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
     left = np.arange(source_ring.storage_size, dtype=np_dtype)
     right = np.full(source_ring.storage_size, ring.moduli[0] - 1, dtype=np_dtype)
     bufs[1].copyin(memoryview(left).cast("B"))
     bufs[2].copyin(memoryview(right).cast("B"))
-    ExecUnit(kernel, Node(Op.CALL, src=(ast, *(Node.from_buffer(buf) for buf in bufs))))()
+    run_kernel(ast, bufs)
     backend.synchronize()
     left, right = (values[start * ring.n : (start + 1) * ring.n] for values in (left, right))
     assert bytes(bufs[0].as_buffer()) == left.tobytes()
@@ -99,7 +96,7 @@ def test_generated_outputs_keep_their_own_dtype(device):
     buffers[0].copyin(memoryview(source).cast("B"))
     backend = Device[device]
     bindings = (buffers[0], buffers[0], *buffers[1:])
-    ExecUnit(backend.make_kernel(ast), ast.call(*(Node.from_buffer(buf) for buf in bindings)))()
+    run_kernel(ast, bindings)
     backend.synchronize()
     assert bytes(buffers[1].as_buffer()) == source.astype(np.uint32).tobytes()
     assert bytes(buffers[2].as_buffer()) == (source >> 32).tobytes()

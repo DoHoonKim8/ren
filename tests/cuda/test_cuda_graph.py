@@ -15,15 +15,15 @@ import ren
 from ren.backends.cuda import SUPPORTED_DTYPES
 from ren.backends.cuda import api as cuda_api
 from ren.backends.cuda import graph as cuda_graph
-from ren.backends.cuda.backend import CUDABackend, CUDAKernelProgram, CUDAKernelSpec
+from ren.backends.cuda.backend import CUDABackend, CUDAKernelSpec, CUDAKernelProgram
 from ren.backends.cuda.queue import Signal
 from ren.device import Device
-from ren.backends.cuda.graph import CUDAQueueGraphRunner, _compute_unit_deps
+from ren.backends.cuda.graph import CUDAQueueGraphRunner, _compute_deps
 from ren.backends.cuda.renderer import CUDARenderer, RenderedKernel
 from ren.buffer import Buffer
 from ren.context import Context
 from ren.dtype import dtypes
-from ren.engine.realize import ExecUnit
+from ren.engine.realize import call_buffers
 from ren.engine.codegen import lower_kernel
 from ren.ir import Op
 from ren.kernel import KernelInfo
@@ -39,65 +39,65 @@ def _buf(size: int, *, offset: int = 0, base: Buffer | None = None) -> Buffer:
     return Buffer(spec, base=base, offset=offset) if base is not None else Buffer(spec)
 
 
-def _unit(op: Op, bufs: list[Buffer], writes: tuple[int, ...] = (0,)) -> ExecUnit:
+def _call(op: Op, bufs: list[Buffer], writes: tuple[int, ...] = (0,)) -> Node:
     args = tuple(Node.from_buffer(buf) for buf in bufs)
     body = Node.sink(*(Node.param(i, args[i]).store(Node.const(0, args[i].dtype)) for i in writes)) if op is Op.SINK else Node(op)
-    return ExecUnit(program=lambda bufs: None, call=Node(Op.CALL, src=(body, *args)))
+    return Node(Op.CALL, src=(body, *args))
 
 
-def _unit_deps(units: Sequence[ExecUnit]) -> list[list[int]]:
-    return _compute_unit_deps(units, [unit.resolve(()) for unit in units])
+def _deps(calls: Sequence[Node]) -> list[list[int]]:
+    return _compute_deps(calls, [call_buffers(call) for call in calls])
 
 
-def test_compute_unit_deps_tracks_every_output():
+def test_compute_deps_tracks_every_output():
     x, a, b, y = [_buf(8) for _ in range(4)]
-    units = [
-        _unit(Op.SINK, [a, x, b], (0, 2)),
-        _unit(Op.SINK, [y, b]),
+    calls = [
+        _call(Op.SINK, [a, x, b], (0, 2)),
+        _call(Op.SINK, [y, b]),
     ]
 
-    assert _unit_deps(units) == [[], [0]]
+    assert _deps(calls) == [[], [0]]
 
 
-def test_compute_unit_deps_ignores_disjoint_views_of_same_arena():
+def test_compute_deps_ignores_disjoint_views_of_same_arena():
     arena = _buf(256)
     left = _buf(64, offset=0, base=arena)
     right = _buf(64, offset=128, base=arena)
     src = _buf(64)
 
-    deps = _unit_deps([
-        _unit(Op.COPY, [left, src]),
-        _unit(Op.SINK, [right, src]),
+    deps = _deps([
+        _call(Op.COPY, [left, src]),
+        _call(Op.SINK, [right, src]),
     ])
 
     assert deps == [[], []]
 
 
-def test_compute_unit_deps_tracks_overlapping_views_of_same_arena():
+def test_compute_deps_tracks_overlapping_views_of_same_arena():
     arena = _buf(256)
     written = _buf(96, offset=32, base=arena)
     read = _buf(96, offset=64, base=arena)
     src = _buf(96)
 
-    deps = _unit_deps([
-        _unit(Op.COPY, [written, src]),
-        _unit(Op.SINK, [read, src]),
+    deps = _deps([
+        _call(Op.COPY, [written, src]),
+        _call(Op.SINK, [read, src]),
     ])
 
     assert deps == [[], [0]]
 
 
-def test_compute_unit_deps_keeps_unoverwritten_read_ranges():
+def test_compute_deps_keeps_unoverwritten_read_ranges():
     arena = _buf(256)
     full = _buf(128, offset=0, base=arena)
     left = _buf(64, offset=0, base=arena)
     right = _buf(64, offset=64, base=arena)
     src = _buf(128)
 
-    deps = _unit_deps([
-        _unit(Op.SINK, [_buf(128), full]),
-        _unit(Op.COPY, [left, src]),
-        _unit(Op.COPY, [right, src]),
+    deps = _deps([
+        _call(Op.SINK, [_buf(128), full]),
+        _call(Op.COPY, [left, src]),
+        _call(Op.COPY, [right, src]),
     ])
 
     assert deps == [[], [0], [0]]
@@ -226,7 +226,6 @@ def test_cross_device_copies_release_source_before_destination_compute(monkeypat
         "&delayed_add",
     )
     cuda_api.ctx_set_current(destination.context)
-    kernel = destination._compile(rendered)
     done = Signal()
     inputs = [Buffer(BufferSpec(dtypes.uint32, 8, source.device)).ensure_allocated() for _ in range(2)]
     left, right, output = [Buffer(BufferSpec(dtypes.uint32, 4, destination.device)).ensure_allocated() for _ in range(3)]
@@ -236,17 +235,24 @@ def test_cross_device_copies_release_source_before_destination_compute(monkeypat
     a, b = [Node(Op.BUFFER_VIEW, dtypes.uint32, src=(input_node,), arg=(4, offset)) for offset in (0, 4)]
 
     def copy(dst, src):
-        return ExecUnit(None, Node.param(1, src).copy_to_device(destination.device).call(Node.from_buffer(dst), src))
+        return Node.param(1, src).copy_to_device(destination.device).call(Node.from_buffer(dst), src)
+
+    programs = {}
+    kernel = destination._compile(rendered)
 
     def compute(dst, a, b, cycles):
-        unit = _unit(Op.SINK, [dst, a, b])
-        spec = CUDAKernelSpec(kernel, (1,), (1,), 0, [ctypes.c_void_p() for _ in range(3)] + [ctypes.c_ulonglong(cycles)], (0, 1, 2))
-        return ExecUnit(CUDAKernelProgram([spec], destination), unit.call)
+        args = tuple(Node.from_buffer(buf) for buf in (dst, a, b))
+        body = Node.sink(Node.param(0, args[0]).store(Node.const(cycles, dtypes.uint32)))
+        spec = CUDAKernelSpec(kernel, (1,), (1,), 0, [ctypes.c_ulonglong(cycles)], (0, 1, 2))
+        programs[body] = CUDAKernelProgram([spec], destination)
+        return body.call(*args)
+
+    monkeypatch.setattr(destination, "make_kernel", programs.__getitem__)
 
     # Delay the second copy, then keep computing after both copies have finished.
-    units = (copy(left, a), compute(right, left, left, 100000000), copy(right, b), compute(output, left, right, 1000000000))
+    calls = (copy(left, a), compute(right, left, left, 100000000), copy(right, b), compute(output, left, right, 1000000000))
     with pytest.warns(UserWarning, match="falling back to queue mode") if fallback else nullcontext():
-        runner = CUDAQueueGraphRunner(units, [inputs[0]])
+        runner = CUDAQueueGraphRunner(Node(Op.LINEAR, src=calls), [inputs[0]])
     assert (runner._graph_exec is None) == fallback
     try:
         for iteration in range(3):
@@ -465,7 +471,7 @@ def test_mixed_copy_compute_replays_fresh_inputs(mode, source_device, monkeypatc
                 retained = result
 
     plan = next(iter(add_one._plans.values()))
-    assert {unit.root_op for unit in plan.units} == {Op.COPY, Op.SINK}
+    assert {call.src[0].op for call in plan.linear.src} == {Op.COPY, Op.SINK}
     runner = plan.runner
     assert isinstance(runner, CUDAQueueGraphRunner)
     assert (runner._graph_exec is not None) == (mode == "graph")
@@ -549,11 +555,11 @@ def test_graph_runner_rebinds_copy_views(source_device, cuda_device, monkeypatch
 
     inner = view(source, 12, 2)
     left, right = view(inner, 4, 1), view(inner, 4, 5)
-    units: tuple[ExecUnit, ...] = tuple(
-        ExecUnit(lambda bufs: None, Node(Op.CALL, src=(Node.param(1, src).copy_to_device(cuda_device.device), view(destination, 4, offset), src)))
+    calls = tuple(
+        Node(Op.CALL, src=(Node.param(1, src).copy_to_device(cuda_device.device), view(destination, 4, offset), src))
         for offset, src in ((0, left), (4, left), (8, right))
     )
-    runner = CUDAQueueGraphRunner(units, [Buffer(source_spec), Buffer(destination_spec)])
+    runner = CUDAQueueGraphRunner(Node(Op.LINEAR, src=calls), [Buffer(source_spec), Buffer(destination_spec)])
     assert runner._graph_exec is not None
     resolved = []
     resolve = cuda_graph.resolve_buffer

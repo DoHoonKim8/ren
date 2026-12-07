@@ -1,19 +1,16 @@
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Callable, Protocol
+from typing import Callable, Protocol
 
 from ren.allocator import Allocator
 from ren.buffer import Buffer
 from ren.ir.node import Node
 from ren.random import ChaChaRng
 
-if TYPE_CHECKING:
-    from ren.engine.realize import ExecUnit
-
 
 class GraphRunner(Protocol):
     """Protocol for backend-specific runners over execution DAGs."""
 
-    def __init__(self, units: tuple[ExecUnit, ...], bindings: list[Buffer]): ...
+    def __init__(self, linear: Node, bindings: list[Buffer]): ...
 
     def __call__(self, bindings: list[Buffer]) -> None:
         """Execute the captured graph/queue schedule."""

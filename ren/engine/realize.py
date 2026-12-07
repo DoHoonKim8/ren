@@ -1,6 +1,5 @@
+from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import Protocol
 
 from ren.buffer import Buffer
 from ren.device import Device
@@ -8,38 +7,6 @@ from ren.ir import Op
 from ren.ir.node import Node
 from ren.kernel import KernelInfo
 from ren.prof import trace
-
-
-class Program(Protocol):
-    """Executable over a positional list of buffers."""
-
-    def __call__(self, bufs: list[Buffer], /) -> None: ...
-
-
-@dataclass(frozen=True, slots=True, eq=False)
-class ExecUnit[P: Program | None = Program]:
-    """Compiled operation whose buffer bindings live in CALL IR."""
-
-    program: P
-    call: Node
-
-    def __post_init__(self) -> None:
-        if self.call.op is not Op.CALL or len(self.call.src) < 2:
-            raise ValueError("execution unit requires a CALL with an output binding")
-
-    @property
-    def root_op(self) -> Op:
-        return self.call.src[0].op
-
-    @property
-    def device(self) -> str:
-        return self.call.device
-
-    def resolve(self, bindings: Sequence[Buffer] = ()) -> list[Buffer]:
-        return call_buffers(self.call, bindings)
-
-    def __call__[Q: Program](self: ExecUnit[Q], bindings: Sequence[Buffer] = ()) -> None:
-        self.program([buf.ensure_allocated() for buf in self.resolve(bindings)])
 
 
 def unwrap_view(node: Node) -> tuple[Node, int, int]:
@@ -76,6 +43,8 @@ def resolve_buffer(node: Node, bindings: Sequence[Buffer]) -> Buffer:
         return source.view(*node.arg)
     if node.op is Op.BUFFER:
         return node.buffer
+    if node.op is Op.ALLOC:
+        raise RuntimeError("allocation has no storage yet; plan_memory binds the allocations of a LINEAR")
     raise TypeError(f"expected buffer binding, got {node.op}")
 
 
@@ -96,63 +65,45 @@ def call_op(call: Node) -> Op:
 capturing: dict[object, list[Node]] = {}
 
 
-def _lower_compute(call: Node) -> ExecUnit:
-    """Lower a compute call with a SINK body to an ExecUnit."""
-    ast = call.src[0]
-    assert ast.op is Op.SINK, f"expected compute SINK, got {ast.op}"
-    info = ast.arg
-    assert isinstance(info, KernelInfo), "compute SINK must carry KernelInfo metadata"
-    backend = Device[info.device]
-    kernel_name = f"kernel_{call_op(call).name.lower()}"
-    with trace(f"make_kernel:{kernel_name}", device=info.device):
-        program = backend.make_kernel(ast)
-    return ExecUnit(program=program, call=call)
+def compile_linear(linear: Node) -> Node:
+    """Compile a scheduled LINEAR before executing its calls."""
+    assert linear.op is Op.LINEAR
+    for call in linear.src:
+        body = call.src[0]
+        if body.op is not Op.COPY:
+            assert body.op is Op.SINK and isinstance(body.arg, KernelInfo)
+            with trace(f"make_kernel:kernel_{call_op(call).name.lower()}", device=body.arg.device):
+                Device[body.arg.device].make_kernel(body)
+    return linear
 
 
-def _lower_copy(call: Node) -> ExecUnit:
-    """Lower a copy call to an ExecUnit."""
-    dst, src = call.src[1:3]
-    dst_alloc = Device[dst.device].allocator
-    same_type = dst.device.split(":")[0] == src.device.split(":")[0]
-
+def _copy(dst: Buffer, src: Buffer) -> None:
+    """Copy a buffer to another device."""
     # Use transfer if: allocator supports it AND same device type
-    if dst_alloc.supports_transfer and same_type:
-
-        def run(bufs: list[Buffer]) -> None:
-            dst, src = bufs
-            dst._allocator.transfer(dst._buf, src._buf, dst.nbytes, Device[src.device], Device[dst.device])
-
+    if dst._allocator.supports_transfer and dst.device.split(":")[0] == src.device.split(":")[0]:
+        dst._allocator.transfer(dst._buf, src._buf, dst.nbytes, Device[src.device], Device[dst.device])
     else:
         # Host-mediated fallback
-        def run(bufs: list[Buffer]) -> None:
-            dst, src = bufs
-            host = memoryview(bytearray(src.nbytes))
-            src.copyout(host)
-            dst.copyin(host)
-
-    return ExecUnit(program=run, call=call)
+        host = memoryview(bytearray(src.nbytes))
+        src.copyout(host)
+        dst.copyin(host)
 
 
-# Dispatch table: scheduled root op -> lowerer function
-_lowerers = {
-    Op.SINK: _lower_compute,  # compute kernels use SINK(STORE, ...)
-    Op.COPY: _lower_copy,
-}
+def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:
+    """Run a compiled CALL with its buffer arguments resolved against the current bindings."""
+    bufs = [buf.ensure_allocated() for buf in call_buffers(call, bindings)]
+    body = call.src[0]
+    if body.op is Op.COPY:
+        _copy(*bufs)
+    else:
+        Device[call.device].make_kernel(body)(bufs)
 
 
-def make_exec_units(linear: Node) -> list[ExecUnit]:
-    """Lower a LINEAR schedule into executable units."""
-    assert linear.op is Op.LINEAR
-    with trace("make_exec_units"):
-        return [_lowerers[call.src[0].op](call) for call in linear.src]
-
-
-def run_exec_units(units: list[ExecUnit]) -> None:
-    """Execute and consume units, releasing intermediates after their last use."""
-    idx = 0
-
-    while units:
-        unit = units.pop(0)
-        with trace(f"exec_unit[{idx}]", device=unit.device):
-            unit()
-        idx += 1
+def run_linear(linear: Node, bindings: Sequence[Buffer] = ()) -> None:
+    """Run calls in order, releasing eager-only buffers after their last use."""
+    calls = deque(linear.src)
+    del linear
+    for idx in range(len(calls)):
+        call = calls.popleft()
+        with trace(f"run_call[{idx}]", device=call.device):
+            run_call(call, bindings)

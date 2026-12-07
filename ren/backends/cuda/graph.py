@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from ren.buffer import Buffer
 from ren.context import DEBUG
 from ren.device import Device
-from ren.engine.realize import ExecUnit, resolve_buffer, unwrap_view
+from ren.engine.realize import call_buffers, resolve_buffer, unwrap_view
 from ren.ir import Node, Op
 from ren.kernel import get_output_slots
 
@@ -18,7 +18,7 @@ from . import api as cuda
 from .queue import Signal
 
 if TYPE_CHECKING:
-    from .backend import CUDABackend, CUDAKernelProgram, CUDAKernelSpec
+    from .backend import CUDABackend
 
 
 def _safe_destroy(handle: Any, destroy_fn: Any) -> None:
@@ -112,20 +112,17 @@ class _IntervalPartition:
                 i += 1
 
 
-def _compute_unit_deps(units: Sequence[ExecUnit], resolved_units: Sequence[Sequence[Buffer]]) -> list[list[int]]:
-    """Return per-unit hazard dependencies (RAW/WAR/WAW) from captured buffers.
+def _compute_deps(calls: Sequence[Node], resolved: Sequence[Sequence[Buffer]]) -> list[list[int]]:
+    """Return the earlier calls each call depends on, in execution order.
 
-    Hazards are tracked per buffer base as disjoint, sorted byte-interval
-    partitions, so each access inspects only the intervals it overlaps rather
-    than every interval ever recorded for the base. Dependency lists are
-    returned sorted ascending.
+    Track reads and writes by byte range within each base buffer. A write waits
+    for overlapping reads and writes. A read waits for overlapping writes.
     """
     writers: dict[int, _IntervalPartition] = defaultdict(_IntervalPartition)
     readers: dict[int, _IntervalPartition] = defaultdict(_IntervalPartition)
-    deps: list[list[int]] = [[] for _ in units]
-
-    for idx, (unit, bufs) in enumerate(zip(units, resolved_units, strict=True)):
-        writes = get_output_slots(unit.call.src[0])
+    deps: list[list[int]] = [[] for _ in calls]
+    for idx, (call, bufs) in enumerate(zip(calls, resolved, strict=True)):
+        writes = get_output_slots(call.src[0])
         cur_deps: set[int] = set()
 
         for i, buf in enumerate(bufs):
@@ -153,17 +150,17 @@ def _compute_unit_deps(units: Sequence[ExecUnit], resolved_units: Sequence[Seque
     return deps
 
 
-def _queue_id(unit: ExecUnit) -> int:
-    return 1 if unit.root_op is Op.COPY else 0
+def _queue_id(call: Node) -> int:
+    return 1 if call.src[0].op is Op.COPY else 0
 
 
 def _build_queue_sync(
-    units: Sequence[ExecUnit], deps: list[list[int]], queue_ids: list[int]
+    calls: Sequence[Node], deps: list[list[int]], queue_ids: list[int]
 ) -> tuple[list[list[Signal]], list[Signal | None], list[Signal]]:
     """Build cross-queue wait/signal sets using per-queue high-water marks."""
     queue_access: defaultdict[int, defaultdict[int, int]] = defaultdict(lambda: defaultdict(lambda: -1))
     needs_signal: set[int] = set()
-    raw_waits: list[list[int]] = [[] for _ in units]
+    raw_waits: list[list[int]] = [[] for _ in calls]
 
     for idx, my_deps in enumerate(deps):
         my_q = queue_ids[idx]
@@ -177,7 +174,7 @@ def _build_queue_sync(
         raw_waits[idx] = waits
 
     sig_map = {uid: Signal() for uid in needs_signal}
-    unit_signals: list[Signal | None] = [sig_map.get(i) for i in range(len(units))]
+    unit_signals: list[Signal | None] = [sig_map.get(i) for i in range(len(calls))]
     unit_waits: list[list[Signal]] = [[sig_map[d] for d in ws] for ws in raw_waits]
     return unit_waits, unit_signals, list(sig_map.values())
 
@@ -198,7 +195,7 @@ class _KernelNodeState:
     node: Any
     params: Any
     param_array: Any  # prevent GC of pointer chain that kernelParams references
-    spec: CUDAKernelSpec
+    args: list[Any]  # Keep the cells referenced by the kernel parameters alive.
     dynamic_args: list[tuple[int, int]]
 
 
@@ -215,34 +212,28 @@ class _CopyNodeState:
 class CUDAQueueGraphRunner:
     """Dual-mode CUDA runner: queue (streams + events) or graph (CUDA graph + selective param updates)."""
 
-    def __init__(self, units: tuple[ExecUnit, ...], bindings: list[Buffer]):
-        from .backend import CUDAKernelProgram
-
-        if not units:
+    def __init__(self, linear: Node, bindings: list[Buffer]):
+        calls = linear.src
+        if not calls:
             raise ValueError("empty execution plan")
 
-        device = units[0].device
+        device = calls[0].device
         assert Device.is_cuda(device), f"{device!r} is not a CUDA device"
         backend = Device[device]
-        resolved_units = [[buf.ensure_allocated() for buf in unit.resolve(bindings)] for unit in units]
-        prepared: list[ExecUnit[CUDAKernelProgram] | ExecUnit[None]] = []
-        for unit, bufs in zip(units, resolved_units, strict=True):
-            if unit.device != backend.device:
-                raise ValueError(f"unit device {unit.device} != backend {backend.device}")
-            if unit.root_op is Op.SINK:
-                if not isinstance(unit.program, CUDAKernelProgram):
-                    raise ValueError("unsupported program type for SINK unit")
-                prepared.append(ExecUnit(unit.program, unit.call))
-            elif unit.root_op is Op.COPY:
+        resolved = [[buf.ensure_allocated() for buf in call_buffers(call, bindings)] for call in calls]
+        for call, bufs in zip(calls, resolved, strict=True):
+            if call.device != backend.device:
+                raise ValueError(f"call device {call.device} != backend {backend.device}")
+            body_op = call.src[0].op
+            if body_op is Op.COPY:
                 if not _is_supported_copy(bufs, backend):
-                    raise ValueError("unsupported COPY unit")
-                prepared.append(ExecUnit(None, unit.call))
-            else:
-                raise ValueError(f"unsupported op {unit.root_op}")
+                    raise ValueError("unsupported COPY call")
+            elif body_op is not Op.SINK:
+                raise ValueError(f"unsupported op {body_op}")
 
         self.backend: CUDABackend = backend
-        self.units = tuple(prepared)
-        deps = _compute_unit_deps(units, resolved_units)
+        self.calls = calls
+        deps = _compute_deps(calls, resolved)
         self._owned_signals: list[Signal] = []
         self._kernel_nodes: list[_KernelNodeState] = []
         self._copy_nodes: list[_CopyNodeState] = []
@@ -254,11 +245,11 @@ class CUDAQueueGraphRunner:
         self._graph_exec: Any | None = None
         self._closed: bool = False
 
-        self._try_build_graph(resolved_units, deps)
+        self._try_build_graph(resolved, deps)
         if self._graph_exec is None:
-            self.queue_ids = [_queue_id(unit) for unit in units]
+            self.queue_ids = [_queue_id(call) for call in calls]
             self._has_copy_ops = 1 in self.queue_ids
-            self.unit_waits, self.unit_signals, signals = _build_queue_sync(units, deps, self.queue_ids)
+            self.unit_waits, self.unit_signals, signals = _build_queue_sync(calls, deps, self.queue_ids)
             self._owned_signals.extend(signals)
             if self._has_copy_ops:
                 self._entry_signal = Signal()
@@ -272,28 +263,28 @@ class CUDAQueueGraphRunner:
             return None
         return self._binding_indices.setdefault(binding, len(self._binding_indices))
 
-    def _add_kernel_nodes(self, dep_nodes: list[Any], unit: ExecUnit[CUDAKernelProgram], bufs: list[Buffer]) -> Any:
+    def _add_kernel_nodes(self, dep_nodes: list[Any], call: Node, bufs: list[Buffer]) -> Any:
         prev = None
-        for spec in unit.program.specs:
-            spec.bind_bufs(bufs)
-            params, param_array = cuda.make_kernel_node_params(spec.func, spec.grid, spec.block, spec.args, spec.shared_mem)
+        for spec in self.backend.make_kernel(call.src[0]).specs:
+            args = spec.args(bufs)
+            params, param_array = cuda.make_kernel_node_params(spec.func, spec.grid, spec.block, args, spec.shared_mem)
             node = cuda.graph_add_kernel_node(self._graph, dep_nodes if prev is None else [prev], params)
             dynamic_args = [
                 (arg_pos, binding_idx)
                 for arg_pos, buf_idx in enumerate(spec.buf_indices)
-                if (binding_idx := self._binding_index(unit.call.src[buf_idx + 1])) is not None
+                if (binding_idx := self._binding_index(call.src[buf_idx + 1])) is not None
             ]
             # CUDA copies arguments when adding the node; retain only state needed for replay updates.
             if dynamic_args:
-                self._kernel_nodes.append(_KernelNodeState(node=node, params=params, param_array=param_array, spec=spec, dynamic_args=dynamic_args))
+                self._kernel_nodes.append(_KernelNodeState(node=node, params=params, param_array=param_array, args=args, dynamic_args=dynamic_args))
             prev = node
         if prev is None:
-            raise ValueError("SINK unit has no kernel specs")
+            raise ValueError("SINK call has no kernel specs")
         return prev
 
-    def _add_copy_node(self, dep_nodes: list[Any], src_copies: dict[CUDABackend, list[Any]], unit: ExecUnit[None], bufs: list[Buffer]) -> Any:
+    def _add_copy_node(self, dep_nodes: list[Any], src_copies: dict[CUDABackend, list[Any]], call: Node, bufs: list[Buffer]) -> Any:
         dst, src = bufs[:2]
-        dst_binding, src_binding = unit.call.src[1:3]
+        dst_binding, src_binding = call.src[1:3]
         dst_idx, src_idx = self._binding_index(dst_binding), self._binding_index(src_binding)
 
         staging = None
@@ -332,8 +323,8 @@ class CUDAQueueGraphRunner:
         changed = False
         for arg_pos, binding_idx in state.dynamic_args:
             addr = addresses[binding_idx]
-            if state.spec.args[arg_pos].value != addr:
-                state.spec.args[arg_pos].value = addr
+            if state.args[arg_pos].value != addr:
+                state.args[arg_pos].value = addr
                 changed = True
         if changed:
             cuda.graph_exec_kernel_node_set_params(self._graph_exec, state.node, state.params)
@@ -348,19 +339,19 @@ class CUDAQueueGraphRunner:
             state.params.dstDevice = addresses[state.dst_idx]
         cuda.graph_exec_memcpy_node_set_params(self._graph_exec, state.node, state.params, ctx=state.memcpy_ctx)
 
-    def _try_build_graph(self, resolved_units: list[list[Buffer]], deps: list[list[int]]) -> None:
+    def _try_build_graph(self, resolved: list[list[Buffer]], deps: list[list[int]]) -> None:
         cuda.ctx_set_current(self.backend.context)
         src_copies: dict[CUDABackend, list[Any]] = {}
         try:
             self._graph = cuda.graph_create()
             unit_nodes: list[Any] = []
 
-            for idx, unit in enumerate(self.units):
+            for idx, call in enumerate(self.calls):
                 dep_nodes = [unit_nodes[d] for d in deps[idx]]
-                if unit.program is not None:
-                    node = self._add_kernel_nodes(dep_nodes, unit, resolved_units[idx])
+                if call.src[0].op is Op.COPY:
+                    node = self._add_copy_node(dep_nodes, src_copies, call, resolved[idx])
                 else:
-                    node = self._add_copy_node(dep_nodes, src_copies, unit, resolved_units[idx])
+                    node = self._add_kernel_nodes(dep_nodes, call, resolved[idx])
                 unit_nodes.append(node)
 
             # Allow source reuse as soon as all its copies finish.
@@ -376,7 +367,7 @@ class CUDAQueueGraphRunner:
                 self._owned_signals.append(self._staging_event)
                 self._staging_event.record(self.backend.compute_queue.stream)
             if DEBUG >= 1:
-                print(f"graph runner: instantiated {len(self.units)} units ({sum(u.root_op is Op.COPY for u in self.units)} copies)")
+                print(f"graph runner: instantiated {len(self.calls)} calls ({sum(c.src[0].op is Op.COPY for c in self.calls)} copies)")
         except Exception as e:
             tb = traceback.format_exc()
             warnings.warn(f"CUDA graph construction failed, falling back to queue mode: {e}\n{tb}", stacklevel=2)
@@ -408,17 +399,16 @@ class CUDAQueueGraphRunner:
             self.backend.compute_queue.signal(self._entry_signal)
             self.backend.copy_queue.wait(self._entry_signal)
 
-        for idx, unit in enumerate(self.units):
+        for idx, call in enumerate(self.calls):
             q = queues[self.queue_ids[idx]]
-            bufs = [buf.ensure_allocated() for buf in unit.resolve(bindings)]
+            bufs = [buf.ensure_allocated() for buf in call_buffers(call, bindings)]
             for sig in self.unit_waits[idx]:
                 q.wait(sig)
 
-            if unit.program is not None:
-                for spec in unit.program.specs:
-                    self.backend._launch_spec(spec, bufs)
-            else:
+            if call.src[0].op is Op.COPY:
                 self._dispatch_copy_queue(bufs)
+            else:
+                self.backend.make_kernel(call.src[0])(bufs)
 
             if (sig := self.unit_signals[idx]) is not None:
                 q.signal(sig)

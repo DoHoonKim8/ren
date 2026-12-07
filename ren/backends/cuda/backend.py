@@ -1,7 +1,7 @@
 from fractions import Fraction
 from typing import Any, ClassVar
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cached_property
 import ctypes
 import os
@@ -50,12 +50,11 @@ class CUDAKernelSpec:
     grid: tuple[int, ...]
     block: tuple[int, ...]
     shared_mem: int
-    args: list[Any]
+    fixed_args: list[Any]
     buf_indices: tuple[int, ...]
 
-    def bind_bufs(self, bufs: list[Buffer]) -> None:
-        for i, buf_idx in enumerate(self.buf_indices):
-            self.args[i].value = int(bufs[buf_idx]._buf)
+    def args(self, bufs: list[Buffer]) -> list[Any]:
+        return [ctypes.c_void_p(int(bufs[i]._buf)) for i in self.buf_indices] + self.fixed_args
 
 
 @dataclass
@@ -64,8 +63,9 @@ class CUDAKernelProgram:
     backend: CUDABackend
 
     def __call__(self, bufs: list[Buffer]) -> None:
+        cuda.ctx_set_current(self.backend.context)
         for spec in self.specs:
-            self.backend._launch_spec(spec, bufs)
+            self.backend.compute_queue.launch(spec.func, spec.grid, spec.block, spec.args(bufs), spec.shared_mem)
 
 
 class CUDABackend(Backend):
@@ -115,7 +115,7 @@ class CUDABackend(Backend):
         self.tables = Tables(device)
         self._block_size_cache: dict[tuple, int] = {}
         self._kernel_cache: dict[tuple[str, str], tuple[Any, Any]] = {}
-        self._make_kernel_cache: dict[Node, list[CUDAKernelSpec]] = {}
+        self._make_kernel_cache: dict[Node, CUDAKernelProgram] = {}
         # We can't allocate buffers in the constructor, so set default rng lazily
         self._default_rng: ChaChaRng | None = None
         if DEBUG >= 1:
@@ -143,11 +143,6 @@ class CUDABackend(Backend):
         if ctype is None:
             ctype = _coeff_ctype(buf.dtype)
         return ctypes.c_void_p(int(buf._buf) + offset_elements * ctypes.sizeof(ctype))
-
-    def _launch_spec(self, spec: CUDAKernelSpec, bufs: list[Buffer]) -> None:
-        spec.bind_bufs(bufs)
-        cuda.ctx_set_current(self.context)
-        self.compute_queue.launch(spec.func, spec.grid, spec.block, spec.args, spec.shared_mem)
 
     def _launch_dims(self, func: Any, size: int, shared_mem: int = 0) -> tuple[tuple[int], tuple[int]]:
         block_hint = self._get_optimal_block_size(func, shared_mem)
@@ -204,14 +199,13 @@ class CUDABackend(Backend):
 
     def make_kernel(self, ast: Node) -> CUDAKernelProgram:
         # The body, its order and definition boundaries determine rendering and launch planning.
-        if (launches := self._make_kernel_cache.get(ast)) is None:
+        if (program := self._make_kernel_cache.get(ast)) is None:
             spec = codegen.lower_kernel(ast, SUPPORTED_DTYPES)
             rendered = self.renderer.render(spec)
             cuda.ctx_set_current(self.context)
             funcs = tuple(self._compile(kernel) for kernel in rendered)
-            launches = self._make_kernel_cache[ast] = self._build_launch_specs(spec, funcs)
-        # Each execution unit owns its argument cells; graph replay patches them in place.
-        return CUDAKernelProgram([replace(launch, args=[type(arg)(arg.value) for arg in launch.args]) for launch in launches], self)
+            program = self._make_kernel_cache[ast] = CUDAKernelProgram(self._build_launch_specs(spec, funcs), self)
+        return program
 
     def _compile(self, rendered: RenderedKernel) -> Any:
         cached = self._kernel_cache.get(rendered.cache_key)
@@ -261,27 +255,14 @@ class CUDABackend(Backend):
         ring = spec.ring
         size = ring.n * len(ring.moduli)
         grid, block = self._launch_dims(func, size)
-        all_slots = spec.argument_slots
-        args: list[Any] = [ctypes.c_void_p() for _ in all_slots]
-        args.append(ctypes.c_ulonglong(size))
-        buf_indices = all_slots
-        return [
-            CUDAKernelSpec(
-                func=func,
-                grid=grid,
-                block=block,
-                shared_mem=0,
-                args=args,
-                buf_indices=buf_indices,
-            )
-        ]
+        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=[ctypes.c_ulonglong(size)], buf_indices=spec.slots)]
 
     def _build_ntt_launch(self, spec: KernelSpec, funcs: tuple[Any, ...], *, node: Node) -> list[CUDAKernelSpec]:
         """Apply the forward schedule to the renderer's compiled kernels."""
         out_slot = spec.output_slots[0]
         in_slot = self._get_input_slot(node.src[0])
         ring = spec.ring
-        n_power = ring.n.bit_length() - 1
+        logn = ctypes.c_int(ring.n.bit_length() - 1)
         num_primes = len(ring.moduli)
         schedule = _select_ntt_schedule(self.arch, ring, inverse=False)
 
@@ -292,27 +273,10 @@ class CUDABackend(Backend):
 
         specs: list[CUDAKernelSpec] = []
         for i, (phase, func) in enumerate(zip(schedule, funcs, strict=True)):
-            args: list[Any] = [
-                ctypes.c_void_p(),
-                ctypes.c_void_p(),
-                psis_ptr,
-                primes_ptr,
-                p_inv_ptr,
-                ctypes.c_int(n_power),
-                ctypes.c_int(phase.logm),
-                ctypes.c_int(phase.outer_count),
-            ]
-            buf_indices = (in_slot, out_slot) if i == 0 else (out_slot, out_slot)
-            specs.append(
-                CUDAKernelSpec(
-                    func=func,
-                    grid=(*phase.grid_xy, num_primes),
-                    block=phase.block,
-                    shared_mem=phase.shared_bytes,
-                    args=args,
-                    buf_indices=buf_indices,
-                )
-            )
+            args = [psis_ptr, primes_ptr, p_inv_ptr, logn, ctypes.c_int(phase.logm), ctypes.c_int(phase.outer_count)]
+            slots = (in_slot, out_slot) if i == 0 else (out_slot, out_slot)
+            grid = (*phase.grid_xy, num_primes)
+            specs.append(CUDAKernelSpec(func=func, grid=grid, block=phase.block, shared_mem=phase.shared_bytes, fixed_args=args, buf_indices=slots))
         return specs
 
     def _build_intt_launch(self, spec: KernelSpec, funcs: tuple[Any, ...], *, node: Node) -> list[CUDAKernelSpec]:
@@ -320,7 +284,7 @@ class CUDABackend(Backend):
         out_slot = spec.output_slots[0]
         in_slot = self._get_input_slot(node.src[0])
         ring = spec.ring
-        n_power = ring.n.bit_length() - 1
+        logn = ctypes.c_int(ring.n.bit_length() - 1)
         num_primes = len(ring.moduli)
         schedule = _select_ntt_schedule(self.arch, ring, inverse=True)
 
@@ -332,28 +296,10 @@ class CUDABackend(Backend):
 
         specs: list[CUDAKernelSpec] = []
         for i, (phase, func) in enumerate(zip(schedule, funcs, strict=True)):
-            args: list[Any] = [
-                ctypes.c_void_p(),
-                ctypes.c_void_p(),
-                psis_inv_ptr,
-                primes_ptr,
-                p_inv_ptr,
-                n_inv_ptr,
-                ctypes.c_int(n_power),
-                ctypes.c_int(phase.logm),
-                ctypes.c_int(phase.outer_count),
-            ]
-            buf_indices = (in_slot, out_slot) if i == 0 else (out_slot, out_slot)
-            specs.append(
-                CUDAKernelSpec(
-                    func=func,
-                    grid=(*phase.grid_xy, num_primes),
-                    block=phase.block,
-                    shared_mem=phase.shared_bytes,
-                    args=args,
-                    buf_indices=buf_indices,
-                )
-            )
+            args = [psis_inv_ptr, primes_ptr, p_inv_ptr, n_inv_ptr, logn, ctypes.c_int(phase.logm), ctypes.c_int(phase.outer_count)]
+            slots = (in_slot, out_slot) if i == 0 else (out_slot, out_slot)
+            grid = (*phase.grid_xy, num_primes)
+            specs.append(CUDAKernelSpec(func=func, grid=grid, block=phase.block, shared_mem=phase.shared_bytes, fixed_args=args, buf_indices=slots))
         return specs
 
     def _build_random_launch(self, spec: KernelSpec, funcs: tuple[Any, ...], *, node: Node) -> list[CUDAKernelSpec]:
@@ -390,9 +336,7 @@ class CUDABackend(Backend):
         rt = self.tables.ring(ring)
         _validate_chacha_blocks((dist.h + 15) // 16)
         num_threads = 256
-        args: list[Any] = [
-            ctypes.c_void_p(),
-            ctypes.c_void_p(),
+        args = [
             ctypes.c_void_p(int(rt.primes._buf)),
             ctypes.c_void_p(int(rt.mont_p_inv._buf)),
             ctypes.c_void_p(int(rt.mont_r2._buf)),
@@ -401,25 +345,14 @@ class CUDABackend(Backend):
             ctypes.c_ulonglong(len(ring.moduli)),
             ctypes.c_ulonglong(dist.h),
         ]
-        return [
-            CUDAKernelSpec(
-                func=func,
-                grid=(1,),
-                block=(num_threads,),
-                shared_mem=0,
-                args=args,
-                buf_indices=(out_slot, key_slot),
-            )
-        ]
+        return [CUDAKernelSpec(func=func, grid=(1,), block=(num_threads,), shared_mem=0, fixed_args=args, buf_indices=(out_slot, key_slot))]
 
     def _build_random_ternary_launch(self, spec: KernelSpec, func: Any, out_slot: int, key_slot: int, stream_id: int) -> list[CUDAKernelSpec]:
         ring = spec.ring
         rt = self.tables.ring(ring)
         _validate_chacha_blocks(ring.n)
         num_threads = ring.n
-        args: list[Any] = [
-            ctypes.c_void_p(),
-            ctypes.c_void_p(),
+        args = [
             ctypes.c_void_p(int(rt.primes._buf)),
             ctypes.c_void_p(int(rt.mont_p_inv._buf)),
             ctypes.c_void_p(int(rt.mont_r2._buf)),
@@ -428,7 +361,7 @@ class CUDABackend(Backend):
             ctypes.c_ulonglong(len(ring.moduli)),
         ]
         grid, block = self._launch_dims(func, num_threads)
-        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, args=args, buf_indices=(out_slot, key_slot))]
+        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(out_slot, key_slot))]
 
     def _build_random_uniform_bounded_launch(
         self, spec: KernelSpec, func: Any, out_slot: int, key_slot: int, stream_id: int, bound: int
@@ -439,9 +372,7 @@ class CUDABackend(Backend):
         rt = self.tables.ring(ring)
         _validate_chacha_blocks(ring.n)
         num_threads = ring.n
-        args: list[Any] = [
-            ctypes.c_void_p(),
-            ctypes.c_void_p(),
+        args = [
             ctypes.c_void_p(int(rt.primes._buf)),
             ctypes.c_void_p(int(rt.mont_p_inv._buf)),
             ctypes.c_void_p(int(rt.mont_r2._buf)),
@@ -451,23 +382,17 @@ class CUDABackend(Backend):
             ctypes.c_ulonglong(len(ring.moduli)),
         ]
         grid, block = self._launch_dims(func, num_threads)
-        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, args=args, buf_indices=(out_slot, key_slot))]
+        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(out_slot, key_slot))]
 
     def _build_random_uniform_mod_q_launch(self, spec: KernelSpec, func: Any, out_slot: int, key_slot: int, stream_id: int) -> list[CUDAKernelSpec]:
         ring = spec.ring
         rt = self.tables.ring(ring)
-        _validate_chacha_blocks(ring.n * len(ring.moduli))
-        num_threads = ring.n * len(ring.moduli)
-        args: list[Any] = [
-            ctypes.c_void_p(),
-            ctypes.c_void_p(),
-            ctypes.c_void_p(int(rt.primes._buf)),
-            ctypes.c_ulonglong(stream_id),
-            ctypes.c_ulonglong(ring.n),
-            ctypes.c_ulonglong(len(ring.moduli)),
-        ]
+        num_primes = len(ring.moduli)
+        num_threads = ring.n * num_primes
+        _validate_chacha_blocks(num_threads)
+        args = [ctypes.c_void_p(int(rt.primes._buf)), ctypes.c_ulonglong(stream_id), ctypes.c_ulonglong(ring.n), ctypes.c_ulonglong(num_primes)]
         grid, block = self._launch_dims(func, num_threads)
-        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, args=args, buf_indices=(out_slot, key_slot))]
+        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(out_slot, key_slot))]
 
     def _build_random_discrete_gaussian_launch(
         self, spec: KernelSpec, func: Any, out_slot: int, key_slot: int, stream_id: int, stdev: Fraction
@@ -481,9 +406,7 @@ class CUDABackend(Backend):
         match plan.sample_combination_table:
             case None:
                 _validate_chacha_blocks(ring.n)
-                args: list[Any] = [
-                    ctypes.c_void_p(),
-                    ctypes.c_void_p(),
+                args = [
                     ctypes.c_void_p(int(rt.primes._buf)),
                     ctypes.c_void_p(int(rt.mont_p_inv._buf)),
                     ctypes.c_void_p(int(rt.mont_r2._buf)),
@@ -495,9 +418,7 @@ class CUDABackend(Backend):
                 grid, block = self._launch_dims(func, num_threads)
             case Buffer():
                 _validate_chacha_blocks(ring.n << (plan.sample_combination_table.size - 1))
-                args: list[Any] = [
-                    ctypes.c_void_p(),
-                    ctypes.c_void_p(),
+                args = [
                     ctypes.c_void_p(int(rt.primes._buf)),
                     ctypes.c_void_p(int(rt.mont_p_inv._buf)),
                     ctypes.c_void_p(int(rt.mont_r2._buf)),
@@ -516,7 +437,7 @@ class CUDABackend(Backend):
                 block = (1 << (plan.sample_combination_table.size - 1), 1 << (8 - plan.sample_combination_table.size))
                 grid = ((ring.n + block[1] - 1) // block[1],)
 
-        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, args=args, buf_indices=(out_slot, key_slot))]
+        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(out_slot, key_slot))]
 
     def _build_to_rns_launch(self, spec: KernelSpec, funcs: tuple[Any, ...], *, node: Node) -> list[CUDAKernelSpec]:
         out_slot = spec.output_slots[0]
@@ -526,25 +447,15 @@ class CUDABackend(Backend):
         in_slot = self._get_input_slot(node.src[0])
         launch_size = ring.n * len(ring.moduli)
         grid, block = self._launch_dims(func, launch_size)
-        return [
-            CUDAKernelSpec(
-                func=func,
-                grid=grid,
-                block=block,
-                shared_mem=0,
-                args=[
-                    ctypes.c_void_p(),
-                    ctypes.c_void_p(),
-                    ctypes.c_ulonglong(ring.n),
-                    ctypes.c_ulonglong(len(ring.moduli)),
-                    ctypes.c_void_p(int(rt.primes._buf)),
-                    ctypes.c_void_p(int(rt.mont_p_inv._buf)),
-                    ctypes.c_void_p(int(rt.mont_r2._buf)),
-                    ctypes.c_void_p(int(rt.mont_radix32._buf)),
-                ],
-                buf_indices=(in_slot, out_slot),
-            )
+        args = [
+            ctypes.c_ulonglong(ring.n),
+            ctypes.c_ulonglong(len(ring.moduli)),
+            ctypes.c_void_p(int(rt.primes._buf)),
+            ctypes.c_void_p(int(rt.mont_p_inv._buf)),
+            ctypes.c_void_p(int(rt.mont_r2._buf)),
+            ctypes.c_void_p(int(rt.mont_radix32._buf)),
         ]
+        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(in_slot, out_slot))]
 
     def _build_from_rns_launch(self, spec: KernelSpec, funcs: tuple[Any, ...], *, node: Node) -> list[CUDAKernelSpec]:
         out_slot = spec.output_slots[0]
@@ -554,28 +465,18 @@ class CUDABackend(Backend):
         in_slot = self._get_input_slot(node.src[0])
         launch_size = ring.n  # one thread per coefficient
         grid, block = self._launch_dims(func, launch_size)
-        return [
-            CUDAKernelSpec(
-                func=func,
-                grid=grid,
-                block=block,
-                shared_mem=0,
-                args=[
-                    ctypes.c_void_p(),  # src (RNS Montgomery, in_slot)
-                    ctypes.c_void_p(),  # dst (signed u32 limbs, out_slot)
-                    ctypes.c_ulonglong(ring.n),
-                    ctypes.c_void_p(int(rt.primes._buf)),
-                    ctypes.c_void_p(int(rt.mont_p_inv._buf)),
-                    ctypes.c_void_p(int(rt.mont_r2._buf)),
-                    ctypes.c_void_p(int(rt.mont_radix32._buf)),
-                    ctypes.c_void_p(int(rt.crt_inverses._buf)),
-                    ctypes.c_void_p(int(rt.crt_partial_prods._buf)),
-                    ctypes.c_void_p(int(rt.crt_q._buf)),
-                    ctypes.c_void_p(int(rt.crt_q_half._buf)),
-                ],
-                buf_indices=(in_slot, out_slot),
-            )
+        args = [
+            ctypes.c_ulonglong(ring.n),
+            ctypes.c_void_p(int(rt.primes._buf)),
+            ctypes.c_void_p(int(rt.mont_p_inv._buf)),
+            ctypes.c_void_p(int(rt.mont_r2._buf)),
+            ctypes.c_void_p(int(rt.mont_radix32._buf)),
+            ctypes.c_void_p(int(rt.crt_inverses._buf)),
+            ctypes.c_void_p(int(rt.crt_partial_prods._buf)),
+            ctypes.c_void_p(int(rt.crt_q._buf)),
+            ctypes.c_void_p(int(rt.crt_q_half._buf)),
         ]
+        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(in_slot, out_slot))]
 
     def _build_rescale_launch(self, spec: KernelSpec, funcs: tuple[Any, ...], *, node: Node) -> list[CUDAKernelSpec]:
         out_slot = spec.output_slots[0]
@@ -589,9 +490,7 @@ class CUDABackend(Backend):
         dst_rt = self.tables.ring(dst_ring)
         rescale_rt = self.tables.rescale(src_ring, dst_ring)
 
-        args: list[Any] = [
-            ctypes.c_void_p(),
-            ctypes.c_void_p(),
+        args = [
             ctypes.c_ulonglong(n),
             ctypes.c_void_p(int(src_rt.primes._buf)),
             ctypes.c_void_p(int(dst_rt.primes._buf)),
@@ -605,23 +504,11 @@ class CUDABackend(Backend):
             ctypes.c_void_p(int(rescale_rt.inv_prod_mont._buf)),
         ]
         if not dst_ring.is_quotient_of(src_ring):
-            args.extend([
-                ctypes.c_void_p(int(rescale_rt.added_prod_removed_mont._buf)),
-                ctypes.c_void_p(int(rescale_rt.added_prod_dst_mont._buf)),
-            ])
+            args.extend([ctypes.c_void_p(int(rescale_rt.added_prod_removed_mont._buf)), ctypes.c_void_p(int(rescale_rt.added_prod_dst_mont._buf))])
 
         grid, block = self._launch_dims(func, n)
         in_slot = self._get_input_slot(node.src[0])
-        return [
-            CUDAKernelSpec(
-                func=func,
-                grid=grid,
-                block=block,
-                shared_mem=0,
-                args=args,
-                buf_indices=(in_slot, out_slot),
-            )
-        ]
+        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(in_slot, out_slot))]
 
     def _build_to_ring_launch(self, spec: KernelSpec, funcs: tuple[Any, ...], *, node: Node) -> list[CUDAKernelSpec]:
         out_slot = spec.output_slots[0]
@@ -641,11 +528,7 @@ class CUDABackend(Backend):
             # Pure reindexing among shared primes: no CRT work required.
             launch_size = n_coeffs * num_dst
             grid, block = self._launch_dims(func, launch_size)
-            args: list[Any] = [
-                ctypes.c_void_p(),
-                ctypes.c_void_p(),
-                ctypes.c_ulonglong(n_coeffs),
-            ]
+            args = [ctypes.c_ulonglong(n_coeffs)]
         elif is_prefix_extend:
             bc = self.tables.base_change(src_ring, dst_ring)
             dst_rt = self.tables.ring(dst_ring)
@@ -654,8 +537,6 @@ class CUDABackend(Backend):
             launch_size = n_coeffs * num_dst
             grid, block = self._launch_dims(func, launch_size)
             args = [
-                ctypes.c_void_p(),
-                ctypes.c_void_p(),
                 ctypes.c_ulonglong(n_coeffs),
                 ctypes.c_void_p(int(dst_rt.primes._buf)),
                 ctypes.c_void_p(int(dst_rt.mont_p_inv._buf)),
@@ -672,8 +553,6 @@ class CUDABackend(Backend):
             # tables for the remaining destinations.
             grid, block = self._launch_dims(func, n_coeffs)
             args = [
-                ctypes.c_void_p(),
-                ctypes.c_void_p(),
                 ctypes.c_ulonglong(n_coeffs),
                 ctypes.c_void_p(int(src_rt.primes._buf)),
                 ctypes.c_void_p(int(dst_rt.primes._buf)),
@@ -685,16 +564,7 @@ class CUDABackend(Backend):
                 ctypes.c_void_p(int(bc.prod_r2_scaled._buf)),
             ]
 
-        return [
-            CUDAKernelSpec(
-                func=func,
-                grid=grid,
-                block=block,
-                shared_mem=0,
-                args=args,
-                buf_indices=(in_slot, out_slot),
-            )
-        ]
+        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(in_slot, out_slot))]
 
 
 __all__ = ["CUDABackend"]

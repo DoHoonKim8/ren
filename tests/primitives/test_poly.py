@@ -272,15 +272,37 @@ def test_realize_restores_gc_after_scheduling_failure(monkeypatch, enabled):
 def test_realize_releases_old_graph_before_execution(monkeypatch):
     p = (Poly([1, 2, 3, 4], large_prime_ring(4)) + 1) * 3
     old_node = weakref.ref(p.node)
-    run = poly_module.run_exec_units
+    run = poly_module.run_linear
 
-    def execute(units):
+    def execute(linear):
         assert old_node() is None
-        return run(units)
+        return run(linear)
 
-    monkeypatch.setattr(poly_module, "run_exec_units", execute)
+    monkeypatch.setattr(poly_module, "run_linear", execute)
     p.realize()
     assert p.tolist() == [6, 6, 9, 12]
+
+
+def test_realize_releases_inputs_after_last_use(monkeypatch):
+    from ren.backends.python import PythonProgram
+
+    ring = large_prime_ring(4)
+    sources = [Poly([i] * ring.n, ring, device="python").realize() for i in (1, 2)]
+    refs = [weakref.ref(p.node.base.buffer) for p in sources]
+    outputs = [p + p for p in sources]
+    del sources
+
+    live_inputs = []
+    execute = PythonProgram.__call__
+
+    def observe(program, bufs):
+        live_inputs.append(sum(ref() is not None for ref in refs))
+        return execute(program, bufs)
+
+    monkeypatch.setattr(PythonProgram, "__call__", observe)
+    realize(*outputs)
+    assert live_inputs == [2, 1]
+    assert [p.tolist() for p in outputs] == [[2] * ring.n, [4] * ring.n]
 
 
 def test_clone_outputs_have_independent_buffers():

@@ -22,7 +22,7 @@ def lower_kernel(ast: Node, supported: frozenset[DType]) -> KernelSpec:
         raise ValueError("kernel requires a SINK")
     specialized = _specialized.match(kernel.ast) is True
     validate(kernel.program, spec.specialized if specialized else spec.modular)
-    slots = kernel.argument_slots
+    slots = kernel.slots
     if len(set(slots)) != len(slots):
         raise ValueError("kernel requires one PARAM definition per slot")
     if {n for n in kernel.program if n.op is Op.STORE} != set(kernel.stores):

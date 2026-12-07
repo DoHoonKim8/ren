@@ -6,6 +6,7 @@ from math import pi, cos, sin
 from flint import fmpz_poly
 
 
+from ren.buffer import Buffer
 from ren.dtype import DType, dtypes
 from ren.poly import Poly
 from ren.ir.node import Node, ParamArg
@@ -123,6 +124,14 @@ def neg_convolve(arr1: list[int], arr2: list[int], *, n: int, q: int) -> list[in
     return [int(product[i] - product[i + n]) % q for i in range(n)]
 
 
+def run_kernel(ast: Node, bufs: Sequence[Buffer]) -> None:
+    """Compile and run a compute SINK with buffers in CALL slot order."""
+    from ren.engine.realize import compile_linear, run_linear
+    from ren.ir import Op
+
+    run_linear(compile_linear(Node(Op.LINEAR, src=(ast.call(*(Node.from_buffer(buf) for buf in bufs)),))))
+
+
 def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dtype: DType) -> list[int]:
     """Evaluate a scalar graph elementwise over input columns on the default device.
 
@@ -130,7 +139,7 @@ def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dt
     """
     import numpy as np
 
-    from ren.buffer import Buffer, BufferSpec
+    from ren.buffer import BufferSpec
     from ren.device import Device
     from ren.ir import Op
     from ren.kernel import KernelInfo
@@ -150,7 +159,7 @@ def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dt
         return buf
 
     bufs = [buffer(out_dtype), *(buffer(dtype, column) for column in columns)]
-    Device[Device.DEFAULT].make_kernel(ast)(bufs)
+    run_kernel(ast, bufs)
     out = memoryview(bytearray(bufs[0].nbytes))
     bufs[0].copyout(out)
     return [int(v) for v in np.frombuffer(out, dtype=out_dtype.fmt)]
