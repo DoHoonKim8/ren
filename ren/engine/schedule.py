@@ -72,7 +72,7 @@ def _schedule_body(root: Node, tile_size: int) -> tuple[Node, tuple[Node, ...]]:
 
 
 def schedule(root: Node) -> tuple[Node, dict[Node, Node]]:
-    """Schedule a computation graph into an ordered LINEAR of CALLs."""
+    """Schedule the graph as a LINEAR of CALLs, leaving temporary ALLOCs for the memory planner."""
     assert root.op is Op.SINK, f"schedule expects SINK root, got {root.op}"
 
     original_outputs = root.src
@@ -82,7 +82,10 @@ def schedule(root: Node) -> tuple[Node, dict[Node, Node]]:
     bindings: list[Node] = []
     body = rewrite(root, rules.capture(bindings), bottom_up=True, name="export")
     linear, output_nodes = _schedule_body(body, DOT_TILE.value)
-    root = rewrite(Node.sink(linear, *output_nodes), rules.instantiate(bindings) + rules.resolve_calls, name="resolve_calls")
+    # Result buffers outlive this schedule.
+    held = {value.storage_base for value in output_nodes}
+    root = rewrite(Node.sink(linear, *output_nodes), rules.instantiate(bindings, held), bottom_up=True, name="instantiate")
+    root = rewrite(root, rules.resolve_calls, name="resolve_calls")
     linear, output_nodes = root.src[0], root.src[1:]
     calls = (node for node in linear.toposort() if node.op is Op.CALL)
     linear = Node(Op.LINEAR, src=tuple(call.src[0].call(*(arg.buffer_binding for arg in call.inputs)) for call in calls))

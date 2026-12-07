@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from itertools import count
 
 from ren.engine.pattern import Gate, RuleSet, pat, rewrite, rules
@@ -21,8 +21,12 @@ def capture(bindings: list[Node]) -> RuleSet:
     return rules([(pat(Op.BUFFER).unwrap(Op.BUFFER_VIEW, outer="node"), bind)]) + number_allocs()
 
 
-def instantiate(sources: Sequence[Node]) -> RuleSet:
-    """Bind a scheduled body to the arguments and buffers of one call."""
+def instantiate(sources: Sequence[Node], held: Collection[Node] = ()) -> RuleSet:
+    """Bind a scheduled body to the arguments of one call.
+
+    Give each held ALLOC a dedicated buffer and each remaining ALLOC a fresh
+    identity for the memory planner.
+    """
 
     def bind_param(param: Node) -> Gate:
         slot = param.arg.slot
@@ -34,7 +38,8 @@ def instantiate(sources: Sequence[Node]) -> RuleSet:
         return Gate(source)
 
     def bind_alloc(alloc: Node) -> Gate:
-        return Gate(Node.new_buffer(alloc.device, alloc.size, alloc.dtype))
+        make = Node.new_buffer if alloc in held else Node.alloc
+        return Gate(make(alloc.device, alloc.size, alloc.dtype))
 
     return rules([(pat.param(Op.PARAM), bind_param), (pat.alloc(Op.ALLOC), bind_alloc)])
 

@@ -112,6 +112,7 @@ def test_reusable_multi_output_call_allocates_each_output_per_invocation():
     first, second = (rewrite(linear.call(source), resolve_calls).src[0] for _ in range(2))
 
     assert first.src[2] is second.src[2] is source
+    assert first.src[1].op is first.src[3].op is Op.ALLOC
     assert len({first.src[1], first.src[3], second.src[1], second.src[3]}) == 4
 
 

@@ -1,4 +1,4 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -40,17 +40,6 @@ class ExecUnit[P: Program | None = Program]:
 
     def __call__[Q: Program](self: ExecUnit[Q], bindings: Sequence[Buffer] = ()) -> None:
         self.program([buf.ensure_allocated() for buf in self.resolve(bindings)])
-
-
-def rewrite_buffers(root: Node, replace_buffer: Callable[[Node, Buffer], Node | None]) -> Node:
-    """Rewrite concrete buffer bindings while leaving callable bodies opaque."""
-    return root.map(
-        lambda node: (
-            replace_buffer(node, node.buffer)
-            if node.op is Op.BUFFER or (node.op is Op.BUFFER_VIEW and unwrap_view(node)[0].op is Op.BUFFER)
-            else None
-        )
-    )
 
 
 def unwrap_view(node: Node) -> tuple[Node, int, int]:
@@ -151,21 +140,10 @@ _lowerers = {
 }
 
 
-def make_exec_units(linear: Node, assigned: dict[Buffer, Buffer] | None = None) -> list[ExecUnit]:
+def make_exec_units(linear: Node) -> list[ExecUnit]:
     """Lower a LINEAR schedule into executable units."""
     assert linear.op is Op.LINEAR
     with trace("make_exec_units"):
-        if assigned:
-            replacement_nodes: dict[Buffer, Node] = {}
-
-            def replace_assigned(_node: Node, buf: Buffer) -> Node | None:
-                if (replacement := assigned.get(buf)) is None:
-                    return None
-                if (node := replacement_nodes.get(replacement)) is None:
-                    node = replacement_nodes[replacement] = Node.from_buffer(replacement)
-                return node
-
-            linear = rewrite_buffers(linear, replace_assigned)
         return [_lowerers[call.src[0].op](call) for call in linear.src]
 
 

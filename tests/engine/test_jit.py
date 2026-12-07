@@ -841,9 +841,9 @@ def test_jit_capture_replans_intermediate_buffers(monkeypatch: pytest.MonkeyPatc
     plan_memory = jit_module.plan_memory
     planned: set[Buffer] = set()
 
-    def track_plan(linear, noopt_buffers):
-        assigned = plan_memory(linear, noopt_buffers)
-        planned.update(assigned.values())
+    def track_plan(linear):
+        assigned = plan_memory(linear)
+        planned.update(node.buffer for node in assigned.values() if node.buffer.base is not node.buffer)
         return assigned
 
     monkeypatch.setattr(jit_module, "plan_memory", track_plan)
@@ -1538,29 +1538,33 @@ def test_prune_preserves_nonfirst_constant_output(monkeypatch):
     from ren.engine.jit import _prepare_prune
     from ren.engine.memory import plan_memory
 
-    x, a, b, y = (Node.new_buffer("python", 8, dtypes.uint32) for _ in range(4))
+    x, y = (Node.new_buffer("python", 8, dtypes.uint32) for _ in range(2))
+    a, b = (Node.alloc("python", 8, dtypes.uint32) for _ in range(2))
     p0, p1, p2 = (Node.param(i, x) for i in range(3))
     first = Node(Op.CALL, src=(Node.sink(p0.store(Node.const(1)), p1.store(Node.const(2))), a, b))
     second = Node(Op.CALL, src=(Node.sink(p0.store(p1 + p2)), y, x, b))
     linear = Node(Op.LINEAR, src=(first, second))
 
     def lower(onetime):
-        assert onetime.src == (first,)
+        (call,) = onetime.src
+        assert call.src[0] is first.src[0] and all(source.op is Op.BUFFER for source in call.inputs)
 
         def constants(bufs):
             for value, buf in enumerate(bufs, 1):
                 buf.copyin(memoryview(bytes([value]) * buf.nbytes))
 
-        return [ExecUnit(constants, first)]
+        return [ExecUnit(constants, call)]
 
     monkeypatch.setattr(importlib.import_module("ren.engine.jit"), "make_exec_units", lower)
     replay = _prepare_prune(linear, [x.buffer])
-    assert replay.src == (second,)
-    assert bytes(b.buffer.as_buffer()) == bytes([2]) * b.buffer.nbytes
-    # Preparation precedes memory planning: every constant output is allocated
-    # and therefore excluded from the replay arena, without a snapshot copy.
-    assigned = plan_memory(replay, {y.buffer})
-    assert a.buffer not in assigned and b.buffer not in assigned
+    (call,) = replay.src
+    assert call.src[0] is second.src[0] and call.inputs[:2] == (y, x)
+    kept = call.inputs[2]
+    assert kept.op is Op.BUFFER
+    assert bytes(kept.buffer.as_buffer()) == bytes([2]) * kept.buffer.nbytes
+    # Pruning binds constant outputs before memory planning. Replay reads the same buffers
+    # without a snapshot.
+    assert plan_memory(replay) == {}
 
 
 def test_jit_bound_method_keeps_owner_alive():

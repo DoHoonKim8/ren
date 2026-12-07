@@ -15,8 +15,8 @@ from ren.buffer import Buffer
 from ren.context import DEBUG, GRAPH
 from ren.device import Device
 from ren.dtype import DType
-from ren.engine.memory import plan_memory
-from ren.engine.realize import ExecUnit, call_buffers, capturing, make_exec_units, rewrite_buffers
+from ren.engine.memory import bind_alloc, plan_memory
+from ren.engine.realize import ExecUnit, capturing, make_exec_units, resolve_buffer, run_exec_units
 from ren.ir import Node, Op
 from ren.kernel import get_output_slots
 from ren.poly import Poly, realize
@@ -88,20 +88,42 @@ def _snapshot_into(dst: Buffer, src: Buffer) -> None:
         dst.copyin(src.as_buffer())
 
 
+def _storage(binding: Node) -> Buffer | Node:
+    """Return the base buffer or unbound storage node used to track writes during capture."""
+    base = binding.storage_base
+    return base.buffer.base if base.op is Op.BUFFER else base
+
+
+def _bind_capture(linear: Node, storage: dict[Node, Node], slots: dict[Buffer, int]) -> Node:
+    """Replace allocation requests with planned storage and captured inputs and outputs with PARAMs."""
+
+    def bind(node: Node) -> Node | None:
+        if node.op is Op.ALLOC:
+            return storage[node]
+        if node.op is Op.BUFFER or (node.op is Op.BUFFER_VIEW and node.storage_base.op is Op.BUFFER):
+            if (slot := slots.get(node.buffer)) is not None:
+                return Node.param(slot, node)
+        return None
+
+    return linear.map(bind)
+
+
 def _prepare_prune(linear: Node, bindings: list[Buffer]) -> Node:
     """Execute input-independent calls once and return the replay calls."""
-    changing = {buf.base for buf in bindings}
+    changing: set[Buffer | Node] = {buf.base for buf in bindings}
     replay, onetime = [], []
     for call in linear.src:
-        bufs = call_buffers(call)
-        if any(buf.base in changing for buf in bufs):
-            changing.update(bufs[slot].base for slot in get_output_slots(call.src[0]))
+        storage = [_storage(source) for source in call.inputs]
+        if any(s in changing for s in storage):
+            changing.update(storage[slot] for slot in get_output_slots(call.src[0]))
             replay.append(call)
         else:
             onetime.append(call)
-    for unit in make_exec_units(linear.replace(src=tuple(onetime))):
-        unit()
-    return linear.replace(src=tuple(replay))
+    # Keep values computed once in dedicated buffers so replay can read them on every invocation.
+    once = linear.replace(src=tuple(onetime))
+    kept = {alloc: bind_alloc(alloc) for alloc in once.toposort() if alloc.op is Op.ALLOC}
+    run_exec_units(make_exec_units(once.substitute(kept)))
+    return linear.replace(src=tuple(replay)).substitute(kept)
 
 
 @dataclass(slots=True)
@@ -133,7 +155,9 @@ class _OutputPlan:
         copies into fresh buffers.
         """
         input_bases = {buf.base for buf in input_bufs}
-        viewed = {buf._base for call in capture_calls for buf in call_buffers(call) if buf._base is not None}
+        # Only bound buffers can alias an output.
+        bound = (resolve_buffer(source, ()) for call in capture_calls for source in call.inputs if source.storage_base.op is Op.BUFFER)
+        viewed = {buf._base for buf in bound if buf._base is not None}
         clones: dict[tuple[Buffer, RingSpec, Domain | None], Poly] = {}
         unowned: dict[int, Poly] = {}
         for p in {id(poly): poly for poly in out_polys}.values():
@@ -388,11 +412,11 @@ class jit[**P, R]:
 
             output_bases = {p.node.base.buffer.base for p in out_polys if p.node.base.op is Op.BUFFER}
 
-            assigned = plan_memory(linear, output_bases | {buf.base for buf in input_bufs})
+            # Only writes to bound buffers can overwrite a captured output.
             written: set[Buffer] = set()
             for call in linear.src:
-                bufs = call_buffers(call)
-                written.update(bufs[slot] for slot in get_output_slots(call.src[0]))
+                outputs = (call.inputs[slot] for slot in get_output_slots(call.src[0]))
+                written.update(resolve_buffer(output, ()) for output in outputs if output.storage_base.op is Op.BUFFER)
 
             if self.static_output:
                 output_plan = _OutputPlan(pool={}, build=lambda _: ret)
@@ -407,20 +431,7 @@ class jit[**P, R]:
                     raise RuntimeError("ren.jit: output buffer still doubles as an input")
             capture_bindings = input_bufs + output_bufs
             binding_slots = {buf: slot for slot, buf in enumerate(capture_bindings)}
-            replacement_nodes: dict[Buffer, Node] = {}
-
-            def replace_buffer(node: Node, buf: Buffer) -> Node | None:
-                if (slot := binding_slots.get(buf)) is not None:
-                    return Node.param(slot, node)
-                if (replacement := assigned.get(buf)) is None:
-                    return None
-                if (replacement_node := replacement_nodes.get(replacement)) is None:
-                    replacement.ensure_allocated()
-                    replacement_node = replacement_nodes[replacement] = Node.from_buffer(replacement)
-                return replacement_node
-
-            linear = rewrite_buffers(linear, replace_buffer)
-            units = tuple(make_exec_units(linear))
+            units = tuple(make_exec_units(_bind_capture(linear, plan_memory(linear), binding_slots)))
 
             plan = CapturedPlan(units, capture_bindings, output_plan, reused_output_bases, frozen_scalars, owner)
 

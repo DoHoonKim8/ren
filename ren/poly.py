@@ -133,11 +133,7 @@ def _schedule_and_lower(polys: list[Poly]) -> list[ExecUnit]:
     # Drop the rewrite map before memory planning.
     del becomes_map
 
-    # Preserve output buffer identities.
-    noopt_buffers = {poly.node.base.buffer.base for poly in polys if poly.node.base.op in {Op.BUFFER, Op.BUFFER_VIEW}}
-
-    assigned = plan_memory(linear, noopt_buffers)
-    return make_exec_units(linear, assigned)
+    return make_exec_units(linear.substitute(plan_memory(linear)))
 
 
 def realize(*values: object) -> None:
