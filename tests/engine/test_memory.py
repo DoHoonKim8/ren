@@ -125,3 +125,38 @@ def test_memory_planner_leaves_bound_storage():
     (planned,) = plan(Node(Op.LINEAR, src=(Node(Op.CALL, src=(Node(Op.SINK), held, temporary)),))).src
     assert planned.inputs[0] is held
     assert planned.inputs[1].buffer.base is not planned.inputs[1].buffer
+
+
+def test_memory_planner_gives_copy_storage_its_own_arena():
+    source = Node.new_buffer("python", 16, dtypes.uint8)
+    copied, temporary = (Node.alloc("python", 16, dtypes.uint8) for _ in range(2))
+    copy = Node(Op.CALL, src=(source.copy_to_device("python"), copied, source))
+    use = Node(Op.CALL, src=(Node(Op.SINK), temporary, copied))
+
+    (planned_use, planned_copy) = plan(Node(Op.LINEAR, src=(use, copy))).src
+
+    target = planned_copy.inputs[0]
+    assert target is planned_use.inputs[1]
+    copy_arena, compute_arena = target.buffer.base, planned_use.inputs[0].buffer.base
+    assert copy_arena is not target.buffer and compute_arena is not planned_use.inputs[0].buffer
+    assert copy_arena is not compute_arena
+
+
+def test_memory_planner_delays_reuse_of_copy_storage():
+    """Calls 0 and 1 use the first range, so it stays reserved through call 3."""
+    source = Node.new_buffer("python", 16, dtypes.uint8)
+    first, second, third = (Node.alloc("python", 16, dtypes.uint8) for _ in range(3))
+    output = Node.alloc("python", 16, dtypes.uint8)
+    copy = source.copy_to_device("python")
+    calls = (
+        copy.call(first, source),
+        Node(Op.SINK).call(output, first),
+        copy.call(second, source),
+        Node(Op.SINK).call(output, second),
+        copy.call(third, source),
+    )
+    storage = plan_memory(Node(Op.LINEAR, src=calls))
+    a, b, c = (storage[alloc].buffer for alloc in (first, second, third))
+    assert a.base is b.base is c.base
+    assert a.offset + a.size <= b.offset or b.offset + b.size <= a.offset
+    assert c.offset == a.offset

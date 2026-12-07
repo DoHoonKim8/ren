@@ -17,18 +17,17 @@ def bind_alloc(alloc: Node) -> Node:
 def plan_memory(linear: Node) -> dict[Node, Node]:
     """Return a buffer for each ALLOC in the schedule.
 
-    CALL lifetimes determine which temporaries can share an arena. Allocations
-    used by COPY get individual buffers. Existing buffers and PARAMs keep their bindings.
+    Existing buffers and PARAMs keep their bindings.
     """
     assert linear.op is Op.LINEAR
     first_use: dict[Node, int] = {}
     last_use: dict[Node, int] = {}
-    copied: set[Node] = set()
+    copy_allocs: set[Node] = set()
 
     for ki, call in enumerate(linear.src):
         allocs = [base for source in call.inputs if (base := source.storage_base).op is Op.ALLOC]
         if call.src[0].op is Op.COPY:
-            copied.update(allocs)
+            copy_allocs.update(allocs)
         for alloc in allocs:
             if alloc not in first_use:
                 first_use[alloc] = ki
@@ -37,13 +36,13 @@ def plan_memory(linear: Node) -> dict[Node, Node]:
     if not first_use:
         return {}
 
-    by_device: dict[str, list[Node]] = defaultdict(list)
-    bound = {alloc: bind_alloc(alloc) for alloc in copied}
+    # A kernel may use a temporary before its first COPY.
+    lanes: dict[tuple[str, bool], list[Node]] = defaultdict(list)
     for alloc in first_use:
-        if alloc not in copied:
-            by_device[alloc.device].append(alloc)
+        lanes[(alloc.device, alloc in copy_allocs)].append(alloc)
 
-    for device, allocs in by_device.items():
+    bound: dict[Node, Node] = {}
+    for (device, is_copy), allocs in lanes.items():
         min_block = 0x1000 if device != "python" else 1
         nbytes = {alloc: alloc.size * alloc.dtype.itemsize for alloc in allocs}
 
@@ -59,6 +58,9 @@ def plan_memory(linear: Node) -> dict[Node, Node]:
         for alloc in allocs:
             start = first_use[alloc]
             end = last_use[alloc] + 1
+            if is_copy:
+                # Delay reuse so a later copy can overlap a kernel still using this range.
+                end += end - start
             events.append((start, True, alloc))
             events.append((end, False, alloc))
         events.sort(key=lambda e: (e[0], e[1]))
@@ -88,6 +90,5 @@ def plan_memory(linear: Node) -> dict[Node, Node]:
             bound[alloc] = Node.from_buffer(Buffer(spec, base=arena, offset=offsets[alloc]))
 
     if DEBUG >= 2:
-        packed = sum(len(allocs) for allocs in by_device.values())
-        print(f"memory plan: packed {packed} buffers into {len(by_device)} arenas")
+        print(f"memory plan: packed {len(first_use)} buffers into {len(lanes)} arenas")
     return bound
