@@ -63,6 +63,17 @@ def _lower_automorphism_store(n: Node, target: Node, auto: Node, x: Node) -> Nod
     return None
 
 
+def _lower_quotient_store(target: Node, conversion: Node, x: Node) -> Node | None:
+    src, dst = x.ring, conversion.arg.ring
+    if src is None or conversion.view_offset is not None or not dst.is_quotient_of(src):
+        return None
+    indices = Node(Op.CONST_ARRAY, dtypes.uint32, arg=tuple(src.moduli.index(p) for p in dst.moduli))
+    idx = Node(Op.GIDX, dtypes.index)
+    limb = indices.index(idx // dst.n).load().cast(dtypes.index)
+    value = x.index(limb * dst.n + idx % dst.n).load()
+    return target.index(idx).store(value.as_ring(dst, x.domain))
+
+
 def lower_ops(device: str) -> RuleSet:
     """Lower ring operations for the destination device.
     In NTT form, ROTATE(x, k) becomes x * rotation_factors[k]. AUTOMORPHISM writes to permuted indices.
@@ -70,6 +81,7 @@ def lower_ops(device: str) -> RuleSet:
     return rules([
         (pat.n(Op.ROTATE, pat.x), lambda n, x: _lower_rotate(n, x, device)),
         (pat.n(Op.STORE, (pat.target, pat.auto(Op.AUTOMORPHISM, pat.x))), _lower_automorphism_store),
+        (pat.target.store(pat.conversion(Op.TO_RING, pat.x)), _lower_quotient_store),
     ])
 
 

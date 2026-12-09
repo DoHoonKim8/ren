@@ -24,7 +24,7 @@ def test_lower_kernel_folds_table_lookup(supported):
     output = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, ring.storage_size, "python"))
     value = table.index(Node.const(1, dtypes.index)).load()
     ast = Node.sink(output.index(Node(Op.GIDX, dtypes.index)).store(value)).replace(arg=KernelInfo("python", ring, Domain.NTT))
-    assert lower_kernel(ast, supported).stores[0].src[1] is Node.const(97, ring.dtype)
+    assert lower_kernel(ast, supported).src[0].src[1] is Node.const(97, ring.dtype)
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
@@ -37,6 +37,11 @@ def test_constant_table_lookup_executes(dtype):
         return table.index(index.cast(dtypes.index)).load() + fixed
 
     assert eval_scalar(build, [[0, 1] * 64], dtype) == [16, maximum - 1] * 64
+
+
+def test_weakint_arithmetic_folds_before_cast():
+    offset = ((Node.const(1 << 64) * 3) + 7).cast(dtypes.uint128).cast(dtypes.uint64)
+    assert eval_scalar(lambda x: x + offset, [[0, 1, 2, 3]], dtypes.uint64) == [7, 8, 9, 10]
 
 
 @pytest.mark.parametrize("specialized", [False, True])
@@ -61,7 +66,7 @@ def test_modular_lowering_executes_mixed_prime_arithmetic(dtype):
     values = [(a + b).mod_reduce(None), (a - b).mod_reduce(None), (a * b).mod_reduce(None), (-a).mod_reduce(None)]
     ast = Node.sink(*(slot.index(idx).store(value) for slot, value in zip(slots, values))).replace(arg=KernelInfo(device, ring, Domain.NTT))
     backend = Device[device]
-    lowered = lower_kernel(ast, CUDA_SUPPORTED_DTYPES if Device.is_cuda(device) else PYTHON_SUPPORTED_DTYPES).ast
+    lowered = lower_kernel(ast, CUDA_SUPPORTED_DTYPES if Device.is_cuda(device) else PYTHON_SUPPORTED_DTYPES)
     assert all(n.op is not Op.MOD_REDUCE for n in lowered.toposort())
     np_dtype = dtype.fmt
     xs = [v for p in ring.moduli for v in ([0, 1, p - 1, p - 2] * 32)]

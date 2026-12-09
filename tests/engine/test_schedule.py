@@ -26,7 +26,6 @@ from tests.utils import large_prime_ring
         (lambda a: a % a, "uint128"),
         (lambda a: a >> a, "constant shift"),
         (lambda a: a.after(a), "uint128"),
-        (lambda a: (Node.const(1 << 64) * 3).cast(dtypes.uint128), "uint128"),
     ],
 )
 def test_lower_wide_rejects_unsupported_ops(build, message):
@@ -653,6 +652,19 @@ class TestToRingView:
                 "BUFFER_VIEW must not appear inside SINK kernel bodies; BUFFER_VIEW should be root-level materialization only"
             )
 
+    def test_reordered_quotient_lowers_to_destination_sized_kernel(self):
+        src = RingSpec(n=4, moduli=(17, 41, 73), dtype=dtypes.uint32)
+        dst = src[::-2]
+        x = Poly([3, 41, 73, 2000], src).realize()
+        result = x.to_quotient_ring(dst)
+
+        linear, _ = schedule(Node.sink(result.node))
+        (call,) = linear.src
+        body = call.src[0]
+        assert all(n.op is not Op.TO_RING for n in body.toposort())
+        assert body.arg.ring == dst
+        assert result.tolist() == [3, 41, 73, 2000 % dst.q]
+
     def test_to_ring_then_ntt_runs_ntt_on_destination_ring(self):
         """The NTT only needs the primes kept by the quotient view."""
         large_ring = large_prime_ring(8)
@@ -874,6 +886,15 @@ def test_generated_spec_rejects_sink_as_index():
     kernel = KernelSpec(ast)
     with pytest.raises(ValueError, match="Invalid IR node"):
         spec.validate(kernel.program, spec.modular)
+
+
+def test_generated_kernel_requires_indexed_store():
+    ring = large_prime_ring(8)[:1]
+    output, source = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
+    value = source.index(Node(Op.GIDX, dtypes.index)).load()
+    ast = Node.sink(output.store(value)).replace(arg=KernelInfo("python", ring, Domain.NTT))
+    with pytest.raises(ValueError, match="Invalid IR node: Op.STORE"):
+        lower_kernel(ast, SUPPORTED_DTYPES)
 
 
 def test_kernel_rejects_conflicting_parameter_definitions():

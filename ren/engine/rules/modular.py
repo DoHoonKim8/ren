@@ -1,10 +1,11 @@
 """Lower coefficient arithmetic to typed scalar operations and indexed constants."""
 
+from collections.abc import Sequence
+
 from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
 from ren.ir import Node, Op
 from ren.montgomery import context
-from ren.kernel import KernelSpec
 
 
 def mod_add(a: Node, b: Node, p: Node) -> Node:
@@ -29,8 +30,8 @@ def mont_mul(a: Node, b: Node, p: Node, p_inv: Node) -> Node:
     return (r < p).where(r, r - p)
 
 
-def lower_modular(kernel: KernelSpec) -> Node:
-    ring = kernel.ring
+def lower_modular(nodes: Sequence[Node]) -> Node:
+    ring = nodes[-1].arg.ring
     lowered: dict[Node, Node] = {}
     idx = Node(Op.GIDX, dtypes.index) >> (ring.n.bit_length() - 1)
 
@@ -55,11 +56,11 @@ def lower_modular(kernel: KernelSpec) -> Node:
         (pat.a * pat.b, lambda a, b: mont_mul(reduced(a), reduced(b), p, p_inv)),
         (-pat.a, lambda a: mod_sub(Node.const(0, ring.dtype), reduced(a), p)),
     ])
-    for n in kernel.program:
+    for n in nodes:
         if n.op is Op.MOD_REDUCE:
             (x,) = n.src
             action = expand.dispatch(x)
             lowered[n] = action() if action is not None else (lowered[x] % p).cast(ring.dtype)
         else:
             lowered[n] = n.replace(src=tuple(lowered[s] for s in n.src)) if n.src else n
-    return lowered[kernel.ast]
+    return lowered[nodes[-1]]

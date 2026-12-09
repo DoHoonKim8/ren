@@ -5,18 +5,15 @@ from operator import add
 import pytest
 
 from ren.poly import Poly, realize
-from ren.backends.cuda.renderer import CUDARenderer, KernelSpec
 from ren.context import Context
 from ren.dtype import dtypes
 from ren.engine.rules.dot_fusion import dot_steps, fuse_dots
-from ren.engine.codegen import lower_kernel
-from ren.backends.cuda import SUPPORTED_DTYPES
 from ren.engine.schedule import schedule
 from ren.ir import Op
 from ren.ir.node import Node, ParamArg
 from ren.kernel import KernelInfo, get_output_slots
 from ren.ring import Domain
-from tests.utils import large_prime_ring
+from tests.utils import render_cuda, large_prime_ring
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
@@ -82,9 +79,9 @@ def test_dot_fusion_accepts_scalar_coefficients(dtype):
         linear, _ = schedule(Node.sink(*outputs))
 
     assert len(linear.src) == 1
-    spec = KernelSpec(linear.src[0].src[0])
-    assert len(spec.stores) == 2
-    CUDARenderer("sm_120").render(lower_kernel(spec.ast, SUPPORTED_DTYPES))
+    sink = linear.src[0].src[0]
+    assert len(sink.src) == 2
+    render_cuda(sink)
 
     a, b = list(range(ring.n)), list(reversed(range(ring.n)))
     px, py = [Poly(values, ring).ntt().realize() for values in (a, b)]
@@ -104,11 +101,11 @@ def test_dot_fusion_reuses_loads_with_mixed_scalar_outputs(dtype):
         linear, _ = schedule(Node.sink(*outputs))
 
     assert len(linear.src) == 1
-    spec = KernelSpec(linear.src[0].src[0])
-    assert len(spec.stores) == 3
+    sink = linear.src[0].src[0]
+    assert len(sink.src) == 3
     # Each of the six inputs is loaded once, including x and y shared by all outputs.
-    kernels = CUDARenderer("sm_120").render(lower_kernel(spec.ast, SUPPORTED_DTYPES))
-    assert sum(kernel.source.count("__ldg(&buf") for kernel in kernels) == 6
+    kernel = render_cuda(sink)
+    assert kernel.count("__ldg(&buf") == 6
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
@@ -130,8 +127,8 @@ def test_dot_fusion_preserves_composite_outputs(dtype, shape):
     assert len(linear.src) == 1
     ast = linear.src[0].src[0]
     assert len(ast.src) == 2
-    kernels = CUDARenderer("sm_120").render(lower_kernel(ast, SUPPORTED_DTYPES))
-    assert sum(kernel.source.count("__ldg(&buf") for kernel in kernels) == 6
+    kernel = render_cuda(ast)
+    assert kernel.count("__ldg(&buf") == 6
 
     inputs = [Poly.uniform(ring).ntt().realize() for _ in range(6)]
     with Context(DOT_TILE=0):
@@ -216,9 +213,9 @@ def test_dot_body_reuses_indirectly_shared_loads(dtype, rows):
         products = [(loads[a] * loads[b]).mod_reduce(None) for a, b in row]
         values.append(reduce(lambda a, b: (a + b).mod_reduce(None), products))
     body = Node.sink(*(param.index(idx).store(value) for param, value in zip(params, values))).replace(arg=KernelInfo("cuda:0", ring, Domain.NTT))
-    kernels = CUDARenderer("sm_120").render(lower_kernel(body, SUPPORTED_DTYPES))
+    kernel = render_cuda(body)
     # Shared inputs are loaded once across rows with different products.
-    assert sum(kernel.source.count("__ldg(&buf") for kernel in kernels) == 8
+    assert kernel.count("__ldg(&buf") == 8
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
@@ -260,9 +257,9 @@ def test_dot_fusion_projects_all_digit_segments(dtype, nested):
     assert len(kernels) == 3
     assert {k.src[0].arg.ring for k in kernels} == {ring[start : start + 2] for start in (0, 2, 4)}
     for kernel in kernels:
-        spec = KernelSpec(kernel.src[0])
-        assert len(spec.stores) == 2
-        CUDARenderer("sm_120").render(lower_kernel(spec.ast, SUPPORTED_DTYPES))
+        sink = kernel.src[0]
+        assert len(sink.src) == 2
+        render_cuda(sink)
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])

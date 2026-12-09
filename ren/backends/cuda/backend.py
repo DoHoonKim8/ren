@@ -1,34 +1,38 @@
-from fractions import Fraction
-from typing import Any, ClassVar
-from collections.abc import Callable
-from dataclasses import dataclass
-from functools import cached_property
 import ctypes
 import os
-
+from dataclasses import dataclass
+from fractions import Fraction
+from functools import cached_property
+from typing import Any, ClassVar
 
 from ren.backend import Backend
 from ren.buffer import Buffer
+from ren.context import DEBUG
 from ren.dtype import DType, dtypes
 from ren.engine import codegen
-from ren.kernel import KernelSpec
+from ren.engine.pattern import pat, rules
 from ren.ir import Op
-from ren.ir.node import Node
-from ren.context import DEBUG
+from ren.ir.node import Node, from_rns_limb_count
+from ren.kernel import KernelSpec
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.random import ChaChaRng
+from ren.ring import Residue
 from ren.tables import Tables
 
-from . import api as cuda
-from . import SUPPORTED_DTYPES
-from .compiler import CUDACompiler
+from . import SUPPORTED_DTYPES, api as cuda
 from .allocator import CUDAAllocator
+from .compiler import CUDACompiler
 from .graph import CUDAQueueGraphRunner
-from .kernels import get_headers
+from .kernels import get_headers, load_kernel
 from .ntt import _select_ntt_schedule
-from .renderer import CUDARenderer, RenderedKernel
 from .queue import ComputeQueue, CopyQueue, Signal
-from ren.engine.pattern import pat, rules
+from .renderer import CUDARenderer, RenderedKernel
+
+
+_RESIDUE_MODE = {
+    Residue.NONNEGATIVE: "RenResidueMode::Nonnegative",
+    Residue.BALANCED: "RenResidueMode::Balanced",
+}
 
 
 def _coeff_ctype(dtype: DType) -> type[ctypes._SimpleCData]:
@@ -111,7 +115,7 @@ class CUDABackend(Backend):
 
         self.sm_count = cuda.device_get_sm_count(device_id)
         self._allocator = CUDAAllocator(self)
-        self.renderer = CUDARenderer(self.arch)
+        self.renderer = CUDARenderer()
         self.tables = Tables(device)
         self._block_size_cache: dict[tuple, int] = {}
         self._kernel_cache: dict[tuple[str, str], tuple[Any, Any]] = {}
@@ -200,12 +204,15 @@ class CUDABackend(Backend):
     def make_kernel(self, ast: Node) -> CUDAKernelProgram:
         # The body, its order and definition boundaries determine rendering and launch planning.
         if (program := self._make_kernel_cache.get(ast)) is None:
-            spec = codegen.lower_kernel(ast, SUPPORTED_DTYPES)
-            rendered = self.renderer.render(spec)
+            spec = KernelSpec(codegen.lower_kernel(ast, SUPPORTED_DTYPES))
+            build = self._launch_handlers.dispatch(spec.ast)
+            assert build is not None, f"Invalid kernel received by cuda device {spec.ast.op}"
             cuda.ctx_set_current(self.context)
-            funcs = tuple(self._compile(kernel) for kernel in rendered)
-            program = self._make_kernel_cache[ast] = CUDAKernelProgram(self._build_launch_specs(spec, funcs), self)
+            program = self._make_kernel_cache[ast] = CUDAKernelProgram(build(spec), self)
         return program
+
+    def _compile_file(self, filename: str, name: str) -> Any:
+        return self._compile(RenderedKernel(load_kernel(filename), f"&{name}"))
 
     def _compile(self, rendered: RenderedKernel) -> Any:
         cached = self._kernel_cache.get(rendered.cache_key)
@@ -233,8 +240,7 @@ class CUDABackend(Backend):
             [
                 (pat().sink(pat().store(pat.node(op))), build)
                 for op, build in (
-                    (Op.NTT, self._build_ntt_launch),
-                    (Op.INTT, self._build_intt_launch),
+                    ({Op.NTT, Op.INTT}, self._build_ntt_launch),
                     (Op.RESCALE, self._build_rescale_launch),
                     (Op.TO_RING, self._build_to_ring_launch),
                     (Op.RANDOM, self._build_random_launch),
@@ -245,94 +251,64 @@ class CUDABackend(Backend):
             + [(pat(Op.SINK), self._build_generated_launch)]
         )
 
-    def _build_launch_specs(self, spec: KernelSpec, funcs: tuple[Callable, ...]) -> list[CUDAKernelSpec]:
-        build = self._launch_handlers.dispatch(spec.ast)
-        assert build is not None, f"Invalid kernel received by cuda device {spec.ast.op}"
-        return build(spec, funcs)
+    def _build_generated_launch(self, spec: KernelSpec) -> list[CUDAKernelSpec]:
+        func = self._compile(RenderedKernel(self.renderer.render(spec.program), f"&{spec.ast.arg.name}"))
+        grid, block = self._launch_dims(func, spec.ring.storage_size)
+        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=[], buf_indices=spec.slots)]
 
-    def _build_generated_launch(self, spec: KernelSpec, funcs: tuple[Callable, ...]) -> list[CUDAKernelSpec]:
-        (func,) = funcs
-        ring = spec.ring
-        size = ring.n * len(ring.moduli)
-        grid, block = self._launch_dims(func, size)
-        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=[ctypes.c_ulonglong(size)], buf_indices=spec.slots)]
-
-    def _build_ntt_launch(self, spec: KernelSpec, funcs: tuple[Any, ...], *, node: Node) -> list[CUDAKernelSpec]:
-        """Apply the forward schedule to the renderer's compiled kernels."""
+    def _build_ntt_launch(self, spec: KernelSpec, *, node: Node) -> list[CUDAKernelSpec]:
+        """Build the NTT launches in phase order, using the output in place after the first phase."""
         out_slot = spec.output_slots[0]
         in_slot = self._get_input_slot(node.src[0])
         ring = spec.ring
-        logn = ctypes.c_int(ring.n.bit_length() - 1)
-        num_primes = len(ring.moduli)
-        schedule = _select_ntt_schedule(self.arch, ring, inverse=False)
-
+        inverse = node.op is Op.INTT
+        schedule = _select_ntt_schedule(self.arch, ring, inverse=inverse)
         rt = self.tables.ring(ring)
-        psis_ptr = ctypes.c_void_p(int(rt.ntt_psis._buf))
-        primes_ptr = ctypes.c_void_p(int(rt.primes._buf))
-        p_inv_ptr = ctypes.c_void_p(int(rt.mont_p_inv._buf))
+        psis = rt.ntt_psis_inv if inverse else rt.ntt_psis
+        tables = [ctypes.c_void_p(int(buf._buf)) for buf in (psis, rt.primes, rt.mont_p_inv)]
+        if inverse:
+            tables.append(ctypes.c_void_p(int(rt.n_inv._buf)))
+        logn = ctypes.c_int(ring.n.bit_length() - 1)
 
         specs: list[CUDAKernelSpec] = []
-        for i, (phase, func) in enumerate(zip(schedule, funcs, strict=True)):
-            args = [psis_ptr, primes_ptr, p_inv_ptr, logn, ctypes.c_int(phase.logm), ctypes.c_int(phase.outer_count)]
+        for i, phase in enumerate(schedule):
+            func = self._compile_file("ntt.cu", phase.kernel_name)
+            args = [*tables, logn, ctypes.c_int(phase.logm), ctypes.c_int(phase.outer_count)]
             slots = (in_slot, out_slot) if i == 0 else (out_slot, out_slot)
-            grid = (*phase.grid_xy, num_primes)
+            grid = (*phase.grid_xy, len(ring.moduli))
             specs.append(CUDAKernelSpec(func=func, grid=grid, block=phase.block, shared_mem=phase.shared_bytes, fixed_args=args, buf_indices=slots))
         return specs
 
-    def _build_intt_launch(self, spec: KernelSpec, funcs: tuple[Any, ...], *, node: Node) -> list[CUDAKernelSpec]:
-        """Apply the inverse schedule to the renderer's compiled kernels."""
+    def _build_random_launch(self, spec: KernelSpec, *, node: Node) -> list[CUDAKernelSpec]:
         out_slot = spec.output_slots[0]
-        in_slot = self._get_input_slot(node.src[0])
-        ring = spec.ring
-        logn = ctypes.c_int(ring.n.bit_length() - 1)
-        num_primes = len(ring.moduli)
-        schedule = _select_ntt_schedule(self.arch, ring, inverse=True)
-
-        rt = self.tables.ring(ring)
-        psis_inv_ptr = ctypes.c_void_p(int(rt.ntt_psis_inv._buf))
-        primes_ptr = ctypes.c_void_p(int(rt.primes._buf))
-        p_inv_ptr = ctypes.c_void_p(int(rt.mont_p_inv._buf))
-        n_inv_ptr = ctypes.c_void_p(int(rt.n_inv._buf))
-
-        specs: list[CUDAKernelSpec] = []
-        for i, (phase, func) in enumerate(zip(schedule, funcs, strict=True)):
-            args = [psis_inv_ptr, primes_ptr, p_inv_ptr, n_inv_ptr, logn, ctypes.c_int(phase.logm), ctypes.c_int(phase.outer_count)]
-            slots = (in_slot, out_slot) if i == 0 else (out_slot, out_slot)
-            grid = (*phase.grid_xy, num_primes)
-            specs.append(CUDAKernelSpec(func=func, grid=grid, block=phase.block, shared_mem=phase.shared_bytes, fixed_args=args, buf_indices=slots))
-        return specs
-
-    def _build_random_launch(self, spec: KernelSpec, funcs: tuple[Any, ...], *, node: Node) -> list[CUDAKernelSpec]:
-        out_slot = spec.output_slots[0]
-        (func,) = funcs
         dist = node.arg.dist
         stream_id = node.arg.stream_id
         key_slot = self._get_input_slot(node.src[0])
         stream_id = int(stream_id)
         match dist:
             case DiscreteGaussian(n=_, stdev=stdev):
-                return self._build_random_discrete_gaussian_launch(spec, func, out_slot, key_slot, stream_id, stdev)
+                return self._build_random_discrete_gaussian_launch(spec, out_slot, key_slot, stream_id, stdev)
             case SparseTernary():
-                return self._build_random_sparse_ternary_launch(spec, func, out_slot, key_slot, stream_id, dist)
+                return self._build_random_sparse_ternary_launch(spec, out_slot, key_slot, stream_id, dist)
             case Ternary():
-                return self._build_random_ternary_launch(spec, func, out_slot, key_slot, stream_id)
+                return self._build_random_ternary_launch(spec, out_slot, key_slot, stream_id)
             case UniformBounded(n=_, bound=bound):
-                return self._build_random_uniform_bounded_launch(spec, func, out_slot, key_slot, stream_id, bound)
+                return self._build_random_uniform_bounded_launch(spec, out_slot, key_slot, stream_id, bound)
             case UniformModQ():
-                return self._build_random_uniform_mod_q_launch(spec, func, out_slot, key_slot, stream_id)
+                return self._build_random_uniform_mod_q_launch(spec, out_slot, key_slot, stream_id)
             case _:
                 raise NotImplementedError(f"Unsupported distribution: {dist}")
 
     def _build_random_sparse_ternary_launch(
         self,
         spec: KernelSpec,
-        func: Any,
         out_slot: int,
         key_slot: int,
         stream_id: int,
         dist: SparseTernary,
     ) -> list[CUDAKernelSpec]:
         ring = spec.ring
+        func = self._compile_file("rand.cu", f"ren_random_sparse_ternary<{ring.dtype.name}>")
         rt = self.tables.ring(ring)
         _validate_chacha_blocks((dist.h + 15) // 16)
         num_threads = 256
@@ -347,8 +323,9 @@ class CUDABackend(Backend):
         ]
         return [CUDAKernelSpec(func=func, grid=(1,), block=(num_threads,), shared_mem=0, fixed_args=args, buf_indices=(out_slot, key_slot))]
 
-    def _build_random_ternary_launch(self, spec: KernelSpec, func: Any, out_slot: int, key_slot: int, stream_id: int) -> list[CUDAKernelSpec]:
+    def _build_random_ternary_launch(self, spec: KernelSpec, out_slot: int, key_slot: int, stream_id: int) -> list[CUDAKernelSpec]:
         ring = spec.ring
+        func = self._compile_file("rand.cu", f"ren_random_ternary<{ring.dtype.name}>")
         rt = self.tables.ring(ring)
         _validate_chacha_blocks(ring.n)
         num_threads = ring.n
@@ -364,11 +341,12 @@ class CUDABackend(Backend):
         return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(out_slot, key_slot))]
 
     def _build_random_uniform_bounded_launch(
-        self, spec: KernelSpec, func: Any, out_slot: int, key_slot: int, stream_id: int, bound: int
+        self, spec: KernelSpec, out_slot: int, key_slot: int, stream_id: int, bound: int
     ) -> list[CUDAKernelSpec]:
         if bound >= 1 << 62:
             raise ValueError("CUDA uniform bound must be less than 2^62")
         ring = spec.ring
+        func = self._compile_file("rand.cu", f"ren_random_uniform_bounded<{ring.dtype.name}>")
         rt = self.tables.ring(ring)
         _validate_chacha_blocks(ring.n)
         num_threads = ring.n
@@ -384,8 +362,9 @@ class CUDABackend(Backend):
         grid, block = self._launch_dims(func, num_threads)
         return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(out_slot, key_slot))]
 
-    def _build_random_uniform_mod_q_launch(self, spec: KernelSpec, func: Any, out_slot: int, key_slot: int, stream_id: int) -> list[CUDAKernelSpec]:
+    def _build_random_uniform_mod_q_launch(self, spec: KernelSpec, out_slot: int, key_slot: int, stream_id: int) -> list[CUDAKernelSpec]:
         ring = spec.ring
+        func = self._compile_file("rand.cu", f"ren_random_uniform_mod_q<{ring.dtype.name}>")
         rt = self.tables.ring(ring)
         num_primes = len(ring.moduli)
         num_threads = ring.n * num_primes
@@ -395,7 +374,7 @@ class CUDABackend(Backend):
         return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(out_slot, key_slot))]
 
     def _build_random_discrete_gaussian_launch(
-        self, spec: KernelSpec, func: Any, out_slot: int, key_slot: int, stream_id: int, stdev: Fraction
+        self, spec: KernelSpec, out_slot: int, key_slot: int, stream_id: int, stdev: Fraction
     ) -> list[CUDAKernelSpec]:
         if self.tables.dists.gaussian_max_coefficient(stdev) >= 1 << 127:
             raise ValueError("Gaussian coefficient exceeds the signed 128-bit CUDA range")
@@ -405,6 +384,7 @@ class CUDABackend(Backend):
         num_threads = ring.n
         match plan.sample_combination_table:
             case None:
+                func = self._compile_file("rand.cu", f"ren_random_sample<{ring.dtype.name}, {plan.base_sample_dtype.name}>")
                 _validate_chacha_blocks(ring.n)
                 args = [
                     ctypes.c_void_p(int(rt.primes._buf)),
@@ -417,6 +397,7 @@ class CUDABackend(Backend):
                 ]
                 grid, block = self._launch_dims(func, num_threads)
             case Buffer():
+                func = self._compile_file("rand.cu", f"ren_random_large_discrete_gaussian<{ring.dtype.name}, {plan.base_sample_dtype.name}>")
                 _validate_chacha_blocks(ring.n << (plan.sample_combination_table.size - 1))
                 args = [
                     ctypes.c_void_p(int(rt.primes._buf)),
@@ -439,10 +420,10 @@ class CUDABackend(Backend):
 
         return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(out_slot, key_slot))]
 
-    def _build_to_rns_launch(self, spec: KernelSpec, funcs: tuple[Any, ...], *, node: Node) -> list[CUDAKernelSpec]:
+    def _build_to_rns_launch(self, spec: KernelSpec, *, node: Node) -> list[CUDAKernelSpec]:
         out_slot = spec.output_slots[0]
-        (func,) = funcs
         ring = spec.ring
+        func = self._compile_file("rns_ops.cu", f"ren_to_rns_limbs<{ring.dtype.name}, {node.arg.limb_count}U>")
         rt = self.tables.ring(ring)
         in_slot = self._get_input_slot(node.src[0])
         launch_size = ring.n * len(ring.moduli)
@@ -457,10 +438,10 @@ class CUDABackend(Backend):
         ]
         return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(in_slot, out_slot))]
 
-    def _build_from_rns_launch(self, spec: KernelSpec, funcs: tuple[Any, ...], *, node: Node) -> list[CUDAKernelSpec]:
+    def _build_from_rns_launch(self, spec: KernelSpec, *, node: Node) -> list[CUDAKernelSpec]:
         out_slot = spec.output_slots[0]
-        (func,) = funcs
         ring = spec.ring
+        func = self._compile_file("rns_ops.cu", f"ren_from_rns_limbs<{ring.dtype.name}, {len(ring.moduli)}U, {from_rns_limb_count(ring)}U>")
         rt = self.tables.ring(ring)
         in_slot = self._get_input_slot(node.src[0])
         launch_size = ring.n  # one thread per coefficient
@@ -478,9 +459,8 @@ class CUDABackend(Backend):
         ]
         return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(in_slot, out_slot))]
 
-    def _build_rescale_launch(self, spec: KernelSpec, funcs: tuple[Any, ...], *, node: Node) -> list[CUDAKernelSpec]:
+    def _build_rescale_launch(self, spec: KernelSpec, *, node: Node) -> list[CUDAKernelSpec]:
         out_slot = spec.output_slots[0]
-        (func,) = funcs
         src_ring = spec.ring
         dst_ring = node.arg
 
@@ -490,6 +470,10 @@ class CUDABackend(Backend):
         dst_rt = self.tables.ring(dst_ring)
         rescale_rt = self.tables.rescale(src_ring, dst_ring)
 
+        quotient = dst_ring.is_quotient_of(src_ring)
+        name = "ren_rescale_quotient" if quotient else "ren_rescale_mixed"
+        removed = len(set(src_ring.moduli) - set(dst_ring.moduli))
+        func = self._compile_file("rescale.cu", f"{name}<{src_ring.dtype.name}, {removed}ULL, {len(dst_ring.moduli)}ULL>")
         args = [
             ctypes.c_ulonglong(n),
             ctypes.c_void_p(int(src_rt.primes._buf)),
@@ -503,16 +487,15 @@ class CUDABackend(Backend):
             ctypes.c_void_p(int(rescale_rt.prod_r2_scaled._buf)),
             ctypes.c_void_p(int(rescale_rt.inv_prod_mont._buf)),
         ]
-        if not dst_ring.is_quotient_of(src_ring):
+        if not quotient:
             args.extend([ctypes.c_void_p(int(rescale_rt.added_prod_removed_mont._buf)), ctypes.c_void_p(int(rescale_rt.added_prod_dst_mont._buf))])
 
         grid, block = self._launch_dims(func, n)
         in_slot = self._get_input_slot(node.src[0])
         return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(in_slot, out_slot))]
 
-    def _build_to_ring_launch(self, spec: KernelSpec, funcs: tuple[Any, ...], *, node: Node) -> list[CUDAKernelSpec]:
+    def _build_to_ring_launch(self, spec: KernelSpec, *, node: Node) -> list[CUDAKernelSpec]:
         out_slot = spec.output_slots[0]
-        (func,) = funcs
         src_ring = spec.ring
         dst_ring = node.arg.ring
         in_slot = self._get_input_slot(node.src[0])
@@ -521,15 +504,10 @@ class CUDABackend(Backend):
         num_src = len(src_ring.moduli)
         num_dst = len(dst_ring.moduli)
 
+        mode = _RESIDUE_MODE[node.arg.residue]
         is_prefix_extend = num_dst > num_src and dst_ring.moduli[:num_src] == src_ring.moduli
-        is_permutation = set(dst_ring.moduli) <= set(src_ring.moduli)
-
-        if is_permutation:
-            # Pure reindexing among shared primes: no CRT work required.
-            launch_size = n_coeffs * num_dst
-            grid, block = self._launch_dims(func, launch_size)
-            args = [ctypes.c_ulonglong(n_coeffs)]
-        elif is_prefix_extend:
+        if is_prefix_extend:
+            func = self._compile_file("rns_ops.cu", f"ren_rns_prefix_extend<{src_ring.dtype.name}, {num_src}ULL, {num_dst}ULL, {mode}>")
             bc = self.tables.base_change(src_ring, dst_ring)
             dst_rt = self.tables.ring(dst_ring)
             # Prefix extension keeps the existing limbs and synthesizes the new
@@ -545,6 +523,7 @@ class CUDABackend(Backend):
                 ctypes.c_void_p(int(bc.prod_r2_scaled._buf)),
             ]
         else:
+            func = self._compile_file("base_change.cu", f"ren_base_change_coeff<{src_ring.dtype.name}, {num_src}ULL, {num_dst}ULL, {mode}>")
             bc = self.tables.base_change(src_ring, dst_ring)
             dst_rt = self.tables.ring(dst_ring)
             src_rt = self.tables.ring(src_ring)

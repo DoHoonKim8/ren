@@ -113,17 +113,16 @@ def test_generated_kernel_name_is_stable():
     root = Node(Op.MOD_REDUCE, ring.dtype, src=(load,))
     store = out_slot.index(gidx).store(root)
 
-    renderer = CUDARenderer("sm_89")
+    renderer = CUDARenderer()
 
     def render(domain: Domain):
         body = Node(Op.SINK, src=(store,), arg=KernelInfo("cuda:0", ring, domain))
         spec = lower_kernel(body, SUPPORTED_DTYPES)
-        (kernel,) = renderer.render(spec)
-        return kernel
+        return renderer.render(tuple(spec.toposort()))
 
     a, b = render(Domain.COEFF), render(Domain.NTT)
-    assert a.name == "&ren_generated_u64"
-    assert a.source == b.source and a.cache_key == b.cache_key
+    assert a == b
+    assert "void ren_kernel(" in a
 
 
 def _delay(backend: CUDABackend) -> Signal:

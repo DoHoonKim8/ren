@@ -17,7 +17,7 @@ from ren.buffer import Buffer, BufferSpec
 from ren.context import Context
 from ren.dtype import dtypes
 from ren.device import Device
-from tests.utils import run_kernel
+from tests.utils import render_cuda, run_kernel
 from ren.ir import Op
 from ren.ir.node import Node, ParamArg
 from ren.kernel import KernelInfo, KernelSpec
@@ -100,7 +100,7 @@ def test_cuda_kernel_rejects_unsupported_outputs_before_compilation(case, monkey
     ast = Node(Op.SINK, src=tuple(stores), arg=info)
     backend = object.__new__(CUDABackend)
     backend.context = Mock()
-    backend.renderer = CUDARenderer("sm_120")
+    backend.renderer = CUDARenderer()
     backend._make_kernel_cache = {}
     compile_mock = Mock()
     monkeypatch.setattr(backend, "_compile", compile_mock)
@@ -138,31 +138,29 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, monkeypatch
 
     backend = object.__new__(CUDABackend)
     backend.context = Mock()
-    backend.renderer = Mock(wraps=CUDARenderer("sm_120"))
+    backend.renderer = Mock(wraps=CUDARenderer())
     backend._make_kernel_cache = {}
     compile_mock = Mock(side_effect=lambda rendered: object())
     monkeypatch.setattr(backend, "_compile", compile_mock)
     monkeypatch.setattr(backend, "_launch_dims", Mock(return_value=((1,), (128,))))
     monkeypatch.setattr(cuda, "ctx_set_current", Mock())
 
-    prepare = Mock(wraps=backend._build_launch_specs)
-    monkeypatch.setattr(backend, "_build_launch_specs", prepare)
-
     first, repeated, changed = [backend.make_kernel(ast) for ast in (asts[0], asts[0], asts[1])]
-    assert backend.renderer.render.call_count == compile_mock.call_count == prepare.call_count == 2
+    assert backend.renderer.render.call_count == compile_mock.call_count == 2
     assert first is repeated
     assert changed.specs[0].func is not first.specs[0].func
     rendered, changed_rendered = [call.args[0] for call in compile_mock.call_args_list]
     assert rendered.cache_key != changed_rendered.cache_key
-    params = rendered.source.split("void ren_generated_", 1)[1].split("(", 1)[1].split(")", 1)[0]
+    assert f"if (idx >= {ring.storage_size}ULL) return;" in rendered.source
+    params = rendered.source.split("void ren_kernel", 1)[1].split("(", 1)[1].split(")", 1)[0]
     assert tuple(map(int, re.findall(r"\bbuf(\d+)\b", params))) == first.specs[0].buf_indices == spec.slots
     assert f"const {dtype.name}* __restrict__ buf0" in params
     assert f"{dtype.name}* buf4" in params and f"{dtype.name}* buf7" in params
 
     buffers = [[SimpleNamespace(_buf=base + i) for i in range(10)] for base in (100, 200)]
     first_args, second_args = (first.specs[0].args(cast(list[Buffer], bufs)) for bufs in buffers)
-    assert [arg.value for arg in first_args] == [100 + i for i in spec.slots] + [ring.storage_size]
-    assert [arg.value for arg in second_args] == [200 + i for i in spec.slots] + [ring.storage_size]
+    assert [arg.value for arg in first_args] == [100 + i for i in spec.slots]
+    assert [arg.value for arg in second_args] == [200 + i for i in spec.slots]
 
 
 @pytest.mark.parametrize("case", ["slot", "split_mul", "split_neg"])
@@ -180,7 +178,7 @@ def test_cuda_rejects_invalid_after_definition_boundary(case, monkeypatch):
     value = raw.after(raw).mod_reduce(None) if case != "slot" else (a.after(x) * b).mod_reduce(None)
     ast = Node(Op.SINK, src=(output.index(idx).store(value),), arg=KernelInfo("cuda:0", ring, Domain.NTT))
     backend = object.__new__(CUDABackend)
-    backend.renderer = CUDARenderer("sm_120")
+    backend.renderer = CUDARenderer()
     backend._make_kernel_cache = {}
     activate = Mock()
     monkeypatch.setattr(cuda, "ctx_set_current", activate)
@@ -211,7 +209,7 @@ def test_after_dependency_order_controls_source_and_cache(monkeypatch):
     inline = asts[0].replace(src=(slots[0].index(idx).store((ab + ac).mod_reduce(None)),))
     backend = object.__new__(CUDABackend)
     backend.context = Mock()
-    backend.renderer = CUDARenderer("sm_120")
+    backend.renderer = CUDARenderer()
     backend._make_kernel_cache = {}
     compile_mock = Mock(side_effect=lambda _: object())
     monkeypatch.setattr(backend, "_compile", compile_mock)
@@ -237,8 +235,8 @@ def test_cuda_materializes_shared_load_without_scheduling(dtype):
     value = x.index(idx).load()
     stores = (a.index(idx).store(value), b.index(idx).store((value + value).mod_reduce(None)))
     body = Node(Op.SINK, src=stores, arg=KernelInfo("cuda:0", ring, Domain.NTT))
-    (rendered,) = CUDARenderer("sm_120").render(lower_kernel(body, SUPPORTED_DTYPES))
-    assert rendered.source.count("__ldg(&buf2[") == 1
+    source = render_cuda(body)
+    assert source.count("__ldg(&buf2[") == 1
 
 
 @pytest.mark.requires_cuda
@@ -255,10 +253,10 @@ def test_cuda_single_output_scalar_after_executes_in_dependency_order(cuda_devic
     # first has no data consumer. Its definition must follow from AFTER alone.
     value = a.after(second) if chained else second
     ast = Node(Op.SINK, src=(slots[0].index(idx).store(value),), arg=KernelInfo(device, ring, Domain.NTT))
-    (rendered,) = CUDARenderer("sm_120").render(lower_kernel(ast, SUPPORTED_DTYPES))
-    assert rendered.source.index("__ldg(&buf2[") < rendered.source.index("__ldg(&buf3[")
+    source = render_cuda(ast)
+    assert source.index("__ldg(&buf2[") < source.index("__ldg(&buf3[")
     if chained:
-        assert rendered.source.count("__ldg(&buf1[idx])") == 1
+        assert source.count("__ldg(&buf1[idx])") == 1
     backend = Device[device]
     bufs = [Buffer(BufferSpec(dtype=dtype, size=ring.storage_size, device=device)) for _ in slots]
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
@@ -343,7 +341,7 @@ def test_cuda_rejects_split_modular_after(dtype, op, boundary):
         value = value.mod_reduce(None)
     ast = Node(Op.SINK, src=(slots[0].index(idx).store(value),), arg=KernelInfo("cuda:0", ring, Domain.NTT))
     with pytest.raises(ValueError, match="AFTER cannot split a modular instruction"):
-        CUDARenderer("sm_120").render(lower_kernel(ast, SUPPORTED_DTYPES))
+        render_cuda(ast)
 
 
 @pytest.mark.requires_cuda
@@ -360,7 +358,7 @@ def test_shared_lazy_prefix_can_feed_reduced_and_longer_outputs(dtype):
     spec = KernelSpec(ast)
     # The reduced output and longer row must share the same addition.
     assert sum(n.op is Op.ADD for n in spec.program) == 2
-    CUDARenderer("sm_120").render(lower_kernel(spec.ast, SUPPORTED_DTYPES))
+    render_cuda(spec.ast)
     bufs = [Buffer(BufferSpec(dtype=dtype, size=ring.storage_size, device=Device.DEFAULT)) for _ in slots]
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
     rng = np.random.default_rng(7654)

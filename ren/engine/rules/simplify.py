@@ -116,6 +116,19 @@ const_casts = rules([
 ])
 
 
+_weak_const = pat(Op.CONST, (), dtype=dtypes.weakint)
+_comparisons = {Op.CMPEQ, Op.CMPLT}
+kernel_constants = (
+    const_casts
+    + const_loads
+    + rules([
+        (pat.n(Op.NEG, (_weak_const,), dtype=dtypes.weakint), _fold_const),
+        (pat.n(GroupOp.Binary - _comparisons, (_weak_const, _weak_const), dtype=dtypes.weakint), _fold_const),
+        (pat.n(_comparisons, (_weak_const, _weak_const), dtype=dtypes.bool), _fold_const),
+    ])
+)
+
+
 # Constant folding through ring/domain operations.
 # When an op's input is a known constant, the output is also a constant
 # (possibly with a different value and metadata). CONTIGUOUS of a constant

@@ -761,14 +761,6 @@ class DistTables:
         else:
             raise ValueError("Table is too large")
 
-    @classmethod
-    @cache
-    def _discrete_gaussian_plan_shape(cls, stdev: Fraction) -> tuple[DType, bool]:
-        base_stdev, z_values = cls._discrete_gaussian_base_stdev_and_z_values(stdev)
-        cdf_len = cls._discrete_gaussian_cdf_len(base_stdev)
-        dtype = cls._discrete_gaussian_dtype(cdf_len)
-        return (dtype, bool(z_values))
-
     @cache
     def discrete_gaussian(self, stdev: Fraction) -> DiscreteGaussianPlan:
         base_stdev, z_values = self._discrete_gaussian_base_stdev_and_z_values(stdev)

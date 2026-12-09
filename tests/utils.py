@@ -132,6 +132,15 @@ def run_kernel(ast: Node, bufs: Sequence[Buffer]) -> None:
     run_linear(compile_linear(Node(Op.LINEAR, src=(ast.call(*(Node.from_buffer(buf) for buf in bufs)),))))
 
 
+def render_cuda(body: Node) -> str:
+    """Return the generated CUDA source for a scheduled kernel."""
+    from ren.backends.cuda import SUPPORTED_DTYPES
+    from ren.backends.cuda.renderer import CUDARenderer
+    from ren.engine.codegen import lower_kernel
+
+    return CUDARenderer().render(tuple(lower_kernel(body, SUPPORTED_DTYPES).toposort()))
+
+
 def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dtype: DType) -> list[int]:
     """Evaluate a scalar graph elementwise over input columns on the default device.
 

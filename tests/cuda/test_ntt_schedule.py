@@ -5,11 +5,10 @@ import pytest
 
 from ren.backends.cuda.kernels import load_kernel
 from ren.backends.cuda.ntt import NTTLaunchConfig, _build_merge_ntt_schedule, _select_ntt_schedule
-from ren.backends.cuda.renderer import CUDARenderer
 from ren.dtype import dtypes
 from ren.ir import Op
 from ren.ir.node import Node, ParamArg
-from ren.kernel import KernelInfo, KernelSpec
+from ren.kernel import KernelInfo
 from tests.utils import _ring
 
 
@@ -21,13 +20,6 @@ from tests.utils import _ring
 def test_ntt_schedule_kernel_contract(arch, dtype, k, logn, inverse):
     ring = _ring(1 << logn, [31] * k, dtype=dtype)
     schedule = _select_ntt_schedule(arch, ring, inverse=inverse)
-    slot = Node(Op.PARAM, dtype, arg=ParamArg(0, ring.storage_size, "cuda:0"))
-    output = Node(Op.PARAM, dtype, arg=ParamArg(1, ring.storage_size, "cuda:0"))
-    spec = KernelSpec(Node(Op.SINK, src=(output.store(Node(Op.INTT if inverse else Op.NTT, dtype, (slot,))),), arg=KernelInfo("cuda:0", ring)))
-    rendered = CUDARenderer(arch).render(spec)
-    assert isinstance(rendered, tuple)
-    assert [kernel.name for kernel in rendered] == ["&" + phase.kernel_name for phase in schedule]
-    assert all(kernel.source == load_kernel("ntt.cu") for kernel in rendered)
     assert sum(phase.outer_count for phase in schedule) == logn
     forward_order = schedule[::-1] if inverse else schedule
     next_stage = 0
@@ -114,8 +106,6 @@ def test_ntt_make_kernel_reuses_backend_caches(arch, dtype, k, inverse, monkeypa
         backend.context = Mock()
         backend._kernel_cache = {}
         backend._make_kernel_cache = {}
-        render_mock = Mock(wraps=CUDARenderer(arch).render)
-        backend.renderer = Mock(render=render_mock)
         tables = SimpleNamespace(**{
             name: SimpleNamespace(_buf=i) for i, name in enumerate(("ntt_psis", "ntt_psis_inv", "primes", "mont_p_inv", "n_inv"), 1)
         })
@@ -126,9 +116,9 @@ def test_ntt_make_kernel_reuses_backend_caches(arch, dtype, k, inverse, monkeypa
         funcs = tuple(launch.func for launch in first.specs)
         assert tuple(launch.func for launch in second.specs) == funcs
         backend_funcs.append(funcs)
-        render_mock.assert_called_once()
+        assert first is second
         backend.tables.ring.assert_called_once()
-        assert [call.args[1] for call in compile_mock.call_args_list] == names
+        assert [call.args for call in compile_mock.call_args_list] == [(load_kernel("ntt.cu"), name) for name in names]
     assert backend_funcs[0] != backend_funcs[1]
     assert load_module.call_count == get_function.call_count == len(backends) * len(names)
 
@@ -137,18 +127,17 @@ def test_ntt_make_kernel_reuses_backend_caches(arch, dtype, k, inverse, monkeypa
 @pytest.mark.parametrize("inverse", [False, True])
 def test_ntt_launch_functions_geometry_and_buffer_slots(dtype, k, inverse, monkeypatch: pytest.MonkeyPatch):
     pytest.importorskip("cuda.bindings")
+    from ren.backends.cuda import api as cuda
     from ren.backends.cuda.backend import CUDABackend
 
     ring = _ring(65536, [31] * k, dtype=dtype)
     op = Op.INTT if inverse else Op.NTT
     slot = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, ring.storage_size, "cuda:0"))
-    specs = [
-        KernelSpec(
-            Node(
-                Op.SINK,
-                src=(Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")).store(Node(op, ring.dtype, (slot,))),),
-                arg=KernelInfo("cuda:0", ring),
-            )
+    bodies = [
+        Node(
+            Op.SINK,
+            src=(Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")).store(Node(op, ring.dtype, (slot,))),),
+            arg=KernelInfo("cuda:0", ring),
         )
         for i in (1, 2)
     ]
@@ -159,20 +148,20 @@ def test_ntt_launch_functions_geometry_and_buffer_slots(dtype, k, inverse, monke
         name: SimpleNamespace(_buf=i) for i, name in enumerate(("ntt_psis", "ntt_psis_inv", "primes", "mont_p_inv", "n_inv"), 1)
     })
     monkeypatch.setattr(backend, "tables", SimpleNamespace(ring=lambda ring: tables), raising=False)
-    # No renderer or compiler is supplied: builders must preserve the functions.
-    build = backend._build_launch_specs
-    funcs = tuple(Mock() for _ in schedule)
-    first, second = (build(spec, funcs) for spec in specs)
-    for i, (a, b, func, phase) in enumerate(zip(first, second, funcs, schedule, strict=True)):
-        assert a.func is b.func is func
+    backend.context = Mock()
+    backend._make_kernel_cache = {}
+    funcs = {f"&{phase.kernel_name}": object() for phase in schedule}
+    monkeypatch.setattr(backend, "_compile", lambda kernel: funcs[kernel.name])
+    monkeypatch.setattr(cuda, "ctx_set_current", Mock())
+    first, second = (backend.make_kernel(body).specs for body in bodies)
+    for i, (a, b, phase) in enumerate(zip(first, second, schedule, strict=True)):
+        assert a.func is b.func is funcs[f"&{phase.kernel_name}"]
         assert a.grid == b.grid == (*phase.grid_xy, k)
         assert a.block == b.block == phase.block
         assert a.shared_mem == b.shared_mem == phase.shared_bytes
         assert a.buf_indices == ((0, 1) if i == 0 else (1, 1))
         assert b.buf_indices == ((0, 2) if i == 0 else (2, 2))
         assert [arg.value for arg in a.fixed_args[-3:]] == [16, phase.logm, phase.outer_count]
-    with pytest.raises(ValueError):
-        build(specs[0], funcs[:-1])
 
 
 @pytest.mark.parametrize(

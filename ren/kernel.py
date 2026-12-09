@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -12,6 +13,12 @@ class KernelInfo:
     device: str
     ring: RingSpec | None = None  # Ring for inputs
     domain: Domain | None = None  # Domain for CONST expansion (NTT=broadcast, COEFF=sparse)
+    name: str = "ren_kernel"
+
+
+def kernel_params(nodes: Iterable[Node]) -> tuple[Node, ...]:
+    """Return parameters in CALL slot order, preserving gaps in the slot numbers."""
+    return tuple(sorted((node for node in nodes if node.op is Op.PARAM), key=lambda node: node.arg.slot))
 
 
 @dataclass(frozen=True)
@@ -26,7 +33,7 @@ class KernelSpec:
 
     @cached_property
     def params(self) -> tuple[Node, ...]:
-        return tuple(sorted((n for n in self.program if n.op is Op.PARAM), key=lambda n: n.arg.slot))
+        return kernel_params(self.program)
 
     @property
     def stores(self) -> tuple[Node, ...]:
@@ -62,5 +69,6 @@ def get_output_slots(body: Node) -> tuple[int, ...]:
 __all__ = [
     "KernelInfo",
     "KernelSpec",
+    "kernel_params",
     "get_output_slots",
 ]

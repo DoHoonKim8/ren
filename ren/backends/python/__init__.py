@@ -133,7 +133,7 @@ class PythonBackend(Backend):
 
     def make_kernel(self, ast: Node) -> PythonProgram:
         if (program := self._make_kernel_cache.get(ast)) is None:
-            program = self._make_kernel_cache[ast] = PythonProgram(self, codegen.lower_kernel(ast, SUPPORTED_DTYPES))
+            program = self._make_kernel_cache[ast] = PythonProgram(self, KernelSpec(codegen.lower_kernel(ast, SUPPORTED_DTYPES)))
         return program
 
     def set_default_rng(self, rng: ChaChaRng):

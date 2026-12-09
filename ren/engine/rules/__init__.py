@@ -1,4 +1,4 @@
-from .simplify import algebraic, fold, const, const_casts, const_loads, copy, ring
+from .simplify import algebraic, fold, const, kernel_constants, copy, ring
 from . import domain
 from .lowering import lower_ops, strip_ring
 from .bufferize import bufferize, bufferize_to_store, buffer_views
@@ -26,8 +26,7 @@ __all__ = [
     "lower_ops",
     "strip_ring",
     "lower_dtypes",
-    "const_casts",
-    "const_loads",
+    "kernel_constants",
     "fold",
     "lower_modular",
     "kernelize",

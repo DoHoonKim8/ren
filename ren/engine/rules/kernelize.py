@@ -53,17 +53,11 @@ def _parameterize(bindings: dict[Node, tuple[Node, Node]]) -> RuleSet:
 
 def _split_store(store: Node) -> Node | None:
     """Turn a STORE into a compute or copy CALL, with the output buffer in slot 0."""
-    target, value = store.src
+    target = store.src[0]
     out_buf = (target.src[0] if target.op is Op.INDEX else target).base
     if out_buf.op not in GroupOp.Defines:
         return None
 
-    conv = value.base
-    conv_src = conv.src[0] if is_conversion_store_value(value) and conv.src else None
-    ring = conv_src.ring if conv_src is not None and conv_src.ring is not None else value.ring
-    assert ring is not None or conv.op is Op.COPY
-
-    domain = conv_src.domain if conv_src is not None else value.domain
     bindings: dict[Node, tuple[Node, Node]] = {}
     add_buffer(bindings, out_buf)
 
@@ -74,6 +68,11 @@ def _split_store(store: Node) -> Node | None:
     elif stored.op is Op.COPY:
         lowered = stored
     else:
+        value = lowered.src[1]
+        conv_src = stored.src[0] if is_conversion_store_value(value) and stored.src else None
+        ring = conv_src.ring if conv_src is not None and conv_src.ring is not None else value.ring
+        domain = conv_src.domain if conv_src is not None else value.domain
+        assert ring is not None
         lowered = Node(Op.SINK, dtypes.void, src=(lowered,), arg=KernelInfo(device=store.device, ring=ring, domain=domain))
 
     return lowered.call(*(dep for _, dep in bindings.values()))

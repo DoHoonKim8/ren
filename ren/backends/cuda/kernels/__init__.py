@@ -1,7 +1,7 @@
 """CUDA kernel source files.
 
 Provides access to predefined .cu kernel sources and .cuh headers.
-Kernels are compiled on-demand by the backend through the renderer.
+The CUDA backend compiles these kernels on demand.
 """
 
 from functools import cache
