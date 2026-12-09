@@ -1,5 +1,3 @@
-from dataclasses import dataclass
-import hashlib
 from collections import Counter
 from collections.abc import Sequence
 
@@ -11,17 +9,6 @@ from ren.kernel import get_output_slots, kernel_params
 
 
 _THREAD_IDX_1D = "blockIdx.x * blockDim.x + threadIdx.x"
-
-
-@dataclass(frozen=True, slots=True)
-class RenderedKernel:
-    source: str
-    name: str
-
-    @property
-    def cache_key(self) -> tuple[str, str]:
-        source_hash = hashlib.sha256(self.source.encode()).hexdigest()[:16]
-        return (self.name, source_hash)
 
 
 def _c_type(dtype: DType) -> str:

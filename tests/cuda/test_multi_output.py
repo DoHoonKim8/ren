@@ -140,7 +140,7 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, monkeypatch
     backend.context = Mock()
     backend.renderer = Mock(wraps=CUDARenderer())
     backend._make_kernel_cache = {}
-    compile_mock = Mock(side_effect=lambda rendered: object())
+    compile_mock = Mock(side_effect=lambda source, name: object())
     monkeypatch.setattr(backend, "_compile", compile_mock)
     monkeypatch.setattr(backend, "_launch_dims", Mock(return_value=((1,), (128,))))
     monkeypatch.setattr(cuda, "ctx_set_current", Mock())
@@ -150,9 +150,9 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, monkeypatch
     assert first is repeated
     assert changed.specs[0].func is not first.specs[0].func
     rendered, changed_rendered = [call.args[0] for call in compile_mock.call_args_list]
-    assert rendered.cache_key != changed_rendered.cache_key
-    assert f"if (idx >= {ring.storage_size}ULL) return;" in rendered.source
-    params = rendered.source.split("void ren_kernel", 1)[1].split("(", 1)[1].split(")", 1)[0]
+    assert rendered != changed_rendered
+    assert f"if (idx >= {ring.storage_size}ULL) return;" in rendered
+    params = rendered.split("void ren_kernel", 1)[1].split("(", 1)[1].split(")", 1)[0]
     assert tuple(map(int, re.findall(r"\bbuf(\d+)\b", params))) == first.specs[0].buf_indices == spec.slots
     assert f"const {dtype.name}* __restrict__ buf0" in params
     assert f"{dtype.name}* buf4" in params and f"{dtype.name}* buf7" in params
@@ -211,7 +211,7 @@ def test_after_dependency_order_controls_source_and_cache(monkeypatch):
     backend.context = Mock()
     backend.renderer = CUDARenderer()
     backend._make_kernel_cache = {}
-    compile_mock = Mock(side_effect=lambda _: object())
+    compile_mock = Mock(side_effect=lambda source, name: object())
     monkeypatch.setattr(backend, "_compile", compile_mock)
     monkeypatch.setattr(backend, "_launch_dims", Mock(return_value=((1,), (128,))))
     monkeypatch.setattr(cuda, "ctx_set_current", Mock())
@@ -221,7 +221,7 @@ def test_after_dependency_order_controls_source_and_cache(monkeypatch):
     backend.make_kernel(inline)
     assert compile_mock.call_count == 3
     assert first.specs[0].func is repeated.specs[0].func
-    forward, reverse, inline_source = [call.args[0].source for call in compile_mock.call_args_list]
+    forward, reverse, inline_source = [call.args[0] for call in compile_mock.call_args_list]
     assert len({forward, reverse, inline_source}) == 3
     for source, first, second in ((forward, 2, 3), (reverse, 3, 2)):
         assert source.index(f"__ldg(&buf{first}[") < source.index(f"__ldg(&buf{second}[")

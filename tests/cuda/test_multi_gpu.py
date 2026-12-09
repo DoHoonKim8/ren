@@ -67,15 +67,14 @@ def test_compile_loads_the_module_into_its_own_context(multi_gpu):
     """Compile with the other context current, then launch in the backend's own context."""
     from ren.backends.cuda import api as cuda
     from ren.backends.cuda.backend import CUDABackend
-    from ren.backends.cuda.renderer import RenderedKernel
     from ren.device import Device
 
     backend, other = Device[multi_gpu[0]], Device[multi_gpu[1]]
     assert isinstance(backend, CUDABackend) and isinstance(other, CUDABackend)
-    kernel = RenderedKernel("__attribute__((global)) void ren_test_noop() {}", "&ren_test_noop")
+    source = "__attribute__((global)) void ren_test_noop() {}"
 
     cuda.ctx_set_current(other.context)
-    func = backend._compile(kernel)
+    func = backend._compile(source, "ren_test_noop")
 
     cuda.ctx_set_current(backend.context)
     cuda.launch_kernel(func, (1,), (1,), [], backend.compute_queue.stream)

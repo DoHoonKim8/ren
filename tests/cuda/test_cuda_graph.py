@@ -19,7 +19,7 @@ from ren.backends.cuda.backend import CUDABackend, CUDAKernelSpec, CUDAKernelPro
 from ren.backends.cuda.queue import Signal
 from ren.device import Device
 from ren.backends.cuda.graph import CUDAQueueGraphRunner, _compute_deps
-from ren.backends.cuda.renderer import CUDARenderer, RenderedKernel
+from ren.backends.cuda.renderer import CUDARenderer
 from ren.buffer import Buffer
 from ren.context import Context
 from ren.dtype import dtypes
@@ -128,10 +128,8 @@ def test_generated_kernel_name_is_stable():
 def _delay(backend: CUDABackend) -> Signal:
     cuda_api.ctx_set_current(backend.context)
     delay = backend._compile(
-        RenderedKernel(
-            "__attribute__((global)) void delay() { unsigned long long start = clock64(); while (clock64() - start < 1000000000ULL) {} }",
-            "&delay",
-        )
+        "__attribute__((global)) void delay() { unsigned long long start = clock64(); while (clock64() - start < 1000000000ULL) {} }",
+        "delay",
     )
     done = Signal()
     backend.synchronize()
@@ -215,15 +213,12 @@ def test_cross_device_copies_release_source_before_destination_compute(monkeypat
     if fallback:
         monkeypatch.setattr(cuda_api, "graph_instantiate", Mock(side_effect=RuntimeError("forced graph failure")))
 
-    rendered = RenderedKernel(
-        """__attribute__((global)) void delayed_add(unsigned int *out, const unsigned int *a, const unsigned int *b,
+    kernel_source = """__attribute__((global)) void delayed_add(unsigned int *out, const unsigned int *a, const unsigned int *b,
                                                    unsigned long long cycles) {
           unsigned long long start = clock64();
           while (clock64() - start < cycles) {}
           for (int i = 0; i < 4; ++i) out[i] = a[i] + b[i];
-        }""",
-        "&delayed_add",
-    )
+        }"""
     cuda_api.ctx_set_current(destination.context)
     done = Signal()
     inputs = [Buffer(BufferSpec(dtypes.uint32, 8, source.device)).ensure_allocated() for _ in range(2)]
@@ -237,7 +232,7 @@ def test_cross_device_copies_release_source_before_destination_compute(monkeypat
         return Node.param(1, src).copy_to_device(destination.device).call(Node.from_buffer(dst), src)
 
     programs = {}
-    kernel = destination._compile(rendered)
+    kernel = destination._compile(kernel_source, "delayed_add")
 
     def compute(dst, a, b, cycles):
         args = tuple(Node.from_buffer(buf) for buf in (dst, a, b))

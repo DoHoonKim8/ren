@@ -11,7 +11,6 @@ from ren.backends.cuda import api as cuda
 from ren.backends.cuda.backend import CUDABackend, CUDAKernelSpec
 from ren.backends.cuda.kernels import load_kernel
 from ren.backends.cuda.ntt import _build_merge_ntt_schedule
-from ren.backends.cuda.renderer import RenderedKernel
 from ren.buffer import Buffer
 from ren.dtype import dtypes
 from ren.ir import Op
@@ -62,7 +61,7 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
     source = load_kernel("ntt.cu")
     coeff_type = "unsigned int" if dtype is dtypes.uint32 else "unsigned long long"
     direction = "inverse" if inverse else "forward"
-    merge = backend._compile(RenderedKernel(source, f"&ren_ntt_{direction}_merge<{coeff_type}>"))
+    merge = backend._compile(source, f"ren_ntt_{direction}_merge<{coeff_type}>")
     slot = Node(Op.PARAM, dtype, arg=ParamArg(0, ring.storage_size, backend.device))
     output = Node(Op.PARAM, dtype, arg=ParamArg(1, ring.storage_size, backend.device))
     launches, recovery_launches = (
@@ -76,8 +75,8 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
     assert (int(phase1.func) != int(merge)) == use_radix8
     if use_radix8:
         for i, phase in enumerate(launches):
-            name = f"&ren_ntt_{direction}_radix8_phase{i}<{coeff_type},{str(lazy).lower()}>"
-            assert int(phase.func) == int(backend._compile(RenderedKernel(source, name)))
+            name = f"ren_ntt_{direction}_radix8_phase{i}<{coeff_type},{str(lazy).lower()}>"
+            assert int(phase.func) == int(backend._compile(source, name))
         large, small = (phase1, phase0) if inverse else (phase0, phase1)
         grid, threads = (32, 256) if dtype is dtypes.uint32 else (64, 128)
         assert large.grid == (grid, 1, len(moduli)) and large.block == (threads, 1) and large.shared_mem == 8192

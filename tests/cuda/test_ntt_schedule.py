@@ -104,7 +104,6 @@ def test_ntt_make_kernel_reuses_backend_caches(arch, dtype, k, inverse, monkeypa
     for backend in backends:
         backend.arch = arch
         backend.context = Mock()
-        backend._kernel_cache = {}
         backend._make_kernel_cache = {}
         tables = SimpleNamespace(**{
             name: SimpleNamespace(_buf=i) for i, name in enumerate(("ntt_psis", "ntt_psis_inv", "primes", "mont_p_inv", "n_inv"), 1)
@@ -150,12 +149,12 @@ def test_ntt_launch_functions_geometry_and_buffer_slots(dtype, k, inverse, monke
     monkeypatch.setattr(backend, "tables", SimpleNamespace(ring=lambda ring: tables), raising=False)
     backend.context = Mock()
     backend._make_kernel_cache = {}
-    funcs = {f"&{phase.kernel_name}": object() for phase in schedule}
-    monkeypatch.setattr(backend, "_compile", lambda kernel: funcs[kernel.name])
+    funcs = {phase.kernel_name: object() for phase in schedule}
+    monkeypatch.setattr(backend, "_compile", lambda source, name: funcs[name])
     monkeypatch.setattr(cuda, "ctx_set_current", Mock())
     first, second = (backend.make_kernel(body).specs for body in bodies)
     for i, (a, b, phase) in enumerate(zip(first, second, schedule, strict=True)):
-        assert a.func is b.func is funcs[f"&{phase.kernel_name}"]
+        assert a.func is b.func is funcs[phase.kernel_name]
         assert a.grid == b.grid == (*phase.grid_xy, k)
         assert a.block == b.block == phase.block
         assert a.shared_mem == b.shared_mem == phase.shared_bytes

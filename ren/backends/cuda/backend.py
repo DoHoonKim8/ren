@@ -2,13 +2,12 @@ import ctypes
 import os
 from dataclasses import dataclass
 from fractions import Fraction
-from functools import cached_property
+from functools import cache, cached_property
 from typing import Any, ClassVar
 
 from ren.backend import Backend
 from ren.buffer import Buffer
 from ren.context import DEBUG
-from ren.dtype import DType, dtypes
 from ren.engine import codegen
 from ren.engine.pattern import pat, rules
 from ren.ir import Op
@@ -26,21 +25,13 @@ from .graph import CUDAQueueGraphRunner
 from .kernels import get_headers, load_kernel
 from .ntt import _select_ntt_schedule
 from .queue import ComputeQueue, CopyQueue, Signal
-from .renderer import CUDARenderer, RenderedKernel
+from .renderer import CUDARenderer
 
 
 _RESIDUE_MODE = {
     Residue.NONNEGATIVE: "RenResidueMode::Nonnegative",
     Residue.BALANCED: "RenResidueMode::Balanced",
 }
-
-
-def _coeff_ctype(dtype: DType) -> type[ctypes._SimpleCData]:
-    if dtype is dtypes.uint32:
-        return ctypes.c_uint
-    if dtype is dtypes.uint64:
-        return ctypes.c_ulonglong
-    raise TypeError(f"unsupported CUDA coeff dtype {dtype}")
 
 
 def _validate_chacha_blocks(blocks: int) -> None:
@@ -118,7 +109,6 @@ class CUDABackend(Backend):
         self.renderer = CUDARenderer()
         self.tables = Tables(device)
         self._block_size_cache: dict[tuple, int] = {}
-        self._kernel_cache: dict[tuple[str, str], tuple[Any, Any]] = {}
         self._make_kernel_cache: dict[Node, CUDAKernelProgram] = {}
         # We can't allocate buffers in the constructor, so set default rng lazily
         self._default_rng: ChaChaRng | None = None
@@ -141,12 +131,6 @@ class CUDABackend(Backend):
             self.set_default_rng(ChaChaRng(self.device, os.urandom(ChaChaRng.seed_size)))
         assert self._default_rng is not None
         return self._default_rng
-
-    @classmethod
-    def device_ptr(cls, buf: Buffer, offset_elements: int = 0, ctype=None):
-        if ctype is None:
-            ctype = _coeff_ctype(buf.dtype)
-        return ctypes.c_void_p(int(buf._buf) + offset_elements * ctypes.sizeof(ctype))
 
     def _launch_dims(self, func: Any, size: int, shared_mem: int = 0) -> tuple[tuple[int], tuple[int]]:
         block_hint = self._get_optimal_block_size(func, shared_mem)
@@ -212,25 +196,19 @@ class CUDABackend(Backend):
         return program
 
     def _compile_file(self, filename: str, name: str) -> Any:
-        return self._compile(RenderedKernel(load_kernel(filename), f"&{name}"))
+        return self._compile(load_kernel(filename), name)
 
-    def _compile(self, rendered: RenderedKernel) -> Any:
-        cached = self._kernel_cache.get(rendered.cache_key)
-        if cached is not None:
-            return cached[1]
-
-        cubin, lowered_name = self.compiler.compile(rendered.source, rendered.name)
-        # A module belongs to the context it is loaded into, and the cache
-        # below is per backend: load it into this backend's context.
+    @cache
+    def _compile(self, source: str, name: str) -> Any:
+        cubin, lowered_name = self.compiler.compile(source, f"&{name}")
+        # A module belongs to the context it is loaded into.
         cuda.ctx_set_current(self.context)
-        module = cuda.module_load_data(cubin)
-        func = cuda.module_get_function(module, lowered_name)
-        self._kernel_cache[rendered.cache_key] = (module, func)
+        func = cuda.module_get_function(cuda.module_load_data(cubin), lowered_name)
 
         if DEBUG >= 1:
-            print(f"compiled kernel: name={rendered.name} lowered={lowered_name.decode()}")
+            print(f"compiled kernel: name={name} lowered={lowered_name.decode()}")
         if DEBUG >= 2:
-            print(rendered.source)
+            print(source)
 
         return func
 
@@ -252,7 +230,7 @@ class CUDABackend(Backend):
         )
 
     def _build_generated_launch(self, spec: KernelSpec) -> list[CUDAKernelSpec]:
-        func = self._compile(RenderedKernel(self.renderer.render(spec.program), f"&{spec.ast.arg.name}"))
+        func = self._compile(self.renderer.render(spec.program), spec.ast.arg.name)
         grid, block = self._launch_dims(func, spec.ring.storage_size)
         return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=[], buf_indices=spec.slots)]
 
