@@ -75,6 +75,12 @@ LINEINFO = ContextVar("LINEINFO", 0)
 GRAPH = ContextVar("GRAPH", 1)
 # Maximum pointwise dot outputs per CUDA register tile; 0 disables fusion.
 DOT_TILE = ContextVar("DOT_TILE", 16)
+# CUDA base conversion: -1 selects the tuned bootstrap shapes, 0 uses scalar
+# kernels, and 1 requests integer Tensor Cores on all supported SM80+ shapes.
+BCONV_MMA = ContextVar("BCONV_MMA", -1)
+# CUDA quotient rescale: 0 uses scalar kernels, 1 forces supported integer
+# Tensor Core shapes, and -1 selects the measured SM120 bootstrap shapes.
+RESCALE_MMA = ContextVar("RESCALE_MMA", -1)
 # Compiler cache: 1 = enabled (default), 0 = disabled.
 CCACHE = ContextVar("CCACHE", 1)
 # Cache directory for compiled CUDA kernels and other artifacts.

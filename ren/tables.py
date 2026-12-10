@@ -483,6 +483,20 @@ class RingTables:
         return self._rot_cache[k]
 
 
+def _pack_mma_tile_weights(dst: tuple[int, ...], rows: np.ndarray, correction: list[int]) -> np.ndarray:
+    """Place eight destination primes in MMA columns and their CRT correction in the last input byte."""
+    word_bytes = rows.dtype.itemsize
+    input_bytes = word_bytes * rows.shape[1]
+    k_tiles = (input_bytes + 1 + 15) // 16
+    shifted = np.zeros(((len(dst) + 7) // 8 * 8, k_tiles * 16), dtype=f"<u{word_bytes}")
+    for d, q in enumerate(dst):
+        shifted[d, :input_bytes] = [(int(w) << (8 * b)) % q for w in rows[d] for b in range(word_bytes)]
+        shifted[d, input_bytes] = correction[d] % q
+    # Each warp load brings in the 32 packed B registers for one K=16 slice.
+    digits = shifted.view(np.uint8).reshape(-1, 8, k_tiles, 4, 4, word_bytes)
+    return digits.transpose(0, 2, 5, 1, 3, 4).copy().view("<u4").reshape(-1)
+
+
 class BaseChangeTables:
     """Precomputed tables for RNS base conversion."""
 
@@ -513,6 +527,36 @@ class BaseChangeTables:
     def mi_r2_scaled(self) -> Buffer:
         host = _host_change_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
         return _to_device(self.device, host.mi_r2_scaled, self._dst.dtype)
+
+    @cached_property
+    def mma_weights(self) -> Buffer:
+        """Pack four adjacent input-byte weights into each MMA fragment register."""
+        word_bytes = self._src.dtype.itemsize
+        host = _host_change_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
+        rows = host.mi_r2_scaled.reshape(len(self._dst.moduli), len(self._src.moduli))
+        # Fold the place value of each input byte into its table weight modulo q.
+        shifted = np.array(
+            [[(int(w) << (8 * b)) % q for w in row for b in range(word_bytes)] for row, q in zip(rows, self._dst.moduli, strict=True)],
+            dtype=f"<u{word_bytes}",
+        )
+        # [dst, input group, input byte, weight byte] -> [dst, input group, weight byte, packed input bytes]
+        groups = shifted.view(np.uint8).reshape(len(rows), -1, 4, word_bytes)
+        packed = groups.swapaxes(2, 3).copy().view("<u4").reshape(-1)
+        return _to_device(self.device, packed, dtypes.uint32)
+
+    @cached_property
+    def mma_tile_weights(self) -> Buffer:
+        """Pack eight destination primes across the MMA columns."""
+        src, dst = self._src.moduli, self._dst.moduli
+        if self._src.dtype is dtypes.uint32:
+            shared_start = find_contiguous_subset(dst, src)
+            if shared_start is not None:
+                # The uint32 kernel writes the unchanged limbs as it reads them.
+                dst = dst[:shared_start] + dst[shared_start + len(src) :]
+        host = _host_change_tables(src, dst, self._dst.dtype)
+        rows = host.mi_r2_scaled.reshape(len(dst), len(src))
+        packed = _pack_mma_tile_weights(dst, rows, [-int(w) for w in host.prod_r2_scaled])
+        return _to_device(self.device, packed, dtypes.uint32)
 
     @cached_property
     def prod_r2_scaled(self) -> Buffer:
@@ -602,6 +646,16 @@ class RescaleTables:
     def inv_prod_mont(self) -> Buffer:
         host = _host_inv_prod_mont(self._removed_ring.moduli, self._dst.moduli, self._dst.dtype)
         return _to_device(self.device, host, self._dst.dtype)
+
+    @cached_property
+    def mma_tile_weights(self) -> Buffer:
+        # For P = prod(removed), dividing the subtracted CRT lift by P
+        # gives weights -1/p_i and a +1 rounding correction. The common
+        # Montgomery reduction consumes R²-scaled weights for both.
+        dst = self._dst.moduli
+        r2 = [mont.context(self._dst.dtype, q).r2 for q in dst]
+        rows = np.array([[-scale * pow(p, -1, q) % q for p in self._removed_ring.moduli] for q, scale in zip(dst, r2, strict=True)], dtype="<u8")
+        return _to_device(self.device, _pack_mma_tile_weights(dst, rows, r2), dtypes.uint32)
 
 
 def _tree_node_type(dtype: DType) -> type[ctypes.Structure]:

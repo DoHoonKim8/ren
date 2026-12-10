@@ -7,7 +7,8 @@ from typing import Any, ClassVar
 
 from ren.backend import Backend
 from ren.buffer import Buffer
-from ren.context import DEBUG
+from ren.context import BCONV_MMA, DEBUG, RESCALE_MMA
+from ren.dtype import dtypes
 from ren.engine import codegen
 from ren.engine.pattern import pat, rules
 from ren.ir import Op
@@ -15,8 +16,9 @@ from ren.ir.node import Node, from_rns_limb_count
 from ren.kernel import KernelSpec
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.random import ChaChaRng
-from ren.ring import Residue
-from ren.tables import Tables
+from ren.ring import Residue, RingSpec
+from ren.tables import Tables, _get_base_change
+from ren.utils import find_contiguous_subset
 
 from . import SUPPORTED_DTYPES, api as cuda
 from .allocator import CUDAAllocator
@@ -32,6 +34,68 @@ _RESIDUE_MODE = {
     Residue.NONNEGATIVE: "RenResidueMode::Nonnegative",
     Residue.BALANCED: "RenResidueMode::Balanced",
 }
+
+
+def _bconv_kernel(arch: str | None, src: RingSpec, dst: RingSpec) -> str:
+    k, d = len(src.moduli), len(dst.moduli)
+    if dst.is_quotient_of(src):
+        # Shared limbs are only copied, so there is no CRT work to move onto Tensor Cores.
+        return "ren_base_change_coeff"
+    tiled = src.dtype is dtypes.uint64 and k <= 3
+    tiled_u32 = src.dtype is dtypes.uint32 and k <= 47
+    if BCONV_MMA.value == -1:
+        if arch == "sm_120" and src.n == 65536 and tiled_u32 and 33 <= d <= 59 and (k <= 12 or dst.moduli[12:] == src.moduli):
+            return "ren_base_change_mma_u32"
+        if arch == "sm_120" and src.n == 65536 and tiled and 15 <= d <= 30:
+            # K Shoup products each contribute < 1.5q, the correction < Kq.
+            if 5 * k * max(dst.moduli) < 2 * (1 << 64):
+                return "ren_base_change_shoup"
+            return "ren_base_change_mma_tiled"
+    elif BCONV_MMA and arch is not None and int(arch.removeprefix("sm_")) >= 80 and k * src.dtype.itemsize * 255**2 < 2**31:
+        if tiled_u32:
+            return "ren_base_change_mma_u32"
+        return "ren_base_change_mma_tiled" if tiled else "ren_base_change_mma"
+    if dst.moduli[:k] == src.moduli:
+        return "ren_rns_prefix_extend"
+    return "ren_base_change_coeff"
+
+
+def _shoup_source(src: RingSpec, dst: RingSpec) -> str:
+    k, d = len(src.moduli), len(dst.moduli)
+    radix = 1 << 64
+    crt = _get_base_change(src.moduli, dst.moduli)
+    # The source weights decode Montgomery inputs. Destination weights encode
+    # the normal-form CRT partials back into the destination Montgomery domain.
+    inv = [w * pow(radix, -1, p) % p for p, w in zip(src.moduli, crt.inv_src, strict=True)]
+    weights = [[w * radix % q for w in row] for q, row in zip(dst.moduli, crt.mi_mod, strict=True)]
+    indices = {p: i for i, p in enumerate(src.moduli)}
+
+    def words(values) -> str:
+        return "{" + ", ".join(f"{v}ULL" for v in values) + "}"
+
+    arrays = [
+        words(src.moduli),
+        words(inv),
+        words(w * radix // p for p, w in zip(src.moduli, inv, strict=True)),
+        words(dst.moduli),
+        "{" + ", ".join(words(row) for row in weights) + "}",
+        "{" + ", ".join(words(w * radix // q for w in row) for q, row in zip(dst.moduli, weights, strict=True)) + "}",
+        words(-m * radix % q for m, q in zip(crt.prod_src_mod_dst, dst.moduli, strict=True)),
+        words(indices.get(q, k) for q in dst.moduli),
+    ]
+    return load_kernel("base_change_shoup.cu") + f"__device__ constexpr RenShoupBasis<{k}, {d}> basis = {{{', '.join(arrays)}}};"
+
+
+def _rescale_kernel(arch: str | None, src: RingSpec, dst: RingSpec) -> str:
+    if not dst.is_quotient_of(src):
+        return "ren_rescale_mixed"
+    if src.dtype is dtypes.uint64 and len(src.moduli) - len(dst.moduli) == 3:
+        if RESCALE_MMA.value == -1:
+            if arch == "sm_120" and src.n == 65536 and 12 <= len(dst.moduli) <= 27:
+                return "ren_rescale_mma"
+        elif RESCALE_MMA and arch is not None and int(arch.removeprefix("sm_")) >= 80:
+            return "ren_rescale_mma"
+    return "ren_rescale_quotient"
 
 
 def _validate_chacha_blocks(blocks: int) -> None:
@@ -109,7 +173,7 @@ class CUDABackend(Backend):
         self.renderer = CUDARenderer()
         self.tables = Tables(device)
         self._block_size_cache: dict[tuple, int] = {}
-        self._make_kernel_cache: dict[Node, CUDAKernelProgram] = {}
+        self._make_kernel_cache: dict[tuple[Node, int, int], CUDAKernelProgram] = {}
         # We can't allocate buffers in the constructor, so set default rng lazily
         self._default_rng: ChaChaRng | None = None
         if DEBUG >= 1:
@@ -187,12 +251,13 @@ class CUDABackend(Backend):
 
     def make_kernel(self, ast: Node) -> CUDAKernelProgram:
         # The body, its order and definition boundaries determine rendering and launch planning.
-        if (program := self._make_kernel_cache.get(ast)) is None:
+        key = (ast, BCONV_MMA.value, RESCALE_MMA.value)
+        if (program := self._make_kernel_cache.get(key)) is None:
             spec = KernelSpec(codegen.lower_kernel(ast, SUPPORTED_DTYPES))
             build = self._launch_handlers.dispatch(spec.ast)
             assert build is not None, f"Invalid kernel received by cuda device {spec.ast.op}"
             cuda.ctx_set_current(self.context)
-            program = self._make_kernel_cache[ast] = CUDAKernelProgram(build(spec), self)
+            program = self._make_kernel_cache[key] = CUDAKernelProgram(build(spec), self)
         return program
 
     def _compile_file(self, filename: str, name: str) -> Any:
@@ -448,10 +513,10 @@ class CUDABackend(Backend):
         dst_rt = self.tables.ring(dst_ring)
         rescale_rt = self.tables.rescale(src_ring, dst_ring)
 
-        quotient = dst_ring.is_quotient_of(src_ring)
-        name = "ren_rescale_quotient" if quotient else "ren_rescale_mixed"
+        name = _rescale_kernel(self.arch, src_ring, dst_ring)
         removed = len(set(src_ring.moduli) - set(dst_ring.moduli))
-        func = self._compile_file("rescale.cu", f"{name}<{src_ring.dtype.name}, {removed}ULL, {len(dst_ring.moduli)}ULL>")
+        filename = "rescale_mma.cu" if name == "ren_rescale_mma" else "rescale.cu"
+        func = self._compile_file(filename, f"{name}<{src_ring.dtype.name}, {removed}ULL, {len(dst_ring.moduli)}ULL>")
         args = [
             ctypes.c_ulonglong(n),
             ctypes.c_void_p(int(src_rt.primes._buf)),
@@ -461,14 +526,18 @@ class CUDABackend(Backend):
             ctypes.c_void_p(int(rescale_rt.removed_src_indices._buf)),
             ctypes.c_void_p(int(rescale_rt.dst_src_indices._buf)),
             ctypes.c_void_p(int(rescale_rt.inv_src._buf)),
-            ctypes.c_void_p(int(rescale_rt.mi_r2_scaled._buf)),
-            ctypes.c_void_p(int(rescale_rt.prod_r2_scaled._buf)),
-            ctypes.c_void_p(int(rescale_rt.inv_prod_mont._buf)),
         ]
-        if not quotient:
-            args.extend([ctypes.c_void_p(int(rescale_rt.added_prod_removed_mont._buf)), ctypes.c_void_p(int(rescale_rt.added_prod_dst_mont._buf))])
+        if name == "ren_rescale_mma":
+            weights = (rescale_rt.mma_tile_weights, rescale_rt.inv_prod_mont)
+            # Four warps per block, each responsible for 16 coefficients.
+            grid, block = ((n + 63) // 64,), (128,)
+        else:
+            weights = (rescale_rt.mi_r2_scaled, rescale_rt.prod_r2_scaled, rescale_rt.inv_prod_mont)
+            grid, block = self._launch_dims(func, n)
+        args.extend(ctypes.c_void_p(int(buf._buf)) for buf in weights)
+        if name == "ren_rescale_mixed":
+            args.extend(ctypes.c_void_p(int(buf._buf)) for buf in (rescale_rt.added_prod_removed_mont, rescale_rt.added_prod_dst_mont))
 
-        grid, block = self._launch_dims(func, n)
         in_slot = self._get_input_slot(node.src[0])
         return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(in_slot, out_slot))]
 
@@ -483,9 +552,35 @@ class CUDABackend(Backend):
         num_dst = len(dst_ring.moduli)
 
         mode = _RESIDUE_MODE[node.arg.residue]
-        is_prefix_extend = num_dst > num_src and dst_ring.moduli[:num_src] == src_ring.moduli
-        if is_prefix_extend:
-            func = self._compile_file("rns_ops.cu", f"ren_rns_prefix_extend<{src_ring.dtype.name}, {num_src}ULL, {num_dst}ULL, {mode}>")
+        kernel = _bconv_kernel(self.arch, src_ring, dst_ring)
+        params = f"{src_ring.dtype.name}, {num_src}ULL, {num_dst}ULL, {mode}"
+        grid: tuple[int, ...]
+        block: tuple[int, ...]
+        if kernel == "ren_base_change_shoup":
+            func = self._compile(_shoup_source(src_ring, dst_ring), f"{kernel}<{num_src}, {num_dst}, {mode}, basis>")
+            block = (128,)
+            grid = ((n_coeffs + block[0] - 1) // block[0],)
+            args: list[Any] = [ctypes.c_ulonglong(n_coeffs)]
+        elif kernel in ("ren_base_change_mma_tiled", "ren_base_change_mma_u32"):
+            if kernel == "ren_base_change_mma_u32":
+                shared_start = find_contiguous_subset(dst_ring.moduli, src_ring.moduli)
+                params += f", {-1 if shared_start is None else shared_start}"
+            func = self._compile_file(f"{kernel.removeprefix('ren_')}.cu", f"{kernel}<{params}>")
+            bc = self.tables.base_change(src_ring, dst_ring)
+            src_rt = self.tables.ring(src_ring)
+            dst_rt = self.tables.ring(dst_ring)
+            block = (128,) if kernel == "ren_base_change_mma_u32" else (256,)
+            coeffs_per_block = block[0] // 32 * 16
+            grid = ((n_coeffs + coeffs_per_block - 1) // coeffs_per_block,)
+            args = [
+                ctypes.c_ulonglong(n_coeffs),
+                *(
+                    ctypes.c_void_p(int(buf._buf))
+                    for buf in (src_rt.primes, dst_rt.primes, src_rt.mont_p_inv, dst_rt.mont_p_inv, bc.inv_src, bc.mma_tile_weights)
+                ),
+            ]
+        elif kernel == "ren_rns_prefix_extend":
+            func = self._compile_file("rns_ops.cu", f"{kernel}<{params}>")
             bc = self.tables.base_change(src_ring, dst_ring)
             dst_rt = self.tables.ring(dst_ring)
             # Prefix extension keeps the existing limbs and synthesizes the new
@@ -501,14 +596,20 @@ class CUDABackend(Backend):
                 ctypes.c_void_p(int(bc.prod_r2_scaled._buf)),
             ]
         else:
-            func = self._compile_file("base_change.cu", f"ren_base_change_coeff<{src_ring.dtype.name}, {num_src}ULL, {num_dst}ULL, {mode}>")
+            func = self._compile_file("base_change_mma.cu" if kernel == "ren_base_change_mma" else "base_change.cu", f"{kernel}<{params}>")
             bc = self.tables.base_change(src_ring, dst_ring)
             dst_rt = self.tables.ring(dst_ring)
             src_rt = self.tables.ring(src_ring)
             # General base change may mix copied limbs and lifted limbs, so the
             # kernel receives both the shared-prime index map and the full CRT
             # tables for the remaining destinations.
-            grid, block = self._launch_dims(func, n_coeffs)
+            if kernel == "ren_base_change_mma":
+                # Four warps per block, each processes 16 coefficients.
+                grid, block = ((n_coeffs + 63) // 64,), (128,)
+                weights = bc.mma_weights
+            else:
+                grid, block = self._launch_dims(func, n_coeffs)
+                weights = bc.mi_r2_scaled
             args = [
                 ctypes.c_ulonglong(n_coeffs),
                 ctypes.c_void_p(int(src_rt.primes._buf)),
@@ -517,7 +618,7 @@ class CUDABackend(Backend):
                 ctypes.c_void_p(int(dst_rt.mont_p_inv._buf)),
                 ctypes.c_void_p(int(bc.dst_src_indices._buf)),
                 ctypes.c_void_p(int(bc.inv_src._buf)),
-                ctypes.c_void_p(int(bc.mi_r2_scaled._buf)),
+                ctypes.c_void_p(int(weights._buf)),
                 ctypes.c_void_p(int(bc.prod_r2_scaled._buf)),
             ]
 

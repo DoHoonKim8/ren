@@ -470,6 +470,9 @@ def _decompose_and_modraise(
     ring_qt = RingSpec(n=c.ring.n, moduli=key.p_primes + c.ring.moduli, dtype=c.ring.dtype)
     digit_ranges = tuple(digit_range for _, digit_range in projection)
 
+    # Materialize a shared expression once before taking disjoint digit views.
+    if len(digit_ranges) > 1:
+        c = c.contiguous()
     digits: list[Poly] = []
     for digit_range in digit_ranges:
         seg_moduli = c.ring.moduli[digit_range.start : digit_range.stop]
