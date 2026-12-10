@@ -24,7 +24,7 @@ from ren.ring import Residue, RingSpec
 from ren.tables import Tables
 
 
-SUPPORTED_DTYPES = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64})
+SUPPORTED_DTYPES = frozenset({dtypes.float64, dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64})
 
 # Batch at most 64K coefficients, or one row for larger degrees.
 _NTT_BATCH_COEFFS = 1 << 16
@@ -36,7 +36,10 @@ _handlers = rules([
     (pat.n(Op.AFTER), lambda n: (n.src, lambda k, src, bufs: src[0])),
     (pat.n(Op.PARAM), lambda n: ((), lambda k, src, bufs: np.frombuffer(bufs[n.arg.slot].as_typed_buffer(), dtype=to_np_dtype(n.dtype)))),
     (pat(Op.GIDX), lambda: ((), lambda k, src, bufs: np.arange(k.ring.storage_size, dtype=to_np_dtype(dtypes.index)))),
-    (pat.n(Op.CAST, pat(Op.CONST)), lambda n: ((), lambda k, src, bufs, value=np.asarray(n.const_val, dtype=to_np_dtype(n.dtype)): value)),
+    (
+        pat.n(Op.CAST, pat(Op.CONST, dtype=dtypes.weakint)),
+        lambda n: ((), lambda k, src, bufs, value=np.asarray(n.const_val, dtype=to_np_dtype(n.dtype)): value),
+    ),
     (pat.n(Op.CAST), lambda n: (n.src, lambda k, src, bufs: src[0])),
     (pat.n(Op.CONST_ARRAY), lambda n: ((), lambda k, src, bufs, value=np.asarray(n.arg, dtype=to_np_dtype(n.dtype)): value)),
     (pat.n(Op.CONST), lambda n: ((), lambda k, src, bufs: n.arg)),

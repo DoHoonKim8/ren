@@ -15,18 +15,24 @@ const_loads = rules([
 ])
 
 
+# Identities such as x*0 and reassociating additions are valid only for integer arithmetic.
+_int_dtypes = (dtypes.int8, dtypes.uint8, dtypes.int16, *dtypes.ints, dtypes.uint128, dtypes.weakint, dtypes.index, dtypes.bool)
+_int_x = pat.x(dtype=_int_dtypes)
+_int_y = pat.y(dtype=_int_dtypes)
+
 # Fold each operation at its own width before consuming its result.
 fold = const_loads + rules([
     (pat.n((*python_alu, Op.CAST), pat(Op.CONST).cast()), _fold_const),
+    (pat.n((*python_alu, Op.CAST), pat(Op.CONST, dtype=dtypes.float64)), _fold_const),
     # neutral elements
-    (pat.x + 0, lambda x: x),
-    (pat.x - 0, lambda x: x),
-    (pat.x * 1, lambda x: x),
-    (pat.x * 0, lambda x: 0),
-    (pat({Op.SHL, Op.SHR}, (pat.x, pat().const(0))), lambda x: x),
-    (pat.x < pat.x, lambda x: Node.const(0, dtypes.bool)),
+    (_int_x + 0, lambda x: x),
+    (_int_x - 0, lambda x: x),
+    (_int_x * 1, lambda x: x),
+    (_int_x * 0, lambda x: 0),
+    (pat({Op.SHL, Op.SHR}, (_int_x, pat().const(0))), lambda x: x),
+    (_int_x < _int_x, lambda x: Node.const(0, dtypes.bool)),
     (pat.x(dtype=dtypes.uints) < 0, lambda x: Node.const(0, dtypes.bool)),
-    (pat.x.eq(pat.x), lambda x: Node.const(1, dtypes.bool)),
+    (_int_x.eq(_int_x), lambda x: Node.const(1, dtypes.bool)),
     (pat.c.const().where(pat.yes, pat.no), lambda c, yes, no: yes if c.const_val else no),
     (pat().where(pat.x, pat.x), lambda x: x),
 ])
@@ -67,47 +73,47 @@ algebraic = fold + rules([
     # fold arithmetic constants before rules that create or reassociate them
     (pat.n({Op.ADD, Op.SUB, Op.MUL, Op.IDIV, Op.NEG, Op.MOD_REDUCE}, pat().const()), _fold_const),
     # canonical ordering: constants go right, then smaller tuplize goes left
-    (pat.n(GroupOp.Commutative, (pat.x, pat.y)), lambda n, x, y: n.replace(src=(y, x)) if _should_flip(x, y) else None),
+    (pat.n(GroupOp.Commutative, (_int_x, _int_y)), lambda n, x, y: n.replace(src=(y, x)) if _should_flip(x, y) else None),
     # canonicalize negation/sub
-    (-pat.x + pat.y, lambda x, y: y - x),  # Also handles pat.x + -pat.y due to commutativity
-    (0 - pat.y, lambda y: -y),
-    (pat.x - pat.x, lambda x: 0),
-    (pat.x * -1, lambda x: -x),
-    (-(-pat.x), lambda x: x),
-    (-(pat.x - pat.y), lambda x, y: y - x),
-    (pat.x - (-pat.y), lambda x, y: x + y),
-    (-pat.x - pat.y, lambda x, y: -(x + y)),
-    ((-pat.x) * -1, lambda x: x),
+    (-_int_x + _int_y, lambda x, y: y - x),  # Also handles x + -y due to commutativity
+    (0 - _int_y, lambda y: -y),
+    (_int_x - _int_x, lambda x: 0),
+    (_int_x * -1, lambda x: -x),
+    (-(-_int_x), lambda x: x),
+    (-(_int_x - _int_y), lambda x, y: y - x),
+    (_int_x - (-_int_y), lambda x, y: x + y),
+    (-_int_x - _int_y, lambda x, y: -(x + y)),
+    ((-_int_x) * -1, lambda x: x),
     # (x * -1) * -1 is handled by (x * c1) * c2 -> x * (c1*c2), then x * 1 -> x
-    ((-pat.x) * (-pat.y), lambda x, y: x * y),
-    (-(pat.x * pat.c.const()), lambda x, c: x * (-c)),
-    (pat.x + pat.x, lambda x: x * 2),
+    ((-_int_x) * (-_int_y), lambda x, y: x * y),
+    (-(_int_x * pat.c.const()), lambda x, c: x * (-c)),
+    (_int_x + _int_x, lambda x: x * 2),
     # Term combination for chains: (y + x) + x -> y + x*2
-    ((pat.y + pat.x) + pat.x, lambda y, x: y + x * 2),
+    ((_int_y + _int_x) + _int_x, lambda y, x: y + x * 2),
     # (y + x*c0) + x*c1 -> y + x*(c0+c1)
-    ((pat.y + pat.x * pat.c0.const()) + pat.x * pat.c1.const(), lambda y, x, c0, c1: y + x * (c0 + c1)),
+    ((_int_y + _int_x * pat.c0.const()) + _int_x * pat.c1.const(), lambda y, x, c0, c1: y + x * (c0 + c1)),
     # (y + x) + x*c -> y + x*(c+1)
-    ((pat.y + pat.x) + pat.x * pat.c.const(), lambda y, x, c: y + x * (c + 1)),
+    ((_int_y + _int_x) + _int_x * pat.c.const(), lambda y, x, c: y + x * (c + 1)),
     # (y + x*c) + x -> y + x*(c+1)
-    ((pat.y + pat.x * pat.c.const()) + pat.x, lambda y, x, c: y + x * (c + 1)),
+    ((_int_y + _int_x * pat.c.const()) + _int_x, lambda y, x, c: y + x * (c + 1)),
     # factor out common terms
-    (pat.x * pat.c1.const() + pat.x * pat.c2.const(), lambda x, c1, c2: x * (c1 + c2)),
-    (pat.x * pat.c1.const() - pat.x * pat.c2.const(), lambda x, c1, c2: x * (c1 - c2)),
-    (pat.x * pat.c1.const() + pat.x, lambda x, c1: x * (c1 + 1)),
-    (pat.x - pat.x * pat.c1.const(), lambda x, c1: x * (1 - c1)),
-    # pat.x + pat.x * pat.c1.const() is handled by pat.x * pat.c1.const() + pat.x due to commutativity
+    (_int_x * pat.c1.const() + _int_x * pat.c2.const(), lambda x, c1, c2: x * (c1 + c2)),
+    (_int_x * pat.c1.const() - _int_x * pat.c2.const(), lambda x, c1, c2: x * (c1 - c2)),
+    (_int_x * pat.c1.const() + _int_x, lambda x, c1: x * (c1 + 1)),
+    (_int_x - _int_x * pat.c1.const(), lambda x, c1: x * (1 - c1)),
+    # x + x*c is handled by x*c + x due to commutativity
     # reassociate to fold constants
-    ((pat.x + pat.c1.const()) + pat.c2.const(), lambda x, c1, c2: x + (c1 + c2)),
-    ((pat.x - pat.c1.const()) - pat.c2.const(), lambda x, c1, c2: x - (c1 + c2)),
-    ((pat.x - pat.c1.const()) + pat.c2.const(), lambda x, c1, c2: x + (c2 - c1)),
-    ((pat.x + pat.c1.const()) - pat.c2.const(), lambda x, c1, c2: x + (c1 - c2)),
-    ((pat.x * pat.c1.const()) * pat.c2.const(), lambda x, c1, c2: x * (c1 * c2)),
+    ((_int_x + pat.c1.const()) + pat.c2.const(), lambda x, c1, c2: x + (c1 + c2)),
+    ((_int_x - pat.c1.const()) - pat.c2.const(), lambda x, c1, c2: x - (c1 + c2)),
+    ((_int_x - pat.c1.const()) + pat.c2.const(), lambda x, c1, c2: x + (c2 - c1)),
+    ((_int_x + pat.c1.const()) - pat.c2.const(), lambda x, c1, c2: x + (c1 - c2)),
+    ((_int_x * pat.c1.const()) * pat.c2.const(), lambda x, c1, c2: x * (c1 * c2)),
     # bubble constants outward
-    ((pat.x + pat.c1.const()) + pat.y, lambda x, c1, y: (x + y) + c1),
-    ((pat.x - pat.c1.const()) + pat.y, lambda x, c1, y: (x + y) - c1),
-    ((pat.x + pat.c1.const()) - pat.y, lambda x, c1, y: (x - y) + c1),
-    ((pat.x - pat.c1.const()) - pat.y, lambda x, c1, y: (x - y) - c1),
-    ((pat.x * pat.c1.const()) * pat.y, lambda x, c1, y: (x * y) * c1),
+    ((_int_x + pat.c1.const()) + _int_y, lambda x, c1, y: (x + y) + c1),
+    ((_int_x - pat.c1.const()) + _int_y, lambda x, c1, y: (x + y) - c1),
+    ((_int_x + pat.c1.const()) - _int_y, lambda x, c1, y: (x - y) + c1),
+    ((_int_x - pat.c1.const()) - _int_y, lambda x, c1, y: (x - y) - c1),
+    ((_int_x * pat.c1.const()) * _int_y, lambda x, c1, y: (x * y) * c1),
 ])
 
 # Polynomial consumers use the value after an explicit scalar cast.

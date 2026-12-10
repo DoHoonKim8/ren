@@ -33,12 +33,16 @@ _storage = rules([
 _scalar = pat(GroupOp.Elementwise | {Op.GIDX, Op.LOAD, Op.CONST, Op.AFTER})
 scalar = _storage + rules([
     (_indexed_output.store(_scalar), lambda: True),
+    (pat.n(Op.PARAM, (), dtype=dtypes.float64), lambda n: isinstance(n.arg, ParamArg)),
+    (pat.n(Op.CONST, (), dtype=dtypes.float64), lambda n: isinstance(n.arg, float)),
     (
         pat.n(Op.CONST_ARRAY, (), dtype=(dtypes.uint32, dtypes.uint64)),
         lambda n: isinstance(n.arg, tuple) and bool(n.arg) and all(isinstance(v, int) and 0 <= v < 1 << (n.dtype.itemsize * 8) for v in n.arg),
     ),
     (pat.n(Op.CONST, (), dtype=dtypes.weakint), lambda n: isinstance(n.arg, int)),
+    (pat.n(Op.CAST, (pat.x(dtype=dtypes.float64),)), lambda n, x: n.dtype in dtypes.uints),
     (pat(Op.CAST, (_scalar,), dtype=(*dtypes.uints, dtypes.uint128, dtypes.index, dtypes.bool)), lambda: True),
+    (pat.n(Op.CAST, (_scalar,), dtype=dtypes.float64), lambda n: n.src[0].dtype in (*dtypes.uints, dtypes.weakint)),
     (pat.n(Op.LOAD, (pat.ptr(Op.INDEX),)), lambda n, ptr: n.dtype is ptr.dtype),
     (pat.n(Op.AFTER, _scalar), lambda n: len(n.src) >= 2 and n.dtype is n.src[0].dtype),
     (
@@ -48,7 +52,11 @@ scalar = _storage + rules([
     (pat.n(Op.NEG, (_scalar,), dtype=(*dtypes.uints, dtypes.uint128, dtypes.index)), lambda n: n.dtype is n.src[0].dtype),
     (pat.n({Op.CMPEQ, Op.CMPLT}, (_scalar, _scalar), dtype=dtypes.bool), lambda n: n.src[0].dtype is n.src[1].dtype),
     (pat.n(Op.WHERE, (_scalar, _scalar, _scalar)), lambda n: n.src[0].dtype is dtypes.bool and n.dtype is n.src[1].dtype is n.src[2].dtype),
-    (pat.n(GroupOp.Binary - {Op.CMPEQ, Op.CMPLT}, (_scalar, _scalar)), lambda n: n.dtype is n.src[0].dtype is n.src[1].dtype),
+    (pat.n(Op.FDIV, (_scalar, _scalar), dtype=dtypes.float64), lambda n: n.src[0].dtype is n.src[1].dtype is dtypes.float64),
+    (
+        pat.n(GroupOp.Binary - {Op.CMPEQ, Op.CMPLT, Op.FDIV}, (_scalar, _scalar)),
+        lambda n: n.dtype is n.src[0].dtype is n.src[1].dtype and (n.dtype is not dtypes.float64 or n.op in {Op.ADD, Op.SUB, Op.MUL}),
+    ),
 ])
 
 specialized_ops = frozenset({Op.NTT, Op.INTT, Op.RESCALE, Op.TO_RING, Op.TO_RNS, Op.FROM_RNS, Op.RANDOM})

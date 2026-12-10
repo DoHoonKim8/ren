@@ -33,7 +33,7 @@ class Op(IntEnum):
     WHERE = auto()  # Ternary select: WHERE(cond, true_val, false_val)
     CMPEQ = auto()  # Equality comparison, returns bool
     CMPLT = auto()  # Less-than comparison, returns bool
-    CAST = auto()  # Integer width conversion to dtype: widening zero-extends, narrowing keeps the low bits
+    CAST = auto()  # Scalar numeric conversion to dtype
     SHL = auto()  # Left shift by src[1] in [0, width), wrapping at the result width
     SHR = auto()  # Logical right shift by src[1] in [0, width)
 
@@ -61,6 +61,8 @@ class Op(IntEnum):
     # -- Randomness --
     RANDOM = auto()  # Generate a random ring element according to a specified distribution
 
+    FDIV = auto()  # Floating-point division
+
     def __str__(self):
         return Enum.__str__(self)
 
@@ -73,7 +75,7 @@ class Op(IntEnum):
 
 class GroupOp:
     Unary = frozenset({Op.NEG, Op.MOD_REDUCE, Op.BITREVERSE})
-    Binary = frozenset({Op.ADD, Op.SUB, Op.MUL, Op.IDIV, Op.AND, Op.MOD, Op.CMPEQ, Op.CMPLT, Op.SHL, Op.SHR})
+    Binary = frozenset({Op.ADD, Op.SUB, Op.MUL, Op.IDIV, Op.FDIV, Op.AND, Op.MOD, Op.CMPEQ, Op.CMPLT, Op.SHL, Op.SHR})
     Ternary = frozenset({Op.WHERE})
     ALU = Unary | Binary | Ternary
     Elementwise = ALU | {Op.CAST}

@@ -1,5 +1,7 @@
 from collections import Counter
 from collections.abc import Sequence
+import math
+import struct
 
 from ren.dtype import DType, dtypes
 from ren.engine.pattern import pat, rules
@@ -22,6 +24,11 @@ def _literal(n: Node) -> str:
     assert value is not None
     if n.dtype is dtypes.bool:
         return "true" if value else "false"
+    if n.dtype is dtypes.float64:
+        if not math.isfinite(value):
+            return f"__longlong_as_double(0x{int.from_bytes(struct.pack('>d', value)):016x}ULL)"
+        return float(value).hex()
+    assert isinstance(value, int)
     if n.dtype is dtypes.uint128:
         return f"((((unsigned __int128){value >> 64}ULL) << 64) + {value & ((1 << 64) - 1)}ULL)"
     return f"{value}{'U' if n.dtype is dtypes.uint32 else 'ULL'}"
@@ -32,6 +39,7 @@ _ALU_FORMATS = {
     Op.SUB: "({} - {})",
     Op.MUL: "({} * {})",
     Op.IDIV: "({} / {})",
+    Op.FDIV: "({} / {})",
     Op.MOD: "({} % {})",
     Op.AND: "({} & {})",
     Op.CMPLT: "({} < {})",
@@ -43,10 +51,12 @@ _ALU_FORMATS = {
 }
 
 _expr_rules = rules([
-    (pat(Op.CONST).cast(name="n"), lambda n, values: _literal(n)),
+    (pat(Op.CONST, dtype=dtypes.weakint).cast(name="n"), lambda n, values: _literal(n)),
     # Index arithmetic wraps as unsigned; widening preserves the signed index value.
     (pat.x(dtype=dtypes.index).cast(dtypes.uint128), lambda x, values: f"((unsigned __int128)((long long){values[x]}))"),
     (pat.x.cast(name="n"), lambda n, x, values: f"(({_c_type(n.dtype)}){values[x]})"),
+    # Keep multiplication rounded at this IR node if the result feeds an addition.
+    (pat(Op.MUL, (pat.x, pat.y), dtype=dtypes.float64), lambda x, y, values: f"__dmul_rn({values[x]}, {values[y]})"),
     (pat.n(Op.BITREVERSE, pat.x), lambda n, x, values: f"(__brevll({values[x]}) >> (64 - {n.arg}))"),
     (pat.buf.index(pat.idx), lambda buf, idx, values: f"{values[buf]}[{values[idx]}]"),
     (pat.ptr.load(), lambda ptr, values: f"__ldg(&{values[ptr]})"),
@@ -66,7 +76,9 @@ def _render_expr(program: Sequence[Node], tables: dict[Node, str]) -> tuple[list
         if n.op is Op.PARAM:
             expr_for[n] = f"buf{n.arg.slot}"
             continue
-        if n.op is Op.CONST and child_count[n]:
+        if n.op is Op.CONST and n.dtype is dtypes.float64:
+            expr_for[n] = _literal(n)
+        elif n.op is Op.CONST and child_count[n]:
             raise ValueError("CUDA requires a concrete dtype for weakint operands")
         if n.op in {Op.CONST, Op.CONST_ARRAY, Op.SINK, Op.DEVICE}:
             continue

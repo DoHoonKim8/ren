@@ -465,7 +465,7 @@ class Poly(OpMixin):
         ring = p.ring
 
         # Constant nodes have no backing buffer; synthesize canonical raw limbs.
-        if (const_value := p.node.const_val) is not None:
+        if isinstance(const_value := p.node.const_val, int):
             limbs = np.zeros((len(ring.moduli), ring.n), dtype=_byteorder_dtype(ring.dtype))
             for i, modulus in enumerate(ring.moduli):
                 reduced = mont.context(ring.dtype, modulus).encode(const_value)
@@ -539,7 +539,7 @@ class Poly(OpMixin):
         coeff = self.intt()  # ensure COEFF domain (graph op; redundant INTT is elided by rules)
 
         # CONST polynomials: compute analytically.
-        if (c := coeff.node.const_val) is not None:
+        if isinstance(c := coeff.node.const_val, int):
             return [((c + q // 2) % q) - q // 2] + [0] * (n - 1)
 
         # Single schedule: the scheduler materializes FROM_RNS's RNS input internally

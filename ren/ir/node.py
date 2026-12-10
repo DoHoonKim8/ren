@@ -2,11 +2,12 @@
 from dataclasses import dataclass
 from typing import Any, Callable, cast
 from functools import cached_property, total_ordering
-from math import prod
+from math import copysign, inf, isnan, nan, prod
 from collections import Counter
 from collections.abc import Collection
 import itertools
 import operator
+import struct
 
 from ren.context import DEBUG
 from ren.dtype import DType, dtypes
@@ -29,6 +30,7 @@ python_alu: dict[Op, Callable] = {
     Op.SHL: operator.lshift,
     Op.SHR: operator.rshift,
     Op.IDIV: operator.floordiv,
+    Op.FDIV: operator.truediv,
     Op.ADD: operator.add,
     Op.SUB: operator.sub,
     Op.MUL: operator.mul,
@@ -132,19 +134,28 @@ class Node(ScalarMixin, metaclass=CacheMeta):
 
     unique_num = itertools.count(0)
 
+    def __post_init__(self) -> None:
+        if self.op is Op.CONST and self.dtype is dtypes.float64 and isinstance(self.arg, bytes):
+            (self.arg,) = struct.unpack(">d", self.arg)
+
     def __reduce__(self):
         args = [self.op, self.dtype, self.src, self.arg]
         return Node, tuple(args)
 
     @staticmethod
     def __cache_key__(op: Op, dtype=dtypes.void, src: tuple[Node, ...] = (), arg=None) -> tuple:
+        # Python float equality would merge +0.0 and -0.0.
+        if op is Op.CONST and dtype is dtypes.float64 and isinstance(arg, float):
+            arg = struct.pack(">d", arg)
         return (op, dtype, src, arg)
 
     @staticmethod
-    def const(val: int, dtype: DType = dtypes.weakint) -> Node:
-        """Create an exact integer. Passing a dtype casts it to that width.
-        A polynomial can keep the exact value until lowering reduces it modulo each prime.
-        """
+    def const(val: int | float, dtype: DType = dtypes.weakint) -> Node:
+        """Create an exact integer or a binary64 literal."""
+        if dtype is dtypes.float64:
+            return Node(Op.CONST, dtype, arg=float(val))
+        if isinstance(val, float):
+            raise TypeError("floating-point literals require float64")
         return Node(Op.CONST, dtypes.weakint, arg=operator.index(val)).cast(dtype)
 
     @staticmethod
@@ -182,7 +193,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         """Create a fresh BUFFER node owning the supplied Buffer."""
         return Node._uncached(Op.BUFFER, buf.dtype, (), ParamArg(next(Node.unique_num), buf.size, buf.device, buf))
 
-    def const_like(self, val: int) -> Node:
+    def const_like(self, val: int | float) -> Node:
         if (ring := self.ring) is not None:
             # Domain injection resolves ambiguous polynomial representations.
             return Node.const(val).as_ring(ring, self.domain or Domain.COEFF)
@@ -360,8 +371,18 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         return Node(op, dtype=self.dtype, src=(self,), arg=arg)
 
     def cast(self, dtype: DType) -> Node:
-        """Integer casts wrap to the target width; bool casts test for nonzero."""
+        """Integer casts wrap. FP64 converts numerically and truncates toward zero for in-range unsigned results."""
         return self if dtype is self.dtype else Node(Op.CAST, dtype, src=(self,))
+
+    def __le__(self, other: Node | int) -> Node:
+        if self.dtype is dtypes.float64:
+            return (self < other).where(True, self.eq(other))
+        return super().__le__(other)
+
+    def __ge__(self, other: Node | int) -> Node:
+        if self.dtype is dtypes.float64:
+            return (self > other).where(True, self.eq(other))
+        return super().__ge__(other)
 
     def __bool__(self) -> bool:
         if self.dtype is not dtypes.bool:
@@ -576,14 +597,17 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         return node
 
     @recursive_property
-    def const_val(self) -> int | None:
+    def const_val(self) -> int | float | None:
         if self.op is Op.CONST:
             return self.arg
         if self.op is Op.LOAD and self.src[0].op is Op.INDEX:
             table, index = self.src[0].src
-            if table.op is Op.CONST_ARRAY and (i := index.const_val) is not None and 0 <= i < len(table.arg):
+            if table.op is Op.CONST_ARRAY and isinstance(i := index.const_val, int) and 0 <= i < len(table.arg):
                 return table.arg[i]
         if self.op is Op.CAST and (value := self.src[0].const_val) is not None:
+            if self.src[0].dtype is dtypes.float64 and self.dtype in dtypes.uints:
+                if not -1 < value < 1 << (self.dtype.itemsize * 8):
+                    return None  # The truncated result must be representable.
             return self.dtype.const(value)
         if self.op in GroupOp.Metadata:
             return self.src[0].const_val
@@ -599,6 +623,8 @@ class Node(ScalarMixin, metaclass=CacheMeta):
                 if self.arg.residue is Residue.BALANCED and val > src_ring.q // 2:
                     val -= src_ring.q
             return val
+        if self.op is Op.WHERE and (condition := self.src[0].const_val) is not None:
+            return self.src[1 if condition else 2].const_val
         if self.op in python_alu:
             operands = []
             for source in self.src:
@@ -611,6 +637,9 @@ class Node(ScalarMixin, metaclass=CacheMeta):
             try:
                 value = python_alu[self.op](*operands)
             except ZeroDivisionError:
+                if self.op is Op.FDIV and self.dtype is dtypes.float64:
+                    a, b = operands
+                    return nan if a == 0 or isnan(a) else copysign(inf, a) * copysign(1.0, b)
                 if self.op is Op.IDIV and self.dtype is dtypes.weakint:
                     raise
                 return None  # A zero divisor can occur in an unused WHERE branch.
@@ -673,7 +702,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
 
     def _format_arg(self) -> str:
         if self.op is Op.CONST:
-            return _format_int(self.arg)
+            return repr(self.arg) if self.dtype is dtypes.float64 else _format_int(self.arg)
         if self.op in GroupOp.Defines:
             return f"{self.arg.slot}: {self.arg.device}[{self.arg.size}]"
         if self.op in {Op.GIDX, Op.DEVICE}:

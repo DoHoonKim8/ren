@@ -59,7 +59,7 @@ def _wide(n: Node, pairs: dict[Node, Pair]) -> Pair:
         case Op.CAST if n.src[0].dtype is dtypes.uint128:
             return pairs[n.src[0]]
         case Op.SHL | Op.SHR:
-            if (bits := n.src[1].const_val) is None:
+            if not isinstance(bits := n.src[1].const_val, int):
                 raise NotImplementedError(f"uint128 {n.op} requires a constant shift amount")
             return _shift_pair(n.op, pairs[n.src[0]], bits)
         case Op.WHERE:

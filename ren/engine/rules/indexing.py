@@ -13,8 +13,8 @@ def gidx_offset(node: Node, n: int) -> int | None:
         return None
 
     offset = 0
-    if node.op is Op.ADD and node.src[1].const_val is not None and node.src[1].dtype is dtypes.index:
-        node, offset = node.src[0], node.src[1].const_val
+    if node.op is Op.ADD and node.src[1].dtype is dtypes.index and isinstance(amount := node.src[1].const_val, int):
+        node, offset = node.src[0], amount
     if node.op is not Op.GIDX or node.dtype is not dtypes.index or node.arg not in (None, 0):
         return None
     return offset if offset >= 0 and offset % n == 0 else None

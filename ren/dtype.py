@@ -39,12 +39,15 @@ class DType(Generic[F], metaclass=CacheMeta):
         # copy that fails identity-based checks (e.g. ``dtype in dtypes.uints``).
         return DType, (self.itemsize, self.name, self.fmt)
 
-    def const(self, value: int) -> int:
-        """Apply this dtype's integer conversion to a constant."""
-        if self in {dtypes.index, dtypes.weakint}:
-            return value
+    def const(self, value: int | float) -> int | float:
+        """Convert a scalar constant to this dtype, rounding FP64 to nearest-even."""
+        if self is dtypes.float64:
+            return float(value)
         if self is dtypes.bool:
             return int(bool(value))
+        value = int(value)
+        if self in {dtypes.index, dtypes.weakint}:
+            return value
         modulus = 1 << (self.itemsize * 8)
         value %= modulus
         if self in {dtypes.int8, dtypes.int16, dtypes.int32, dtypes.int64} and value >= modulus // 2:

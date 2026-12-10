@@ -75,6 +75,12 @@ class ScalarMixin(OpMixin):
     def __rmod__(self, other: int) -> Self:
         return self._binop(Op.MOD, other, reverse=True)
 
+    def __truediv__(self, other: Self | int) -> Self:
+        return self._binop(Op.FDIV, other)
+
+    def __rtruediv__(self, other: int) -> Self:
+        return self._binop(Op.FDIV, other, reverse=True)
+
     def __floordiv__(self, other: Self | int) -> Self:
         return self._binop(Op.IDIV, other)
 
