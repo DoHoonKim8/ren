@@ -1,9 +1,11 @@
 """Structural rules for compute kernels and type rules for scalar expressions."""
 
+from collections import defaultdict
 from collections.abc import Iterable, Sequence
 
 from ren.dtype import dtypes
 from ren.engine.pattern import RuleSet, pat, rules
+from ren.engine.rules.indexing import gidx_offset
 from ren.ir.node import Node, ParamArg, RandomArg, ToRingArg, ToRnsArg
 from ren.ir.op import GroupOp, Op
 from ren.kernel import KernelInfo, get_output_slots
@@ -75,6 +77,25 @@ modular = scalar + rules([
 _specialized_kernel = rules([(pat().sink(pat().store(pat(specialized_ops))), lambda: True)])
 
 
+def _validate_packed_stores(kernel: Node) -> None:
+    """Repeated stores to one parameter must each write a separate, in-bounds GIDX plane."""
+    extent = kernel.arg.ring.storage_size
+    indices: defaultdict[Node, list[Node]] = defaultdict(list)
+    for store in kernel.src:
+        buf, idx = store.src[0].src
+        indices[buf].append(idx)
+    for buf, writes in indices.items():
+        if len(writes) == 1:
+            continue
+        seen: set[int] = set()
+        for idx in writes:
+            # Each aligned offset writes [offset, offset + extent).
+            offset = gidx_offset(idx, extent)
+            if offset is None or offset in seen or offset + extent > buf.arg.size:
+                raise ValueError("generated kernel requires disjoint in-bounds stores to a shared output slot")
+            seen.add(offset)
+
+
 def validate_kernel(nodes: Sequence[Node]) -> None:
     """Check the structure, argument slots, and dependencies of a compute kernel."""
     kernel = nodes[-1]
@@ -93,7 +114,7 @@ def validate_kernel(nodes: Sequence[Node]) -> None:
 
     outputs = set(get_output_slots(kernel))
     if len(outputs) != len(kernel.src):
-        raise ValueError("generated kernel requires distinct output slots")
+        _validate_packed_stores(kernel)
     definitions = {s for n in nodes if n.op is Op.AFTER for s in n.src[1:]}
     for node in nodes:
         if node.op is Op.LOAD:
