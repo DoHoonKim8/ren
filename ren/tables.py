@@ -209,7 +209,8 @@ def _r2_scaled_rows(rows: tuple[tuple[int, ...], ...], moduli: tuple[int, ...], 
 
 
 @cache
-def _host_change_tables(src: tuple[int, ...], dst: tuple[int, ...], dtype: DType) -> _MontgomeryChangeHostTables:
+def base_change_host_tables(src: tuple[int, ...], dst: tuple[int, ...], dtype: DType) -> _MontgomeryChangeHostTables:
+    """Montgomery base-change constants shared by native and generated kernels."""
     bc = _get_base_change(src, dst)
     return _MontgomeryChangeHostTables(
         inv_src=_readonly_array(np.array(bc.inv_src, dtype=to_np_dtype(dtype))),
@@ -506,17 +507,17 @@ class BaseChangeTables:
 
     @cached_property
     def inv_src(self) -> Buffer:
-        host = _host_change_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
+        host = base_change_host_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
         return _to_device(self.device, host.inv_src, self._dst.dtype)
 
     @cached_property
     def mi_r2_scaled(self) -> Buffer:
-        host = _host_change_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
+        host = base_change_host_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
         return _to_device(self.device, host.mi_r2_scaled, self._dst.dtype)
 
     @cached_property
     def prod_r2_scaled(self) -> Buffer:
-        host = _host_change_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
+        host = base_change_host_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
         return _to_device(self.device, host.prod_r2_scaled, self._dst.dtype)
 
 

@@ -1,3 +1,5 @@
+from math import nextafter
+
 import pytest
 
 from ren.backends.cuda import SUPPORTED_DTYPES as CUDA_DTYPES
@@ -10,8 +12,8 @@ from ren.engine.rules.rns import rns_lowerings
 from ren.engine.schedule import schedule
 from ren.ir import Node, Op
 from ren.poly import Poly
-from ren.ring import RingSpec
-from tests.utils import mixed_prime_ring
+from ren.ring import Residue, RingSpec
+from tests.utils import large_prime_ring, mixed_prime_ring
 
 
 def _output_kernel(poly: Poly) -> Node:
@@ -83,13 +85,76 @@ def test_lowered_rns_reads_unreduced_words_frombytes(dtype):
     assert poly.rescale((17,)).to_centered_list() == [0, 0, 0, 1]
 
 
-def test_cuda_can_render_all_three_scalar_lowerings():
-    ring = mixed_prime_ring(8, dtypes.uint64)[:3]
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+@pytest.mark.parametrize("residue", list(Residue))
+def test_bconv_preserves_shared_words_and_encodes_new_rows(dtype, residue, backend):
+    ring = RingSpec(8, (17, 97), dtype)
+    half = ring.q // 2
+    coeffs = [0, 1, -1, half, half + 1, -half, -half - 1, 91]
+    radix = 1 << (8 * dtype.itemsize)
+    # frombytes permits unreduced input. Shared rows must be copied bit for bit.
+    source_rows = {q: [(x * radix) % q + q for x in coeffs] for q in ring.moduli}
+    raw = b"".join(word.to_bytes(dtype.itemsize, "little") for row in source_rows.values() for word in row)
+    source = Poly.frombytes(raw, ring=ring, device="python")
+    reps = [(x + half) % ring.q - half if residue is Residue.BALANCED else x % ring.q for x in coeffs]
+
+    for moduli in [(17, 97, 113, 193), (113, 97, 193), (97, 17)]:
+        target = RingSpec(ring.n, moduli, dtype)
+        result = source._to_ring(target, residue=residue)
+        if 113 in moduli:
+            program = backend.make_kernel(_output_kernel(result))
+            ops = {node.op for node, *_ in program.program}
+            assert Op.TO_RING not in ops and Op.FDIV in ops
+            assert program.ring.storage_size == ring.n
+        expected = [word for p in moduli for word in (source_rows[p] if p in source_rows else [(x * radix) % p for x in reps])]
+        assert result.tobytes() == b"".join(word.to_bytes(dtype.itemsize, "little") for word in expected)
+
+
+@pytest.mark.parametrize("residue", list(Residue))
+@pytest.mark.parametrize("device", ["python", pytest.param("cuda:0", marks=pytest.mark.requires_cuda)])
+def test_bconv_fp64_correction_boundaries(residue, device, monkeypatch):
+    src = RingSpec(4, (1152921504606846577,))
+    dst = RingSpec(4, (97,))
+    q = src.q
+    below_half = int(nextafter(float(q) / 2, 0))
+    coeffs = [below_half, q // 2, q - 1, 0]
+    # Direct division gives nextafter(0.5, 0) for the first value. Multiplication
+    # by the reciprocal rounds to 0.5, and adding 0.5 before truncation rounds to 1.
+    # The next two divisions round to exactly 0.5 and 1, unlike the exact fractions.
+    corrections = (0, 1, 1, 0) if residue is Residue.BALANCED else (0, 0, 1, 0)
+    expected = [(x - k * q) % dst.q for x, k in zip(coeffs, corrections, strict=True)]
+    backend = Device[device]
+    choices = (None, rns_lowerings) if Device.is_cuda(device) else (rns_lowerings,)
+    for lowerings in choices:
+        monkeypatch.setattr(backend, "_lowerings", lowerings)
+        monkeypatch.setattr(backend, "_make_kernel_cache", {})
+        result = Poly(coeffs, src, device=device)._to_ring(dst, residue=residue)
+        assert result.tolist() == expected
+
+
+@pytest.mark.usefixtures("backend")
+def test_bconv_accumulates_fp64_in_source_order():
+    ring = large_prime_ring(4, dtypes.uint64)[:3]
+    p0, p1, p2 = ring.moduli
+    partials = (p0 // 3, p1 // 3, 5 * p2 // 6)
+    weighted_sum = sum(t * (ring.q // p) for t, p in zip(partials, ring.moduli, strict=True))
+    target = RingSpec(4, (97,))
+    # With these 60-bit primes, ((1/3 + 1/3) + 5/6) rounds to 1.5.
+    # Summing in the opposite order rounds to the preceding double.
+    for moduli, correction in [(ring.moduli, 2), (ring.moduli[::-1], 1)]:
+        src = Poly([weighted_sum % ring.q, 0, 0, 0], RingSpec(4, moduli), device="python")
+        assert src._to_ring(target, residue=Residue.BALANCED).tolist()[0] == (weighted_sum - correction * ring.q) % target.q
+
+
+def test_cuda_can_render_scalar_rns_lowerings():
+    full = mixed_prime_ring(8, dtypes.uint64)
+    ring = full[:3]
     poly = Poly([1, -1] * (ring.n // 2), ring, device="python")
     conversions = [
         (Op.TO_RNS, poly, ring.storage_size),
         (Op.FROM_RNS, Poly(poly.node.from_rns()), ring.n),
         (Op.RESCALE, poly.rescale(ring.moduli[:-1]), ring.n * 2),
+        (Op.TO_RING, poly.lift_to_ring(full[:4]), ring.n),
     ]
     for op, result, extent in conversions:
         ast = _output_kernel(result)

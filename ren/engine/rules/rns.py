@@ -9,8 +9,8 @@ from ren.engine.rules.modular import limb_constant, mod_add, mod_sub, mont_mul
 from ren.ir import Node, Op
 from ren.ir.node import from_rns_limb_count
 from ren.montgomery import context
-from ren.ring import Domain
-from ren.tables import crt_precompute
+from ren.ring import Domain, Residue
+from ren.tables import base_change_host_tables, crt_precompute
 
 
 def _horner(words: Sequence[Node], acc: Node, prime: Node, pinv: Node, r2: Node, radix: Node) -> Node:
@@ -95,6 +95,50 @@ def _from_rns(kernel: Node, src: Node, dst: Node) -> Node:
     return kernel.replace(src=tuple(stores), arg=replace(kernel.arg, ring=ring[:1], domain=Domain.COEFF))
 
 
+def _base_change(kernel: Node, src: Node, dst: Node, value: Node) -> Node | None:
+    """Lift each coefficient using the CUDA kernels' weighted CRT and binary64 correction."""
+    src_ring, dst_ring = kernel.arg.ring, value.arg.ring
+    if src_ring.n != dst_ring.n or src_ring.dtype is not dst_ring.dtype or dst_ring.is_quotient_of(src_ring):
+        return None
+    dtype = src_ring.dtype
+    tables = base_change_host_tables(src_ring.moduli, dst_ring.moduli, dtype)
+    weights = tables.mi_r2_scaled.reshape(len(dst_ring.moduli), len(src_ring.moduli))
+    idx = Node(Op.GIDX, dtypes.index)
+    rows = {p: src.index(idx + i * src_ring.n).load() for i, p in enumerate(src_ring.moduli)}
+
+    # For Q = prod(p_i), the ordinary partial is t_i = a_i * (Q/p_i)^-1 mod p_i.
+    partials = []
+    ratio = Node.const(0, dtypes.float64)
+    for (p, row), inverse in zip(rows.items(), tables.inv_src, strict=True):
+        prime = Node.const(p, dtype)
+        pinv = Node.const(context(dtype, p).p_inv, dtype)
+        partial = mont_mul(row, Node.const(int(inverse), dtype), prime, pinv)
+        partials.append(partial)
+        ratio = ratio + partial.cast(dtypes.float64) / prime.cast(dtypes.float64)
+
+    # CUDA truncates a nonnegative ratio or applies llround, which rounds ties up.
+    correction = ratio.cast(dtype)
+    if value.arg.residue == Residue.BALANCED:
+        fraction = ratio - correction.cast(dtypes.float64)
+        correction = (fraction < Node.const(0.5, dtypes.float64)).where(correction, correction + 1)
+
+    stores = []
+    for d, q in enumerate(dst_ring.moduli):
+        if q in rows:
+            encoded = rows[q]
+        else:
+            prime = Node.const(q, dtype)
+            pinv = Node.const(context(dtype, q).p_inv, dtype)
+            # The R^2-scaled weights put each ordinary product into Montgomery form.
+            encoded = Node.const(0, dtype)
+            for partial, weight in zip(partials, weights[d], strict=True):
+                encoded = mod_add(encoded, mont_mul(partial, Node.const(int(weight), dtype), prime, pinv), prime)
+            adjustment = mont_mul(correction, Node.const(int(tables.prod_r2_scaled[d]), dtype), prime, pinv)
+            encoded = mod_sub(encoded, adjustment, prime)
+        stores.append(dst.index(idx + d * src_ring.n).store(encoded))
+    return kernel.replace(src=tuple(stores), arg=replace(kernel.arg, ring=src_ring[:1], domain=Domain.COEFF))
+
+
 def _single_prime_rescale(kernel: Node, src: Node, dst: Node, value: Node) -> Node | None:
     """Round each coefficient divided by one removed endpoint prime, one work item per output residue."""
     src_ring, dst_ring = kernel.arg.ring, value.arg
@@ -137,5 +181,6 @@ _src, _dst = pat.src(Op.PARAM), pat.dst(Op.PARAM)
 rns_lowerings = rules([
     (pat.kernel.sink(_dst.store(pat.value(Op.TO_RNS, (_src,)))), _to_rns),
     (pat.kernel.sink(_dst.store(pat(Op.FROM_RNS, (_src,)))), _from_rns),
+    (pat.kernel.sink(_dst.store(pat.value(Op.TO_RING, (_src,)))), _base_change),
     (pat.kernel.sink(_dst.store(pat.value(Op.RESCALE, (_src,)))), _single_prime_rescale),
 ])
