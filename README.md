@@ -34,6 +34,8 @@ The starter runs the [example below](#example) with default CKKS parameters and 
 
 Ren selects CUDA when available, otherwise the Python reference backend. To choose explicitly, set `DEV=python` or `DEV=cuda`; use `DEV=cuda:1` to select a specific GPU.
 
+Set `REN_LOWER_RNS=1` before starting Python to use generated scalar kernels for `TO_RNS`, `FROM_RNS`, and `RESCALE` when it drops the first or last prime. Both backends use their specialized kernels by default.
+
 ## Example
 
 The client encrypts three numbers. The evaluator computes `x**2 + x + 1` with public keys, and the client decrypts the result. All steps run in one process.

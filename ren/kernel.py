@@ -11,7 +11,7 @@ class KernelInfo:
     """Kernel metadata attached to compute SINK roots."""
 
     device: str
-    ring: RingSpec | None = None  # Ring for inputs
+    ring: RingSpec | None = None  # Input ring for specialized ops, GIDX iteration space for generated kernels
     domain: Domain | None = None  # Domain for CONST expansion (NTT=broadcast, COEFF=sparse)
     name: str = "ren_kernel"
 

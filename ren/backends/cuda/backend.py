@@ -7,9 +7,10 @@ from typing import Any, ClassVar
 
 from ren.backend import Backend
 from ren.buffer import Buffer
-from ren.context import DEBUG
+from ren.context import DEBUG, getenv
 from ren.engine import codegen
 from ren.engine.pattern import pat, rules
+from ren.engine.rules.rns import rns_lowerings
 from ren.ir import Op
 from ren.ir.node import Node, from_rns_limb_count
 from ren.kernel import KernelSpec
@@ -67,6 +68,7 @@ class CUDABackend(Backend):
     arch: str
     device: str
     graph = CUDAQueueGraphRunner
+    _lowerings = rns_lowerings if getenv("REN_LOWER_RNS") else None
     _all_backends: ClassVar[list[CUDABackend]] = []
 
     def __init__(self, device: str):
@@ -188,7 +190,7 @@ class CUDABackend(Backend):
     def make_kernel(self, ast: Node) -> CUDAKernelProgram:
         # The body, its order and definition boundaries determine rendering and launch planning.
         if (program := self._make_kernel_cache.get(ast)) is None:
-            spec = KernelSpec(codegen.lower_kernel(ast, SUPPORTED_DTYPES))
+            spec = KernelSpec(codegen.lower_kernel(ast, SUPPORTED_DTYPES, lowerings=self._lowerings))
             build = self._launch_handlers.dispatch(spec.ast)
             assert build is not None, f"Invalid kernel received by cuda device {spec.ast.op}"
             cuda.ctx_set_current(self.context)

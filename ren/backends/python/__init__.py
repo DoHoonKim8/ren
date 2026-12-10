@@ -11,9 +11,11 @@ import ren.montgomery as mont
 from ren.allocator import Allocator
 from ren.backend import Backend
 from ren.buffer import Buffer, BufferSpec
+from ren.context import getenv
 from ren.dtype import DType, dtypes, to_np_dtype
 from ren.engine import codegen
 from ren.engine.pattern import pat, rules
+from ren.engine.rules.rns import rns_lowerings
 from ren.ir import Node, Op, ToRingArg
 from ren.kernel import KernelSpec
 from ren.backends.python.random import rand
@@ -114,6 +116,8 @@ class PythonAllocator(Allocator):
 
 
 class PythonBackend(Backend):
+    _lowerings = rns_lowerings if getenv("REN_LOWER_RNS") else None
+
     def __init__(self) -> None:
         self._allocator = PythonAllocator()
         self.tables = Tables("python")
@@ -133,7 +137,8 @@ class PythonBackend(Backend):
 
     def make_kernel(self, ast: Node) -> PythonProgram:
         if (program := self._make_kernel_cache.get(ast)) is None:
-            program = self._make_kernel_cache[ast] = PythonProgram(self, KernelSpec(codegen.lower_kernel(ast, SUPPORTED_DTYPES)))
+            body = codegen.lower_kernel(ast, SUPPORTED_DTYPES, lowerings=self._lowerings)
+            program = self._make_kernel_cache[ast] = PythonProgram(self, KernelSpec(body))
         return program
 
     def set_default_rng(self, rng: ChaChaRng):
