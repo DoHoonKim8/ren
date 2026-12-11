@@ -44,13 +44,15 @@ class Op(IntEnum):
     INDEX = auto()  # Pointer arithmetic: INDEX(slot, idx_expr) computes address
     LOAD = auto()  # Dereference: LOAD(INDEX(...)) reads from buffer
     STORE = auto()  # Write: STORE(INDEX(target, idx), value) writes value to buffer
+    RANGE = auto()  # Loop variable counting from 0 below src[0] (arg=id unique in the kernel)
+    END = auto()  # Loop exit: END(body, RANGE) runs body once per iteration; consumers run after the loop
 
     # -- Scheduling / materialization --
     BUFFERIZE = auto()  # Marks a materialization point - lowered to ALLOC + STORE + AFTER
     CONTIGUOUS = auto()  # Marks "needs contiguous access" - lowered to BUFFER_VIEW or BUFFERIZE
     BUFFER_VIEW = auto()  # Zero-copy view into a buffer: src=(base,), arg=(size, offset)
     COPY = auto()  # Device-to-device transfer: COPY(src, DEVICE(target_device))
-    BUFFER = auto()  # Owned storage: arg=ParamArg with backing Buffer
+    BUFFER = auto()  # Owned storage: arg=ParamArg with backing Buffer, or a kernel register (AddrSpace.REG)
     ALLOC = auto()  # Storage request bound per invocation: arg=ParamArg
     DEVICE = auto()  # Device tag (arg=device_name string, e.g. "cuda:0")
     AS_RING = auto()  # Metadata wrapper: attaches ring + domain without changing storage

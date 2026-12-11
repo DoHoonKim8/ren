@@ -90,6 +90,17 @@ class CStyleRenderer:
         lines: list[str] = []
         child_count = Counter(child for n in program for child in n.src if n.op is not Op.CAST or child.op is not Op.CONST)
 
+        # A value that a deeper loop reads is computed once, where the linearizer placed it.
+        hoisted: set[Node] = set()
+        depth: dict[Node, int] = {}
+        level = 0
+        for n in program:
+            # The condition of a loop reads the bound in every iteration.
+            level += (n.op is Op.RANGE) - (n.op is Op.END)
+            depth[n] = level
+            hoisted.update(s.src[1] if s.op is Op.INDEX else s for s in n.src if depth[s] < level)
+
+        indent = ""
         for n in program:
             if n.op is Op.PARAM:
                 expr_for[n] = f"buf{n.arg.slot}"
@@ -97,6 +108,19 @@ class CStyleRenderer:
             if n.op is Op.CONST and child_count[n]:
                 raise ValueError("Rendering requires a concrete dtype for weakint operands")
             if n.op in {Op.CONST, Op.CONST_ARRAY, Op.SINK, Op.DEVICE}:
+                continue
+            if n.op is Op.BUFFER:
+                expr_for[n] = f"reg{n.arg.slot}"
+                lines.append(f"{indent}{_c_type(n.dtype)} reg{n.arg.slot}[{n.arg.size}];")
+                continue
+            if n.op is Op.RANGE:
+                var = expr_for[n] = f"i{n.arg}"
+                lines.append(f"{indent}for ({_c_type(n.dtype)} {var} = 0; {var} < {expr_for[n.src[0]]}; {var}++) {{")
+                indent += "  "
+                continue
+            if n.op is Op.END:
+                indent = indent[2:]
+                lines.append(f"{indent}}}")
                 continue
             if n.op is Op.AFTER:
                 expr = expr_for[n.src[0]]
@@ -106,13 +130,18 @@ class CStyleRenderer:
                     raise NotImplementedError(f"Unsupported scalar operation: {n.op}")
                 expr = render(values=expr_for)
             expr_for[n] = expr
-            if n.op is Op.INDEX or (n.op is Op.AFTER and n.src[0] in materialize):
+            if n.op is Op.INDEX or (n.op is Op.AFTER and (n.src[0] in materialize or n.base.op is Op.BUFFER)):
                 continue
             if n.op is Op.STORE:
-                lines.append(expr)
-            elif n in materialize or (n.op is not Op.GIDX and child_count[n] > 1):
+                lines.append(indent + expr)
+            # A register can change after a LOAD, so the value is read where the LOAD is placed.
+            elif (
+                n in materialize
+                or (n.op is not Op.GIDX and (child_count[n] > 1 or (n in hoisted and n.const_val is None)))
+                or (n.op is Op.LOAD and n.src[0].src[0].base.op is Op.BUFFER)
+            ):
                 var = f"t{len(lines)}"
-                lines.append(f"{_c_type(n.dtype)} {var} = {expr};")
+                lines.append(f"{indent}{_c_type(n.dtype)} {var} = {expr};")
                 expr_for[n] = var
 
         return lines, expr_for

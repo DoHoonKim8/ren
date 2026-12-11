@@ -14,6 +14,7 @@ from ren.buffer import BufferSpec
 from ren.dtype import DType, dtypes, to_np_dtype
 from ren.engine.pattern import pat, rules
 from ren.ir import Node, Op, ToRingArg
+from ren.kernel import linearize
 from ren.backends.python.random import rand
 from ren.random import ChaChaRng
 from ren.ring import Residue, RingSpec
@@ -27,7 +28,12 @@ _NTT_BATCH_COEFFS = 1 << 16
 _handlers = rules([
     (pat.n(python_alu), lambda n: (n.src, lambda k, src, fn=python_alu[n.op]: fn(*src))),
     (pat.n(Op.WHERE), lambda n: (n.src, lambda k, src: np.where(*src))),
-    (pat.n(Op.AFTER), lambda n: (n.src, lambda k, src: src[0])),
+    # Only the value passes through; the other sources order it and may have no value.
+    (pat.n(Op.AFTER), lambda n: (n.src[:1], lambda k, src: src[0])),
+    # A register holds one value per element, each either shared by all work items or an array over them.
+    (pat.n(Op.BUFFER), lambda n: ((), lambda k, src: [None] * n.arg.size)),
+    (pat.n(Op.RANGE), lambda n: (n.src, lambda k, src: int(src[0]))),
+    (pat.n(Op.END), lambda n: ((), lambda k, src: None)),
     (pat(Op.GIDX), lambda: ((), lambda k, src: np.arange(k.ring.storage_size, dtype=to_np_dtype(dtypes.index)))),
     (pat.n(Op.CAST, pat(Op.CONST)), lambda n: ((), lambda k, src, value=np.asarray(n.const_val, dtype=to_np_dtype(n.dtype)): value)),
     (pat.n(Op.CAST), lambda n: (n.src, lambda k, src: src[0])),
@@ -61,7 +67,7 @@ def _cast(val: Any, dtype: DType) -> np.ndarray:
 class PythonProgram:
     def __init__(self, backend: PythonBackend, sink: Node):
         self.backend, self.ring = backend, sink.arg.ring
-        nodes = tuple(sink.toposort())
+        nodes = linearize(sink)
         self.params = tuple(n for n in nodes if n.op is Op.PARAM)
         self.program = []
         needed = set(sink.src)
@@ -71,20 +77,79 @@ class PythonProgram:
             if (prepared := _handlers.match(node)) is None:
                 raise NotImplementedError(f"python backend: unsupported op {node.op}")
             src, handler = prepared
+            # AFTER and END also keep the effects they order; those have no value to release.
+            deps = node.src if node.op in {Op.AFTER, Op.END} else src
             # The first consumer found backwards is the last use during execution.
-            release = tuple(s for s in dict.fromkeys(src) if s not in needed)
-            needed.update(src)
+            release = () if node.op is Op.END else tuple(s for s in dict.fromkeys(deps) if s not in needed and s.op not in {Op.STORE, Op.END})
+            needed.update(deps)
             self.program.append((node, src, handler, release))
         self.program.reverse()
+        self._plan_loops()
+
+    def _plan_loops(self) -> None:
+        """Locate each loop and keep values that a loop reads from outside alive until it exits."""
+        self.loops: dict[int, tuple[int, tuple[Node, ...]]] = {}  # RANGE position -> (END position, values to release on exit)
+        self.starts: dict[int, int] = {}  # END position -> RANGE position
+        if not any(node.op is Op.RANGE for node, *_ in self.program):
+            return
+        open_loops: list[int] = []
+        inside: list[tuple[int, ...]] = []  # Loops that repeat each program position.
+        defined: dict[Node, tuple[int, ...]] = {}
+        for position, (node, *_) in enumerate(self.program):
+            if node.op is Op.END:
+                self.starts[position] = open_loops.pop()
+            inside.append(tuple(open_loops))
+            if node.op is Op.RANGE:
+                # The loop variable is assigned inside; the bound is read once on entry.
+                open_loops.append(position)
+            defined[node] = tuple(open_loops)
+        on_exit: dict[int, list[Node]] = {start: [] for start in self.starts.values()}
+        for position, (node, src, handler, release) in enumerate(self.program):
+            repeats = inside[position]
+            kept = []
+            for source in release:
+                outer = defined.get(source, ())  # Parameters are bound before the program.
+                if len(repeats) > len(outer):
+                    # Release after the outermost loop that repeats this use but not the definition.
+                    on_exit[repeats[len(outer)]].append(source)
+                else:
+                    kept.append(source)
+            self.program[position] = (node, src, handler, tuple(kept))
+        self.loops = {start: (end, tuple(on_exit[start])) for end, start in self.starts.items()}
 
     def __call__(self, args: Sequence[Any]) -> None:
         values: dict[Node, Any] = {p: np.frombuffer(args[p.arg.slot], dtype=to_np_dtype(p.dtype), count=p.arg.size) for p in self.params}
-        for node, operands, handler, release in self.program:
+        program, loops, starts = self.program, self.loops, self.starts
+        iterations: dict[int, tuple[int, int]] = {}  # RANGE position -> (next value, bound)
+        position = 0
+        while position < len(program):
+            node, operands, handler, release = program[position]
+            if node.op is Op.END:
+                position = starts[position]
+                continue
+            if node.op is Op.RANGE:
+                if (state := iterations.get(position)) is None:
+                    state = (0, handler(self, [values[s] for s in operands]))
+                value, bound = state
+                if value >= bound:
+                    iterations.pop(position, None)
+                    end, exited = loops[position]
+                    for source in (*release, *exited):
+                        del values[source]
+                    position = end + 1
+                    continue
+                iterations[position] = (value + 1, bound)
+                values[node] = _cast(value, node.dtype)
+                position += 1
+                continue
             value = handler(self, [values[s] for s in operands])
             if node.op is not Op.STORE:
-                values[node] = value if node.op is Op.INDEX or node.dtype is dtypes.weakint else _cast(value, node.dtype)
+                # An address or a register passes through as it is.
+                untyped = node.op is Op.INDEX or node.dtype is dtypes.weakint or type(value) is list
+                values[node] = value if untyped else _cast(value, node.dtype)
             for source in release:
                 del values[source]
+            position += 1
 
 
 class PythonAllocator(Allocator):

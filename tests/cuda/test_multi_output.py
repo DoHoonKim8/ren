@@ -69,7 +69,7 @@ def cuda_backend(monkeypatch):
         ("ntt_ntt", "Invalid IR node: Op.NTT"),
         ("ntt_dot", "Invalid IR node: Op.NTT"),
         ("dot_ntt", "Invalid IR node: Op.NTT"),
-        ("duplicate_output", "generated kernel requires distinct output slots"),
+        ("duplicate_output", "generated kernel requires disjoint in-bounds stores to a shared output slot"),
         ("read_output", "generated kernel cannot read its output slots"),
         ("index_operand", "Invalid IR node: Op.MUL"),
         ("wrong_dtype", "Invalid IR node: Op.INDEX"),

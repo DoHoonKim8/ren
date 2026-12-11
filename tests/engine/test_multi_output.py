@@ -6,6 +6,7 @@ from ren.device import Device
 from ren.dtype import dtypes
 from ren.ir import Node, Op
 from ren.ir.node import ParamArg
+from ren.ir.spec import validate_kernel
 from ren.kernel import KernelInfo
 from ren.ring import Domain
 from tests.utils import large_prime_ring, run_kernel
@@ -100,3 +101,29 @@ def test_generated_outputs_keep_their_own_dtype(device):
     backend.synchronize()
     assert bytes(buffers[1].as_buffer()) == source.astype(np.uint32).tobytes()
     assert bytes(buffers[2].as_buffer()) == (source >> 32).tobytes()
+
+
+def test_packed_output_stores_share_one_parameter(device):
+    ring = large_prime_ring(128, dtypes.uint32)[:2]
+    extent = ring.storage_size
+    out = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, 2 * extent, device))
+    idx = Node(Op.GIDX, dtypes.index)
+    value = idx.cast(ring.dtype)
+    stores = (out.index(idx).store(value), out.index(idx + extent).store(value + 1))
+    kernel = Node(Op.SINK, src=stores, arg=KernelInfo(device, ring, Domain.COEFF))
+    buffer = Buffer(BufferSpec(ring.dtype, 2 * extent, device))
+    run_kernel(kernel, [buffer])
+    Device[device].synchronize()
+    expected = np.arange(extent, dtype=np.uint32)
+    np.testing.assert_array_equal(np.frombuffer(buffer.as_buffer(), dtype=np.uint32), np.concatenate((expected, expected + 1)))
+
+
+@pytest.mark.parametrize("offset", [0, 128, 512], ids=["duplicate", "overlap", "out_of_bounds"])
+def test_packed_output_requires_disjoint_in_bounds_writes(offset):
+    ring = large_prime_ring(128, dtypes.uint32)[:2]
+    out = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, 2 * ring.storage_size, "python"))
+    idx = Node(Op.GIDX, dtypes.index)
+    stores = (out.index(idx).store(Node.const(0, ring.dtype)), out.index(idx + offset).store(Node.const(1, ring.dtype)))
+    kernel = Node(Op.SINK, src=stores, arg=KernelInfo("python", ring, Domain.COEFF))
+    with pytest.raises(ValueError, match="disjoint in-bounds stores"):
+        validate_kernel(tuple(kernel.toposort()))

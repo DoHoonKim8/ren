@@ -12,7 +12,7 @@ from ren.context import DEBUG
 from ren.engine.pattern import pat, rules
 from ren.ir import Op
 from ren.ir.node import Node, from_rns_limb_count
-from ren.kernel import get_output_slots, kernel_params
+from ren.kernel import get_output_slots, kernel_params, linearize
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.random import ChaChaRng
 from ren.ring import Residue, RingSpec
@@ -230,7 +230,7 @@ class CUDABackend(Backend):
         )
 
     def _build_generated_launch(self, sink: Node) -> list[CUDAKernelSpec]:
-        nodes = tuple(sink.toposort())
+        nodes = linearize(sink)
         func = self._compile(self.renderer.render(nodes), sink.arg.name)
         grid, block = self._launch_dims(func, sink.arg.ring.storage_size)
         slots = tuple(p.arg.slot for p in kernel_params(nodes))

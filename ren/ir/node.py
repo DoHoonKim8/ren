@@ -1,6 +1,7 @@
 # Parts of Ren's IR node implementation are adapted from tinygrad's UOp.
 from dataclasses import dataclass
 from typing import Any, Callable, cast
+from enum import IntEnum, auto
 from functools import cached_property, total_ordering
 from math import prod
 from collections import Counter
@@ -65,6 +66,13 @@ class recursive_property[TNode: Node, TValue]:
         return node.__dict__[self.attrname]
 
 
+class AddrSpace(IntEnum):
+    """Where storage lives, following tinygrad's address spaces."""
+
+    GLOBAL = auto()  # Device memory shared by every work item
+    REG = auto()  # Private to one work item of a kernel
+
+
 @dataclass(frozen=True, slots=True, order=True)
 class ParamArg:
     """Storage identity, extent, device, and optional backing buffer."""
@@ -73,6 +81,7 @@ class ParamArg:
     size: int
     device: str
     buffer: Buffer | None = None
+    addrspace: AddrSpace = AddrSpace.GLOBAL
 
     def __post_init__(self) -> None:
         if self.size <= 0:
@@ -172,6 +181,22 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         if slot < 0:
             raise ValueError("parameter slot must be non-negative")
         return Node(Op.PARAM, source.dtype, arg=ParamArg(slot, source._storage_size(), source.device))
+
+    @staticmethod
+    def register(slot: int, size: int, dtype: DType, device: str) -> Node:
+        """Storage private to each work item of a kernel, addressed like a buffer."""
+        return Node(Op.BUFFER, dtype, arg=ParamArg(slot, size, device, addrspace=AddrSpace.REG))
+
+    @staticmethod
+    def range(bound: Node | int, axis: int) -> Node:
+        """Loop variable counting from 0 below bound. `axis` identifies the loop within its kernel."""
+        if not isinstance(bound, Node):
+            bound = Node.const(bound, dtypes.index)
+        return Node(Op.RANGE, dtypes.index, src=(bound,), arg=axis)
+
+    def end(self, loop: Node) -> Node:
+        """Close a loop: this effect runs once per iteration, and consumers of the result run after the loop."""
+        return Node(Op.END, dtypes.void, src=(self, loop))
 
     def call(self, *inputs: Node) -> Node:
         """Call a body with supplied input and output storage."""
@@ -676,7 +701,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
             return _format_int(self.arg)
         if self.op in GroupOp.Defines:
             return f"{self.arg.slot}: {self.arg.device}[{self.arg.size}]"
-        if self.op in {Op.GIDX, Op.DEVICE}:
+        if self.op in {Op.GIDX, Op.DEVICE, Op.RANGE}:
             return str(self.arg)
         if self.op is Op.BUFFER_VIEW:
             size, offset = self.arg
