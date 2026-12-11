@@ -960,38 +960,28 @@ def test_jit_replay_does_not_mutate_or_retain_inputs_after_exception(monkeypatch
     assert input_ref() is None
 
 
-def test_jit_replay_builds_fresh_output_after_execution(monkeypatch: pytest.MonkeyPatch):
+def test_jit_replay_builds_fresh_output_after_execution():
+    from ren.engine.realize import compile_linear
+    from ren.kernel import KernelInfo
+
     jit_module = importlib.import_module("ren.engine.jit")
     ring = large_prime_ring(4)
     output = Buffer(BufferSpec(dtype=ring.dtype, size=ring.storage_size, device="python"))
-    events: list[str] = []
-
-    executed: list[Buffer] = []
+    param = Node.param(0, Node.from_buffer(output))
+    body = Node.sink(param.index(Node(Op.GIDX, dtypes.index)).store(Node.const(7, ring.dtype))).replace(arg=KernelInfo("python", ring))
 
     def build(buffers):
-        assert buffers == executed
-        events.append("build")
-        return "result"
+        (result,) = buffers
+        assert result is not output and result.spec == output.spec and result.is_allocated()
+        return list(result.as_typed_buffer())
 
-    def execute(bufs: list[Buffer]) -> None:
-        assert len(bufs) == 1 and bufs[0] is not output
-        assert bufs[0].spec == output.spec and bufs[0].is_allocated()
-        executed.extend(bufs)
-        events.append("execute")
-
-    param = Node.param(0, Node.from_buffer(output))
-    body = Node.sink(param.store(Node.const(0, output.dtype)))
-    from ren.device import Device
-
-    monkeypatch.setattr(Device["python"], "make_kernel", lambda body: execute)
     plan = jit_module.CapturedPlan(
-        linear=Node(Op.LINEAR, src=(Node(Op.CALL, src=(body, param)),)),
+        linear=compile_linear(Node(Op.LINEAR, src=(body.call(param),))),
         bindings=[output],
         output_plan=jit_module._OutputPlan(pool={Buffer(output.spec): None}, build=build),
     )
 
-    assert plan.replay([]) == "result"
-    assert events == ["execute", "build"]
+    assert plan.replay([]) == [7] * ring.storage_size
 
 
 def test_jit_prune_livein_data_preserved():
@@ -1572,7 +1562,7 @@ def test_prune_preserves_nonfirst_constant_output(monkeypatch):
         for value, buf in enumerate(call_buffers(call, bindings), 1):
             buf.copyin(memoryview(bytes([value]) * buf.nbytes))
 
-    monkeypatch.setattr(importlib.import_module("ren.engine.jit"), "compile_linear", lower)
+    monkeypatch.setattr(importlib.import_module("ren.engine.jit"), "compile_programs", lower)
     monkeypatch.setattr(importlib.import_module("ren.engine.realize"), "run_call", constants)
     replay = _prepare_prune(linear, [x.buffer])
     (call,) = replay.src

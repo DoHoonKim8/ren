@@ -16,7 +16,7 @@ from ren.context import DEBUG, GRAPH
 from ren.device import Device
 from ren.dtype import DType
 from ren.engine.memory import bind_alloc, plan_memory
-from ren.engine.realize import capturing, compile_linear, resolve_buffer, run_linear
+from ren.engine.realize import capturing, compile_programs, resolve_buffer, run_linear
 from ren.ir import Node, Op
 from ren.kernel import get_output_slots
 from ren.poly import Poly, realize
@@ -129,7 +129,7 @@ def _prepare_prune(linear: Node, bindings: list[Buffer]) -> Node:
     # Keep values computed once in dedicated buffers so replay can read them on every invocation.
     once = linear.replace(src=tuple(onetime))
     kept = {alloc: bind_alloc(alloc) for alloc in once.toposort() if alloc.op is Op.ALLOC}
-    run_linear(compile_linear(once.substitute(kept)))
+    run_linear(compile_programs(once.substitute(kept)))
     return linear.replace(src=tuple(replay)).substitute(kept)
 
 
@@ -429,7 +429,7 @@ class jit[**P, R]:
                     raise RuntimeError("ren.jit: output buffer still doubles as an input")
             capture_bindings = input_bufs + output_bufs
             binding_slots = {buf: slot for slot, buf in enumerate(capture_bindings)}
-            linear = compile_linear(_bind_capture(linear, plan_memory(linear), binding_slots))
+            linear = compile_programs(_bind_capture(linear, plan_memory(linear), binding_slots))
 
             plan = CapturedPlan(linear, capture_bindings, output_plan, frozen_scalars, owner)
 

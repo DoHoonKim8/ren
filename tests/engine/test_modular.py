@@ -3,8 +3,8 @@ import numpy as np
 import pytest
 
 from ren.buffer import Buffer, BufferSpec
-from ren.backends.cuda import SUPPORTED_DTYPES as CUDA_SUPPORTED_DTYPES
-from ren.backends.python import SUPPORTED_DTYPES as PYTHON_SUPPORTED_DTYPES
+from ren.backends.cuda.renderer import CUDARenderer
+from ren.backends.python import PythonRenderer
 from ren.device import Device
 from ren.dtype import dtypes
 from ren.engine.codegen import lower_kernel
@@ -14,10 +14,10 @@ from ren.ir.node import ParamArg
 from ren.kernel import KernelInfo
 from ren.ring import Domain
 from ren.ckks.utils import get_prev_prime
-from tests.utils import eval_scalar, mixed_prime_ring
+from tests.utils import eval_scalar, mixed_prime_ring, run_kernel
 
 
-@pytest.mark.parametrize("supported", [PYTHON_SUPPORTED_DTYPES, CUDA_SUPPORTED_DTYPES])
+@pytest.mark.parametrize("supported", [PythonRenderer.supported_dtypes, CUDARenderer.supported_dtypes])
 def test_lower_kernel_folds_table_lookup(supported):
     ring = mixed_prime_ring(128, dtypes.uint64)[:1]
     table = Node(Op.CONST_ARRAY, ring.dtype, arg=(17, 97))
@@ -53,7 +53,7 @@ def test_wide_scalar_support_does_not_allow_wide_buffers(specialized):
     value = Node(Op.NTT, ring.dtype, src=(source,)) if specialized else source.index(idx).load().cast(ring.dtype)
     ast = Node.sink(output.index(idx).store(value)).replace(arg=KernelInfo("cuda:0", ring, Domain.NTT))
     with pytest.raises(ValueError, match=r"Invalid IR node: Op\.PARAM \(uint128\)"):
-        lower_kernel(ast, CUDA_SUPPORTED_DTYPES)
+        lower_kernel(ast, CUDARenderer.supported_dtypes)
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
@@ -66,7 +66,7 @@ def test_modular_lowering_executes_mixed_prime_arithmetic(dtype):
     values = [(a + b).mod_reduce(None), (a - b).mod_reduce(None), (a * b).mod_reduce(None), (-a).mod_reduce(None)]
     ast = Node.sink(*(slot.index(idx).store(value) for slot, value in zip(slots, values))).replace(arg=KernelInfo(device, ring, Domain.NTT))
     backend = Device[device]
-    lowered = lower_kernel(ast, CUDA_SUPPORTED_DTYPES if Device.is_cuda(device) else PYTHON_SUPPORTED_DTYPES)
+    lowered = lower_kernel(ast, backend.renderer.supported_dtypes)
     assert all(n.op is not Op.MOD_REDUCE for n in lowered.toposort())
     np_dtype = dtype.fmt
     xs = [v for p in ring.moduli for v in ([0, 1, p - 1, p - 2] * 32)]
@@ -74,7 +74,7 @@ def test_modular_lowering_executes_mixed_prime_arithmetic(dtype):
     buffers = [Buffer(BufferSpec(dtype, ring.storage_size, device)).ensure_allocated() for _ in slots]
     for buffer, data in zip(buffers[-2:], (xs, ys)):
         buffer.copyin(memoryview(np.array(data, dtype=np_dtype)).cast("B"))
-    backend.make_kernel(ast)(buffers)
+    run_kernel(ast, buffers)
     backend.synchronize()
     expected = [[], [], [], []]
     radix = 1 << (dtype.itemsize * 8)

@@ -6,50 +6,48 @@ from typing import Any
 
 import numpy as np
 
-from ren.ir.node import RandomArg, from_rns_limb_count, python_alu
+from ren.ir.node import from_rns_limb_count, python_alu
 import ren.montgomery as mont
 from ren.allocator import Allocator
 from ren.backend import Backend
-from ren.buffer import Buffer, BufferSpec
+from ren.buffer import BufferSpec
 from ren.dtype import DType, dtypes, to_np_dtype
-from ren.engine import codegen
 from ren.engine.pattern import pat, rules
 from ren.ir import Node, Op, ToRingArg
-from ren.kernel import KernelSpec
 from ren.backends.python.random import rand
 from ren.random import ChaChaRng
 from ren.ring import Residue, RingSpec
 from ren.tables import Tables
 
 
-SUPPORTED_DTYPES = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64})
-
 # Batch at most 64K coefficients, or one row for larger degrees.
 _NTT_BATCH_COEFFS = 1 << 16
 
 
 _handlers = rules([
-    (pat.n(python_alu), lambda n: (n.src, lambda k, src, bufs, fn=python_alu[n.op]: fn(*src))),
-    (pat.n(Op.WHERE), lambda n: (n.src, lambda k, src, bufs: np.where(*src))),
-    (pat.n(Op.AFTER), lambda n: (n.src, lambda k, src, bufs: src[0])),
-    (pat.n(Op.PARAM), lambda n: ((), lambda k, src, bufs: np.frombuffer(bufs[n.arg.slot].as_typed_buffer(), dtype=to_np_dtype(n.dtype)))),
-    (pat(Op.GIDX), lambda: ((), lambda k, src, bufs: np.arange(k.ring.storage_size, dtype=to_np_dtype(dtypes.index)))),
-    (pat.n(Op.CAST, pat(Op.CONST)), lambda n: ((), lambda k, src, bufs, value=np.asarray(n.const_val, dtype=to_np_dtype(n.dtype)): value)),
-    (pat.n(Op.CAST), lambda n: (n.src, lambda k, src, bufs: src[0])),
-    (pat.n(Op.CONST_ARRAY), lambda n: ((), lambda k, src, bufs, value=np.asarray(n.arg, dtype=to_np_dtype(n.dtype)): value)),
-    (pat.n(Op.CONST), lambda n: ((), lambda k, src, bufs: n.arg)),
-    (pat.n(Op.INDEX), lambda n: (n.src, lambda k, src, bufs: (src[0], src[1]))),
-    (pat.n(Op.LOAD), lambda n: (n.src, lambda k, src, bufs: operator.getitem(*src[0]))),
-    (pat.n(Op.STORE, (pat(Op.INDEX), pat())), lambda n: (n.src, lambda k, src, bufs: operator.setitem(*src[0], src[1]))),
-    (pat.n(Op.STORE, (pat(Op.PARAM), pat())), lambda n: (n.src, lambda k, src, bufs: operator.setitem(src[0], slice(None), src[1]))),
-    (pat.n(Op.BITREVERSE), lambda n: (n.src, lambda k, src, bufs: _bit_reverse(src[0], n.arg))),
-    (pat.n(Op.NTT), lambda n: (n.src, lambda k, src, bufs: k.backend._handle_ntt(k.ring, src[0]))),
-    (pat.n(Op.INTT), lambda n: (n.src, lambda k, src, bufs: k.backend._handle_intt(k.ring, src[0]))),
-    (pat.n(Op.TO_RING), lambda n: (n.src, lambda k, src, bufs: k.backend._handle_to_ring(k.ring, n.arg, src[0]))),
-    (pat.n(Op.TO_RNS), lambda n: (n.src, lambda k, src, bufs: k.backend._handle_to_rns(k.ring, src[0]))),
-    (pat.n(Op.FROM_RNS), lambda n: (n.src, lambda k, src, bufs: k.backend._handle_from_rns(k.ring, src[0]))),
-    (pat.n(Op.RESCALE), lambda n: (n.src, lambda k, src, bufs: k.backend._handle_rescale(k.ring, n.arg, src[0]))),
-    (pat.n(Op.RANDOM), lambda n: ((), lambda k, src, bufs: k.backend._handle_random(k.ring, n.arg, bufs[n.src[0].arg.slot]))),
+    (pat.n(python_alu), lambda n: (n.src, lambda k, src, fn=python_alu[n.op]: fn(*src))),
+    (pat.n(Op.WHERE), lambda n: (n.src, lambda k, src: np.where(*src))),
+    (pat.n(Op.AFTER), lambda n: (n.src, lambda k, src: src[0])),
+    (pat(Op.GIDX), lambda: ((), lambda k, src: np.arange(k.ring.storage_size, dtype=to_np_dtype(dtypes.index)))),
+    (pat.n(Op.CAST, pat(Op.CONST)), lambda n: ((), lambda k, src, value=np.asarray(n.const_val, dtype=to_np_dtype(n.dtype)): value)),
+    (pat.n(Op.CAST), lambda n: (n.src, lambda k, src: src[0])),
+    (pat.n(Op.CONST_ARRAY), lambda n: ((), lambda k, src, value=np.asarray(n.arg, dtype=to_np_dtype(n.dtype)): value)),
+    (pat.n(Op.CONST), lambda n: ((), lambda k, src: n.arg)),
+    (pat.n(Op.INDEX), lambda n: (n.src, lambda k, src: (src[0], src[1]))),
+    (pat.n(Op.LOAD), lambda n: (n.src, lambda k, src: operator.getitem(*src[0]))),
+    (pat.n(Op.STORE, (pat(Op.INDEX), pat())), lambda n: (n.src, lambda k, src: operator.setitem(*src[0], src[1]))),
+    (pat.n(Op.STORE, (pat(Op.PARAM), pat())), lambda n: (n.src, lambda k, src: operator.setitem(src[0], slice(None), src[1]))),
+    (pat.n(Op.BITREVERSE), lambda n: (n.src, lambda k, src: _bit_reverse(src[0], n.arg))),
+    (pat.n(Op.NTT), lambda n: (n.src, lambda k, src: k.backend._handle_ntt(k.ring, src[0]))),
+    (pat.n(Op.INTT), lambda n: (n.src, lambda k, src: k.backend._handle_intt(k.ring, src[0]))),
+    (pat.n(Op.TO_RING), lambda n: (n.src, lambda k, src: k.backend._handle_to_ring(k.ring, n.arg, src[0]))),
+    (pat.n(Op.TO_RNS), lambda n: (n.src, lambda k, src: k.backend._handle_to_rns(k.ring, src[0]))),
+    (pat.n(Op.FROM_RNS), lambda n: (n.src, lambda k, src: k.backend._handle_from_rns(k.ring, src[0]))),
+    (pat.n(Op.RESCALE), lambda n: (n.src, lambda k, src: k.backend._handle_rescale(k.ring, n.arg, src[0]))),
+    (
+        pat.n(Op.RANDOM),
+        lambda n: (n.src, lambda k, src: rand(n.arg.dist, k.ring, key=src[0].tobytes(), stream_id=n.arg.stream_id, tables=k.backend.tables.dists)),
+    ),
 ])
 
 
@@ -61,12 +59,14 @@ def _cast(val: Any, dtype: DType) -> np.ndarray:
 
 
 class PythonProgram:
-    def __init__(self, backend: PythonBackend, spec: KernelSpec):
-        self.backend, self.ring = backend, spec.ring
+    def __init__(self, backend: PythonBackend, sink: Node):
+        self.backend, self.ring = backend, sink.arg.ring
+        nodes = tuple(sink.toposort())
+        self.params = tuple(n for n in nodes if n.op is Op.PARAM)
         self.program = []
-        needed = set(spec.stores)
-        for node in reversed(spec.program):
-            if node not in needed:
+        needed = set(sink.src)
+        for node in reversed(nodes):
+            if node not in needed or node.op is Op.PARAM:
                 continue
             if (prepared := _handlers.match(node)) is None:
                 raise NotImplementedError(f"python backend: unsupported op {node.op}")
@@ -77,10 +77,10 @@ class PythonProgram:
             self.program.append((node, src, handler, release))
         self.program.reverse()
 
-    def __call__(self, bufs: list[Buffer]) -> None:
-        values: dict[Node, Any] = {}
+    def __call__(self, args: Sequence[Any]) -> None:
+        values: dict[Node, Any] = {p: np.frombuffer(args[p.arg.slot], dtype=to_np_dtype(p.dtype), count=p.arg.size) for p in self.params}
         for node, operands, handler, release in self.program:
-            value = handler(self, [values[s] for s in operands], bufs)
+            value = handler(self, [values[s] for s in operands])
             if node.op is not Op.STORE:
                 values[node] = value if node.op is Op.INDEX or node.dtype is dtypes.weakint else _cast(value, node.dtype)
             for source in release:
@@ -113,7 +113,13 @@ class PythonAllocator(Allocator):
         dest[:size] = src[:size]
 
 
+class PythonRenderer:
+    supported_dtypes = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64})
+
+
 class PythonBackend(Backend):
+    renderer = PythonRenderer()
+
     def __init__(self) -> None:
         self._allocator = PythonAllocator()
         self.tables = Tables("python")
@@ -133,7 +139,7 @@ class PythonBackend(Backend):
 
     def make_kernel(self, ast: Node) -> PythonProgram:
         if (program := self._make_kernel_cache.get(ast)) is None:
-            program = self._make_kernel_cache[ast] = PythonProgram(self, KernelSpec(codegen.lower_kernel(ast, SUPPORTED_DTYPES)))
+            program = self._make_kernel_cache[ast] = PythonProgram(self, ast)
         return program
 
     def set_default_rng(self, rng: ChaChaRng):
@@ -178,9 +184,6 @@ class PythonBackend(Backend):
             rows[batch] %= primes[batch, None]
             _ntt_backward(primes[batch], p_inv[batch], psis_inv[batch], n_inv[batch], rows[batch])
         return rows.reshape(-1)
-
-    def _handle_random(self, ring: RingSpec, arg: RandomArg, key: Buffer) -> np.ndarray:
-        return rand(arg.dist, ring, key=bytes(key.as_buffer()), stream_id=arg.stream_id, tables=self.tables.dists)
 
     def _handle_rescale(self, src_ring: RingSpec, dst_ring: RingSpec, operand: Any) -> np.ndarray:
         if dst_ring.dtype is not src_ring.dtype:

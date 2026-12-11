@@ -2,7 +2,7 @@ import bisect
 import ctypes
 import traceback
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from ren.buffer import Buffer
 from ren.context import DEBUG
 from ren.device import Device
-from ren.engine.realize import call_buffers, resolve_buffer, unwrap_view
+from ren.engine.realize import call_args, copy_buffers, resolve_buffer, run_call, unwrap_view
 from ren.ir import Node, Op
 from ren.kernel import get_output_slots
 
@@ -55,18 +55,14 @@ class _IntervalPartition:
             self.ends.insert(i + 1, end)
             self.ids.insert(i + 1, list(self.ids[i]))
 
-    def overlapping(self, start: int, end: int) -> list[list[int]]:
-        """Id-lists of every interval overlapping ``[start, end)``."""
+    def overlapping(self, start: int, end: int) -> Iterator[int]:
+        """Yield call indices from intervals overlapping ``[start, end)``."""
         # Disjoint + sorted by start => ends ascending; the first interval with
         # end > start is the leftmost that can overlap.
         i = bisect.bisect_right(self.ends, start)
-        starts = self.starts
-        n = len(starts)
-        out: list[list[int]] = []
-        while i < n and starts[i] < end:
-            out.append(self.ids[i])
+        while i < len(self.starts) and self.starts[i] < end:
+            yield from self.ids[i]
             i += 1
-        return out
 
     def clear(self, start: int, end: int) -> None:
         """Drop the ``[start, end)`` region, trimming intervals that straddle it."""
@@ -112,40 +108,30 @@ class _IntervalPartition:
                 i += 1
 
 
-def _compute_deps(calls: Sequence[Node], resolved: Sequence[Sequence[Buffer]]) -> list[list[int]]:
+def _compute_deps(calls: Sequence[Node], buffers: dict[Node, Buffer]) -> list[list[int]]:
     """Return the earlier calls each call depends on, in execution order.
 
     Track reads and writes by byte range within each base buffer. A write waits
     for overlapping reads and writes. A read waits for overlapping writes.
     """
-    writers: dict[int, _IntervalPartition] = defaultdict(_IntervalPartition)
-    readers: dict[int, _IntervalPartition] = defaultdict(_IntervalPartition)
-    deps: list[list[int]] = [[] for _ in calls]
-    for idx, (call, bufs) in enumerate(zip(calls, resolved, strict=True)):
-        writes = get_output_slots(call.src[0])
-        cur_deps: set[int] = set()
+    ranges = {src: (buf.base, buf._offset, buf._offset + buf.nbytes) for src, buf in buffers.items()}
+    writers: dict[Buffer, _IntervalPartition] = defaultdict(_IntervalPartition)
+    readers: dict[Buffer, _IntervalPartition] = defaultdict(_IntervalPartition)
+    deps: list[list[int]] = []
+    for idx, call in enumerate(calls):
+        accesses = {slot: ranges[src] for slot, src in enumerate(call.inputs)}
+        outs = get_output_slots(call.src[0])
+        written = (accesses[slot] for slot in outs)
+        cur_deps = {dep for base, start, end in accesses.values() for dep in writers[base].overlapping(start, end)}
+        cur_deps.update(dep for base, start, end in written for dep in readers[base].overlapping(start, end))
 
-        for i, buf in enumerate(bufs):
-            key = id(buf.base)
-            start = buf._offset
-            end = start + buf.nbytes
-            for ids in writers[key].overlapping(start, end):
-                cur_deps.update(ids)
-            if i in writes:
-                for ids in readers[key].overlapping(start, end):
-                    cur_deps.update(ids)
-
-        deps[idx] = sorted(cur_deps)
-
-        for i, buf in enumerate(bufs):
-            key = id(buf.base)
-            start = buf._offset
-            end = start + buf.nbytes
-            if i in writes:
-                writers[key].assign(start, end, idx)
-                readers[key].clear(start, end)
+        for slot, (base, start, end) in accesses.items():
+            if slot in outs:
+                writers[base].assign(start, end, idx)
+                readers[base].clear(start, end)
             else:
-                readers[key].add(start, end, idx)
+                readers[base].add(start, end, idx)
+        deps.append(sorted(cur_deps))
 
     return deps
 
@@ -219,21 +205,13 @@ class CUDAQueueGraphRunner:
 
         device = calls[0].device
         assert Device.is_cuda(device), f"{device!r} is not a CUDA device"
-        backend = Device[device]
-        resolved = [[buf.ensure_allocated() for buf in call_buffers(call, bindings)] for call in calls]
-        for call, bufs in zip(calls, resolved, strict=True):
-            if call.device != backend.device:
-                raise ValueError(f"call device {call.device} != backend {backend.device}")
-            body_op = call.src[0].op
-            if body_op is Op.COPY:
-                if not _is_supported_copy(bufs, backend):
-                    raise ValueError("unsupported COPY call")
-            elif body_op is not Op.SINK:
-                raise ValueError(f"unsupported op {body_op}")
+        self.backend: CUDABackend = Device[device]
+        inputs = dict.fromkeys(src for call in calls for src in call.inputs)
+        # Peer allocation can change the current context. Allocate before selecting the graph's context.
+        buffers = {src: resolve_buffer(src, bindings).ensure_allocated() for src in inputs}
 
-        self.backend: CUDABackend = backend
         self.calls = calls
-        deps = _compute_deps(calls, resolved)
+        deps = _compute_deps(calls, buffers)
         self._owned_signals: list[Signal] = []
         self._kernel_nodes: list[_KernelNodeState] = []
         self._copy_nodes: list[_CopyNodeState] = []
@@ -245,7 +223,7 @@ class CUDAQueueGraphRunner:
         self._graph_exec: Any | None = None
         self._closed: bool = False
 
-        self._try_build_graph(resolved, deps)
+        self._try_build_graph(buffers, deps)
         if self._graph_exec is None:
             self.queue_ids = [_queue_id(call) for call in calls]
             self._has_copy_ops = 1 in self.queue_ids
@@ -263,10 +241,11 @@ class CUDAQueueGraphRunner:
             return None
         return self._binding_indices.setdefault(binding, len(self._binding_indices))
 
-    def _add_kernel_nodes(self, dep_nodes: list[Any], call: Node, bufs: list[Buffer]) -> Any:
+    def _add_kernel_nodes(self, dep_nodes: list[Any], call: Node, buffers: dict[Node, Buffer]) -> Any:
+        inputs = call_args(call, buffers.__getitem__)
         prev = None
         for spec in self.backend.make_kernel(call.src[0]).specs:
-            args = spec.args(bufs)
+            args = spec.args(inputs)
             params, param_array = cuda.make_kernel_node_params(spec.func, spec.grid, spec.block, args, spec.shared_mem)
             node = cuda.graph_add_kernel_node(self._graph, dep_nodes if prev is None else [prev], params)
             dynamic_args = [
@@ -282,8 +261,7 @@ class CUDAQueueGraphRunner:
             raise ValueError("SINK call has no kernel specs")
         return prev
 
-    def _add_copy_node(self, dep_nodes: list[Any], src_copies: dict[CUDABackend, list[Any]], call: Node, bufs: list[Buffer]) -> Any:
-        dst, src = bufs[:2]
+    def _add_copy_node(self, dep_nodes: list[Any], src_copies: dict[CUDABackend, list[Any]], call: Node, dst: Buffer, src: Buffer) -> Any:
         dst_binding, src_binding = call.src[1:3]
         dst_idx, src_idx = self._binding_index(dst_binding), self._binding_index(src_binding)
 
@@ -339,7 +317,7 @@ class CUDAQueueGraphRunner:
             state.params.dstDevice = addresses[state.dst_idx]
         cuda.graph_exec_memcpy_node_set_params(self._graph_exec, state.node, state.params, ctx=state.memcpy_ctx)
 
-    def _try_build_graph(self, resolved: list[list[Buffer]], deps: list[list[int]]) -> None:
+    def _try_build_graph(self, buffers: dict[Node, Buffer], deps: list[list[int]]) -> None:
         cuda.ctx_set_current(self.backend.context)
         src_copies: dict[CUDABackend, list[Any]] = {}
         try:
@@ -349,9 +327,10 @@ class CUDAQueueGraphRunner:
             for idx, call in enumerate(self.calls):
                 dep_nodes = [unit_nodes[d] for d in deps[idx]]
                 if call.src[0].op is Op.COPY:
-                    node = self._add_copy_node(dep_nodes, src_copies, call, resolved[idx])
+                    dst, src = call.inputs
+                    node = self._add_copy_node(dep_nodes, src_copies, call, buffers[dst], buffers[src])
                 else:
-                    node = self._add_kernel_nodes(dep_nodes, call, resolved[idx])
+                    node = self._add_kernel_nodes(dep_nodes, call, buffers)
                 unit_nodes.append(node)
 
             # Allow source reuse as soon as all its copies finish.
@@ -373,8 +352,7 @@ class CUDAQueueGraphRunner:
             warnings.warn(f"CUDA graph construction failed, falling back to queue mode: {e}\n{tb}", stacklevel=2)
             self._destroy_graph()
 
-    def _dispatch_copy_queue(self, bufs: list[Buffer]) -> None:
-        dst, src = bufs[:2]
+    def _dispatch_copy_queue(self, dst: Buffer, src: Buffer) -> None:
         if not Device.is_cuda(src.device):
             self.backend.allocator._enqueue_copyin(dst._buf, src.as_buffer())
             return
@@ -401,14 +379,13 @@ class CUDAQueueGraphRunner:
 
         for idx, call in enumerate(self.calls):
             q = queues[self.queue_ids[idx]]
-            bufs = [buf.ensure_allocated() for buf in call_buffers(call, bindings)]
             for sig in self.unit_waits[idx]:
                 q.wait(sig)
 
             if call.src[0].op is Op.COPY:
-                self._dispatch_copy_queue(bufs)
+                self._dispatch_copy_queue(*copy_buffers(call, bindings))
             else:
-                self.backend.make_kernel(call.src[0])(bufs)
+                run_call(call, bindings)
 
             if (sig := self.unit_signals[idx]) is not None:
                 q.signal(sig)
@@ -482,12 +459,6 @@ class CUDAQueueGraphRunner:
             self.close()
         except Exception:
             pass
-
-
-def _is_supported_copy(bufs: list[Buffer], backend: CUDABackend) -> bool:
-    if len(bufs) < 2:
-        return False
-    return bufs[0].device == backend.device
 
 
 __all__ = ["CUDAQueueGraphRunner"]

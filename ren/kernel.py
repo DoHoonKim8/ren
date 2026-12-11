@@ -1,6 +1,5 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
-from functools import cached_property
 
 from ren.ir import Node, Op
 from ren.ring import RingSpec, Domain
@@ -21,41 +20,6 @@ def kernel_params(nodes: Iterable[Node]) -> tuple[Node, ...]:
     return tuple(sorted((node for node in nodes if node.op is Op.PARAM), key=lambda node: node.arg.slot))
 
 
-@dataclass(frozen=True)
-class KernelSpec:
-    """Lowered compute body and its buffer parameters, ordered by CALL slot."""
-
-    ast: Node
-
-    @cached_property
-    def program(self) -> tuple[Node, ...]:
-        return tuple(self.ast.toposort())
-
-    @cached_property
-    def params(self) -> tuple[Node, ...]:
-        return kernel_params(self.program)
-
-    @property
-    def stores(self) -> tuple[Node, ...]:
-        return self.ast.src
-
-    @property
-    def ring(self) -> RingSpec:
-        return self.ast.arg.ring
-
-    @property
-    def domain(self) -> Domain | None:
-        return self.ast.arg.domain
-
-    @property
-    def slots(self) -> tuple[int, ...]:
-        return tuple(n.arg.slot for n in self.params)
-
-    @property
-    def output_slots(self) -> tuple[int, ...]:
-        return get_output_slots(self.ast)
-
-
 def get_output_slots(body: Node) -> tuple[int, ...]:
     """Output buffer positions for a lowered kernel or copy."""
     if body.op is Op.COPY:
@@ -68,7 +32,6 @@ def get_output_slots(body: Node) -> tuple[int, ...]:
 
 __all__ = [
     "KernelInfo",
-    "KernelSpec",
     "kernel_params",
     "get_output_slots",
 ]

@@ -1,10 +1,16 @@
 from abc import ABC, abstractmethod
-from typing import Callable, Protocol
+from collections.abc import Callable, Sequence
+from typing import Any, Protocol
 
 from ren.allocator import Allocator
 from ren.buffer import Buffer
+from ren.dtype import DType
 from ren.ir.node import Node
 from ren.random import ChaChaRng
+
+
+class Renderer(Protocol):
+    supported_dtypes: frozenset[DType]
 
 
 class GraphRunner(Protocol):
@@ -26,6 +32,10 @@ class Backend(ABC):
 
     @property
     @abstractmethod
+    def renderer(self) -> Renderer: ...
+
+    @property
+    @abstractmethod
     def allocator(self) -> Allocator: ...
 
     @abstractmethod
@@ -41,9 +51,9 @@ class Backend(ABC):
     def set_default_rng(self, rng: ChaChaRng): ...
 
     @abstractmethod
-    def make_kernel(self, ast: Node) -> Callable[[list[Buffer]], None]:
-        """Create a callable that runs a compute SINK carrying KernelInfo on caller-provided buffers."""
+    def make_kernel(self, ast: Node) -> Callable[[Sequence[Any]], None]:
+        """Build a lowered compute SINK into a kernel that takes resolved runtime arguments."""
         ...
 
 
-__all__ = ["Backend", "GraphRunner"]
+__all__ = ["Backend", "GraphRunner", "Renderer"]

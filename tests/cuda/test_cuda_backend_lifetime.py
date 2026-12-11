@@ -59,3 +59,11 @@ def test_module_scope_jit_exits_cleanly_with_cuda_graphs():
 
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     assert "after main" in result.stdout
+
+
+@pytest.mark.requires_cuda
+def test_compile_caches_each_entry_point(cuda_device):
+    source = "__attribute__((global)) void first() {}\n__attribute__((global)) void second() {}"
+    first = cuda_device._compile(source, "first")
+    assert cuda_device._compile(source, "second") != first
+    assert cuda_device._compile(source, "first") is first

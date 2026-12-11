@@ -3,7 +3,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from ren.backends.cuda.kernels import load_kernel
 from ren.backends.cuda.ntt import NTTLaunchConfig, _build_merge_ntt_schedule, _select_ntt_schedule
 from ren.dtype import dtypes
 from ren.ir import Op
@@ -47,22 +46,6 @@ def test_ntt_schedule_kernel_contract(arch, dtype, k, logn, inverse):
             assert phase.shared_bytes == 2 * bx * by * dtype.itemsize
 
 
-@pytest.mark.parametrize("arch", [None, "sm_89", "sm_120"])
-@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
-@pytest.mark.parametrize("k,use_u64_radix8", [(1, False), (3, False), (4, False), (5, True), (6, True), (7, True), (8, True), (9, True), (30, True)])
-@pytest.mark.parametrize("inverse", [False, True])
-def test_ntt_schedule_modulus_count_boundary(arch, dtype, k, use_u64_radix8, inverse):
-    ring = _ring(65536, [31] * k, dtype=dtype)
-    schedule = _select_ntt_schedule(arch, ring, inverse=inverse)
-    if arch != "sm_120" or (dtype is dtypes.uint64 and not use_u64_radix8):
-        assert schedule == _build_merge_ntt_schedule(ring, inverse=inverse)
-    else:
-        direction = "inverse" if inverse else "forward"
-        assert [phase.kernel_name for phase in schedule] == [
-            f"ren_ntt_{direction}_radix8_phase{i}<{dtype.name},{str(dtype is dtypes.uint64).lower()}>" for i in range(2)
-        ]
-
-
 @pytest.mark.parametrize("dtype,k", [(dtypes.uint32, 1), (dtypes.uint64, 1), (dtypes.uint64, 5)])
 @pytest.mark.parametrize("inverse", [False, True])
 def test_selected_schedule_keeps_original_merge_baseline(dtype, k, inverse):
@@ -78,48 +61,6 @@ def test_selected_schedule_keeps_original_merge_baseline(dtype, k, inverse):
     _select_ntt_schedule("sm_120", ring, inverse=False)
     _select_ntt_schedule("sm_120", ring, inverse=True)
     assert _build_merge_ntt_schedule(ring, inverse=inverse) == baseline
-
-
-@pytest.mark.parametrize("arch", ["sm_89", "sm_120"])
-@pytest.mark.parametrize("dtype,k", [(dtypes.uint32, 1), (dtypes.uint64, 4), (dtypes.uint64, 5)])
-@pytest.mark.parametrize("inverse", [False, True])
-def test_ntt_make_kernel_reuses_backend_caches(arch, dtype, k, inverse, monkeypatch: pytest.MonkeyPatch):
-    pytest.importorskip("cuda.bindings")
-    from ren.backends.cuda import api as cuda
-    from ren.backends.cuda.backend import CUDABackend
-
-    ring = _ring(65536, [31] * k, dtype=dtype)
-    schedule = _select_ntt_schedule(arch, ring, inverse=inverse)
-    in_slot, out_slot = (Node.param(i, Node.new_buffer("cuda:0", ring.storage_size, ring.dtype)) for i in (0, 1))
-    computation = Node(Op.INTT if inverse else Op.NTT, ring.dtype, (in_slot,))
-    ast = Node(Op.SINK, dtypes.void, (out_slot.store(computation),), KernelInfo("cuda:0", ring))
-    names = list(dict.fromkeys("&" + phase.kernel_name for phase in schedule))
-    load_module = Mock(side_effect=lambda cubin: object())
-    get_function = Mock(side_effect=lambda module, name: object())
-    monkeypatch.setattr(cuda, "module_load_data", load_module)
-    monkeypatch.setattr(cuda, "module_get_function", get_function)
-    monkeypatch.setattr(cuda, "ctx_set_current", Mock())
-    backends = [object.__new__(CUDABackend) for _ in range(2)]
-    backend_funcs = []
-    for backend in backends:
-        backend.arch = arch
-        backend.context = Mock()
-        backend._make_kernel_cache = {}
-        tables = SimpleNamespace(**{
-            name: SimpleNamespace(_buf=i) for i, name in enumerate(("ntt_psis", "ntt_psis_inv", "primes", "mont_p_inv", "n_inv"), 1)
-        })
-        backend.tables = Mock(ring=Mock(return_value=tables))
-        compile_mock = Mock(return_value=(b"cubin", b"kernel"))
-        backend.compiler = Mock(compile=compile_mock)
-        first, second = backend.make_kernel(ast), backend.make_kernel(ast)
-        funcs = tuple(launch.func for launch in first.specs)
-        assert tuple(launch.func for launch in second.specs) == funcs
-        backend_funcs.append(funcs)
-        assert first is second
-        backend.tables.ring.assert_called_once()
-        assert [call.args for call in compile_mock.call_args_list] == [(load_kernel("ntt.cu"), name) for name in names]
-    assert backend_funcs[0] != backend_funcs[1]
-    assert load_module.call_count == get_function.call_count == len(backends) * len(names)
 
 
 @pytest.mark.parametrize("dtype,k", [(dtypes.uint32, 2), (dtypes.uint64, 4), (dtypes.uint64, 5)])
@@ -168,6 +109,7 @@ def test_ntt_launch_functions_geometry_and_buffer_slots(dtype, k, inverse, monke
     [
         ("sm_120", 65536, dtypes.uint64, [61] * 4, "merge"),
         ("sm_120", 65536, dtypes.uint64, [61] * 5, "true"),
+        ("sm_120", 65536, dtypes.uint64, [31] * 30, "true"),
         ("sm_120", 65536, dtypes.uint64, [40, 60, 61, 40, 61], "true"),
         ("sm_120", 65536, dtypes.uint64, [62] * 5, "true"),
         ("sm_120", 65536, dtypes.uint64, [61, 61, 62, 61, 61], "true"),

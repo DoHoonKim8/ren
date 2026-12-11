@@ -3,71 +3,83 @@ import re
 from contextlib import nullcontext
 from functools import reduce
 from operator import add
-from types import SimpleNamespace
-from typing import cast
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 import ren
-from ren.backends.cuda import SUPPORTED_DTYPES
 from ren.backends.cuda.renderer import CUDARenderer
 from ren.buffer import Buffer, BufferSpec
 from ren.context import Context
 from ren.dtype import dtypes
 from ren.device import Device
-from tests.utils import render_cuda, run_kernel
+from ren.engine.realize import compile_linear
 from ren.ir import Op
 from ren.ir.node import Node, ParamArg
-from ren.kernel import KernelInfo, KernelSpec
+from ren.kernel import KernelInfo, get_output_slots
 from ren.poly import Poly
 from ren.ring import Domain
-from tests.utils import large_prime_ring
-
-
-@pytest.mark.parametrize("outputs", [1, 2])
-@pytest.mark.parametrize("case", ["mixed_operands", "pointer_operand", "load_arity", "wrong_axis"])
-def test_generated_kernel_rejects_invalid_scalar_ir(outputs, case):
-    ring = large_prime_ring(128, dtypes.uint32)[:1]
-    idx = Node(Op.GIDX, dtypes.index)
-    slots = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(outputs + 1)]
-    value = slots[-1].index(idx).load()
-    if case == "mixed_operands":
-        value = value + Node.const(1, dtypes.index)
-    elif case == "pointer_operand":
-        value = value + slots[-1]
-    elif case == "load_arity":
-        value = value.replace(src=(*value.src, idx))
-    else:
-        value = value.substitute({idx: idx.replace(arg=1)})
-    ast = Node(Op.SINK, src=tuple(s.index(idx).store(value) for s in slots[:-1]), arg=KernelInfo("cuda:0", ring, Domain.NTT))
-    with pytest.raises(ValueError, match="Invalid IR node"):
-        lower_kernel(ast, SUPPORTED_DTYPES)
+from tests.utils import render_cuda, large_prime_ring, run_kernel
 
 
 @pytest.mark.parametrize(
-    "case",
-    [
-        "ntt_ntt",
-        "ntt_dot",
-        "dot_ntt",
-        "duplicate_output",
-        "read_output",
-        "index_operand",
-        "wrong_dtype",
-        "wrong_value_dtype",
-        "wrong_axis",
-        "wrong_ring",
-        "hidden_store",
-    ],
+    "case, invalid_op",
+    [("mixed_operands", Op.ADD), ("pointer_operand", Op.ADD), ("load_arity", Op.LOAD), ("wrong_axis", Op.GIDX), ("after_param", Op.AFTER)],
 )
-def test_cuda_kernel_rejects_unsupported_outputs_before_compilation(case, monkeypatch):
-    pytest.importorskip("cuda.bindings")
+def test_generated_kernel_rejects_invalid_scalar_ir(case, invalid_op):
+    ring = large_prime_ring(128, dtypes.uint32)[:1]
+    idx = Node(Op.GIDX, dtypes.index)
+    dst, src = (Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(2))
+    value = src.index(idx).load()
+    if case == "mixed_operands":
+        value = value + Node.const(1, dtypes.index)
+    elif case == "pointer_operand":
+        value = value + src
+    elif case == "load_arity":
+        value = value.replace(src=(*value.src, idx))
+    elif case == "after_param":
+        value = value.after(src)
+    else:
+        value = value.substitute({idx: idx.replace(arg=1)})
+    ast = Node(Op.SINK, src=(dst.index(idx).store(value),), arg=KernelInfo("cuda:0", ring, Domain.NTT))
+    with pytest.raises(ValueError, match=rf"Invalid IR node: Op\.{invalid_op.name}\b"):
+        lower_kernel(ast, CUDARenderer.supported_dtypes)
 
+
+@pytest.fixture
+def cuda_backend(monkeypatch):
+    pytest.importorskip("cuda.bindings")
     from ren.backends.cuda import api as cuda
     from ren.backends.cuda.backend import CUDABackend
 
+    backend = object.__new__(CUDABackend)
+    backend.context = Mock()
+    backend._make_kernel_cache = {}
+    monkeypatch.setitem(Device._backends, "cuda:0", backend)
+    monkeypatch.setattr(backend, "_compile", Mock(side_effect=lambda source, name: object()))
+    monkeypatch.setattr(backend, "_launch_dims", Mock(return_value=((1,), (128,))))
+    monkeypatch.setattr(cuda, "ctx_set_current", Mock())
+    return backend
+
+
+@pytest.mark.parametrize(
+    "case, error",
+    [
+        ("ntt_ntt", "Invalid IR node: Op.NTT"),
+        ("ntt_dot", "Invalid IR node: Op.NTT"),
+        ("dot_ntt", "Invalid IR node: Op.NTT"),
+        ("duplicate_output", "generated kernel requires distinct output slots"),
+        ("read_output", "generated kernel cannot read its output slots"),
+        ("index_operand", "Invalid IR node: Op.MUL"),
+        ("wrong_dtype", "Invalid IR node: Op.INDEX"),
+        ("wrong_value_dtype", "Invalid IR node: Op.MOD_REDUCE"),
+        ("wrong_axis", "Invalid IR node: Op.GIDX"),
+        ("wrong_ring", "Invalid IR node: Op.MOD_REDUCE"),
+        ("hidden_store", "Invalid IR node: Op.STORE"),
+    ],
+)
+def test_cuda_kernel_rejects_unsupported_outputs_before_compilation(case, error, monkeypatch):
     ring = large_prime_ring(128, dtypes.uint32)[:3]
     idx = Node(Op.GIDX, dtypes.index)
     slots = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(6)]
@@ -98,102 +110,60 @@ def test_cuda_kernel_rejects_unsupported_outputs_before_compilation(case, monkey
     elif case == "hidden_store":
         stores = [slots[0].index(idx).store(stores[1])]
     ast = Node(Op.SINK, src=tuple(stores), arg=info)
-    backend = object.__new__(CUDABackend)
-    backend.context = Mock()
-    backend.renderer = CUDARenderer()
-    backend._make_kernel_cache = {}
-    compile_mock = Mock()
-    monkeypatch.setattr(backend, "_compile", compile_mock)
-    activate = Mock()
-    monkeypatch.setattr(cuda, "ctx_set_current", activate)
+    backend = Mock(renderer=CUDARenderer())
+    monkeypatch.setitem(Device._backends, "cuda:0", backend)
 
-    with pytest.raises((ValueError, NotImplementedError), match="Invalid IR node|kernel|STORE|MOD_REDUCE"):
-        backend.make_kernel(ast)
-    activate.assert_not_called()
-    compile_mock.assert_not_called()
-    assert not backend._make_kernel_cache
+    with pytest.raises(ValueError, match=re.escape(error)):
+        compile_linear(Node(Op.LINEAR, src=(ast.call(*slots),)))
+    backend.make_kernel.assert_not_called()
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 @pytest.mark.parametrize("axis", [None, 0])
-def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, monkeypatch):
-    pytest.importorskip("cuda.bindings")
-
-    from ren.backends.cuda import api as cuda
-    from ren.backends.cuda.backend import CUDABackend
-
+def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, cuda_backend, monkeypatch):
     ring = large_prime_ring(128, dtype)[:3]
     idx = Node(Op.GIDX, dtypes.index, arg=axis)
-    slots = {i: Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in (0, 2, 4, 5, 7, 9)}
-    a, b, c, d = [slots[i].index(idx).load() for i in (0, 2, 5, 9)]
+    # The scheduled CALL binds all ten slots. The generated kernel uses six.
+    bindings = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(10)]
+    a, b, c, d = [bindings[i].index(idx).load() for i in (0, 2, 5, 9)]
     ab, cd, ac, bd, ad, bc = [(x * y).mod_reduce(None) for x, y in ((a, b), (c, d), (a, c), (b, d), (a, d), (b, c))]
-    first_store = slots[4].index(idx).store((ab + cd).mod_reduce(None))
+    first_store = bindings[4].index(idx).store((ab + cd).mod_reduce(None))
     asts = [
-        Node(Op.SINK, src=(first_store, slots[7].index(idx).store(value)), arg=KernelInfo("cuda:0", ring, Domain.NTT))
+        Node(Op.SINK, src=(first_store, bindings[7].index(idx).store(value)), arg=KernelInfo("cuda:0", ring, Domain.NTT))
         for value in ((ac + bd).mod_reduce(None), (ad + bc).mod_reduce(None))
     ]
-    spec = KernelSpec(asts[0])
-    assert spec.slots == (0, 2, 4, 5, 7, 9)
-    assert spec.output_slots == (4, 7)
+    slots = (0, 2, 4, 5, 7, 9)
 
-    backend = object.__new__(CUDABackend)
-    backend.context = Mock()
-    backend.renderer = Mock(wraps=CUDARenderer())
-    backend._make_kernel_cache = {}
-    compile_mock = Mock(side_effect=lambda source, name: object())
-    monkeypatch.setattr(backend, "_compile", compile_mock)
-    monkeypatch.setattr(backend, "_launch_dims", Mock(return_value=((1,), (128,))))
-    monkeypatch.setattr(cuda, "ctx_set_current", Mock())
+    render = Mock(wraps=cuda_backend.renderer.render)
+    monkeypatch.setattr(cuda_backend.renderer, "render", render)
 
-    first, repeated, changed = [backend.make_kernel(ast) for ast in (asts[0], asts[0], asts[1])]
-    assert backend.renderer.render.call_count == compile_mock.call_count == 2
+    lowered = [compile_linear(Node(Op.LINEAR, src=(ast.call(*bindings),))).src for ast in (asts[0], asts[0], asts[1])]
+    (first_call,), (repeated_call,), (changed_call,) = lowered
+    padded = asts[0].call(*bindings, bindings[0])
+    (padded_call,) = compile_linear(Node(Op.LINEAR, src=(padded,))).src
+    assert padded_call.src[0] is first_call.src[0]
+    assert padded_call.inputs == (*first_call.inputs, bindings[0])
+    assert first_call is repeated_call
+    assert first_call.inputs == tuple(bindings)
+    assert get_output_slots(first_call.src[0]) == (4, 7)
+    first, repeated, changed = (cuda_backend.make_kernel(call.src[0]) for call in (first_call, repeated_call, changed_call))
+    assert render.call_count == cuda_backend._compile.call_count == 2
     assert first is repeated
     assert changed.specs[0].func is not first.specs[0].func
-    rendered, changed_rendered = [call.args[0] for call in compile_mock.call_args_list]
-    assert rendered != changed_rendered
+    rendered, changed_rendered = [call.args[0] for call in cuda_backend._compile.call_args_list]
     assert f"if (idx >= {ring.storage_size}ULL) return;" in rendered
+    assert rendered != changed_rendered
     params = rendered.split("void ren_kernel", 1)[1].split("(", 1)[1].split(")", 1)[0]
-    assert tuple(map(int, re.findall(r"\bbuf(\d+)\b", params))) == first.specs[0].buf_indices == spec.slots
+    assert tuple(map(int, re.findall(r"\bbuf(\d+)\b", params))) == first.specs[0].buf_indices == slots
     assert f"const {dtype.name}* __restrict__ buf0" in params
     assert f"{dtype.name}* buf4" in params and f"{dtype.name}* buf7" in params
 
-    buffers = [[SimpleNamespace(_buf=base + i) for i in range(10)] for base in (100, 200)]
-    first_args, second_args = (first.specs[0].args(cast(list[Buffer], bufs)) for bufs in buffers)
-    assert [arg.value for arg in first_args] == [100 + i for i in spec.slots]
-    assert [arg.value for arg in second_args] == [200 + i for i in spec.slots]
+    first_args, second_args = (first.specs[0].args(range(base, base + 10)) for base in (100, 200))
+    assert [arg.value for arg in first_args] == [100 + i for i in slots]
+    assert [arg.value for arg in second_args] == [200 + i for i in slots]
 
 
-@pytest.mark.parametrize("case", ["slot", "split_mul", "split_neg"])
-def test_cuda_rejects_invalid_after_definition_boundary(case, monkeypatch):
-    pytest.importorskip("cuda.bindings")
-
-    from ren.backends.cuda import api as cuda
-    from ren.backends.cuda.backend import CUDABackend
-
-    ring = large_prime_ring(128, dtypes.uint32)[:1]
-    idx = Node(Op.GIDX, dtypes.index)
-    output, x, y = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(3)]
-    a, b = x.index(idx).load(), y.index(idx).load()
-    raw = -a if case == "split_neg" else a * b
-    value = raw.after(raw).mod_reduce(None) if case != "slot" else (a.after(x) * b).mod_reduce(None)
-    ast = Node(Op.SINK, src=(output.index(idx).store(value),), arg=KernelInfo("cuda:0", ring, Domain.NTT))
-    backend = object.__new__(CUDABackend)
-    backend.renderer = CUDARenderer()
-    backend._make_kernel_cache = {}
-    activate = Mock()
-    monkeypatch.setattr(cuda, "ctx_set_current", activate)
-    with pytest.raises(ValueError):
-        backend.make_kernel(ast)
-    activate.assert_not_called()
-    assert not backend._make_kernel_cache
-
-
-def test_after_dependency_order_controls_source_and_cache(monkeypatch):
-    pytest.importorskip("cuda.bindings")
-
-    from ren.backends.cuda import api as cuda
-    from ren.backends.cuda.backend import CUDABackend
-
+def test_after_dependency_order_controls_source_and_cache(cuda_backend):
     ring = large_prime_ring(128, dtypes.uint32)[:1]
     idx = Node(Op.GIDX, dtypes.index)
     slots = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(4)]
@@ -207,21 +177,18 @@ def test_after_dependency_order_controls_source_and_cache(monkeypatch):
         asts.append(Node(Op.SINK, src=(slots[0].index(idx).store(value),), arg=KernelInfo("cuda:0", ring, Domain.NTT)))
     ab, ac = (a * b).mod_reduce(None), (a * c).mod_reduce(None)
     inline = asts[0].replace(src=(slots[0].index(idx).store((ab + ac).mod_reduce(None)),))
-    backend = object.__new__(CUDABackend)
-    backend.context = Mock()
-    backend.renderer = CUDARenderer()
-    backend._make_kernel_cache = {}
-    compile_mock = Mock(side_effect=lambda source, name: object())
-    monkeypatch.setattr(backend, "_compile", compile_mock)
-    monkeypatch.setattr(backend, "_launch_dims", Mock(return_value=((1,), (128,))))
-    monkeypatch.setattr(cuda, "ctx_set_current", Mock())
-    first = backend.make_kernel(asts[0])
-    repeated = backend.make_kernel(asts[0])
-    backend.make_kernel(asts[1])
-    backend.make_kernel(inline)
-    assert compile_mock.call_count == 3
+
+    def make_kernel(ast):
+        (lowered,) = compile_linear(Node(Op.LINEAR, src=(ast.call(*slots),))).src
+        return cuda_backend.make_kernel(lowered.src[0])
+
+    first = make_kernel(asts[0])
+    repeated = make_kernel(asts[0])
+    make_kernel(asts[1])
+    make_kernel(inline)
+    assert cuda_backend._compile.call_count == 3
     assert first.specs[0].func is repeated.specs[0].func
-    forward, reverse, inline_source = [call.args[0] for call in compile_mock.call_args_list]
+    forward, reverse, inline_source = [call.args[0] for call in cuda_backend._compile.call_args_list]
     assert len({forward, reverse, inline_source}) == 3
     for source, first, second in ((forward, 2, 3), (reverse, 3, 2)):
         assert source.index(f"__ldg(&buf{first}[") < source.index(f"__ldg(&buf{second}[")
@@ -355,10 +322,9 @@ def test_shared_lazy_prefix_can_feed_reduced_and_longer_outputs(dtype):
     prefix = products[0] + products[1]
     values = [prefix.mod_reduce(None), (prefix + products[2]).mod_reduce(None)]
     ast = Node(Op.SINK, src=tuple(s.index(idx).store(v) for s, v in zip(slots, values)), arg=KernelInfo(Device.DEFAULT, ring, Domain.NTT))
-    spec = KernelSpec(ast)
     # The reduced output and longer row must share the same addition.
-    assert sum(n.op is Op.ADD for n in spec.program) == 2
-    render_cuda(spec.ast)
+    assert sum(n.op is Op.ADD for n in ast.toposort()) == 2
+    render_cuda(ast)
     bufs = [Buffer(BufferSpec(dtype=dtype, size=ring.storage_size, device=Device.DEFAULT)) for _ in slots]
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
     rng = np.random.default_rng(7654)

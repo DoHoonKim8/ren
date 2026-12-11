@@ -295,9 +295,9 @@ def test_realize_releases_inputs_after_last_use(monkeypatch):
     live_inputs = []
     execute = PythonProgram.__call__
 
-    def observe(program, bufs):
+    def observe(program, args):
         live_inputs.append(sum(ref() is not None for ref in refs))
-        return execute(program, bufs)
+        return execute(program, args)
 
     monkeypatch.setattr(PythonProgram, "__call__", observe)
     realize(*outputs)

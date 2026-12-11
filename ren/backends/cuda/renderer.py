@@ -1,3 +1,4 @@
+from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
 from ren.ir import Op
 from ren.ir.node import Node
@@ -8,6 +9,7 @@ _THREAD_IDX_1D = "blockIdx.x * blockDim.x + threadIdx.x"
 
 
 class CUDARenderer(CStyleRenderer):
+    supported_dtypes = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64, dtypes.uint128})
     _rules = (
         rules([
             (pat.ptr.load(), lambda ptr, values: f"__ldg(&{values[ptr]})"),

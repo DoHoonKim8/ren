@@ -12,26 +12,22 @@ pytest.importorskip("cuda.bindings")
 
 from ren.allocator import BufferSpec
 import ren
-from ren.backends.cuda import SUPPORTED_DTYPES
 from ren.backends.cuda import api as cuda_api
 from ren.backends.cuda import graph as cuda_graph
 from ren.backends.cuda.backend import CUDABackend, CUDAKernelSpec, CUDAKernelProgram
 from ren.backends.cuda.queue import Signal
 from ren.device import Device
 from ren.backends.cuda.graph import CUDAQueueGraphRunner, _compute_deps
-from ren.backends.cuda.renderer import CUDARenderer
 from ren.buffer import Buffer
 from ren.context import Context
 from ren.dtype import dtypes
-from ren.engine.realize import call_buffers
-from ren.engine.codegen import lower_kernel
 from ren.ir import Op
 from ren.kernel import KernelInfo
 from ren.ir.node import Node, ParamArg
 from ren.poly import Poly
 from ren.ring import Domain
 
-from tests.utils import _ring
+from tests.utils import _ring, render_cuda
 
 
 def _buf(size: int, *, offset: int = 0, base: Buffer | None = None) -> Buffer:
@@ -46,7 +42,7 @@ def _call(op: Op, bufs: list[Buffer], writes: tuple[int, ...] = (0,)) -> Node:
 
 
 def _deps(calls: Sequence[Node]) -> list[list[int]]:
-    return _compute_deps(calls, [call_buffers(call) for call in calls])
+    return _compute_deps(calls, {src: src.buffer for call in calls for src in call.inputs})
 
 
 def test_compute_deps_tracks_every_output():
@@ -113,12 +109,9 @@ def test_generated_kernel_name_is_stable():
     root = Node(Op.MOD_REDUCE, ring.dtype, src=(load,))
     store = out_slot.index(gidx).store(root)
 
-    renderer = CUDARenderer()
-
     def render(domain: Domain):
         body = Node(Op.SINK, src=(store,), arg=KernelInfo("cuda:0", ring, domain))
-        spec = lower_kernel(body, SUPPORTED_DTYPES)
-        return renderer.render(tuple(spec.toposort()))
+        return render_cuda(body)
 
     a, b = render(Domain.COEFF), render(Domain.NTT)
     assert a == b
@@ -202,6 +195,26 @@ def test_jit_collection_preserves_active_cuda_context():
         signal.synchronize()
     finally:
         signal.close()
+
+
+@pytest.mark.requires_multi_gpu
+def test_graph_replays_peer_and_host_copies_with_unallocated_peer_source():
+    peer = Node.from_buffer(Buffer(BufferSpec(dtypes.uint8, 4, "cuda:0", nolru=True)))
+    host = Buffer(BufferSpec(dtypes.uint8, 4, "python"))
+    host_param = Node.param(0, Node.from_buffer(host))
+    outputs = [Buffer(BufferSpec(dtypes.uint8, 4, "cuda:1")).ensure_allocated() for _ in range(2)]
+    calls = tuple(
+        Node.param(1, src).copy_to_device(dst.device).call(Node.from_buffer(dst), src) for dst, src in zip(outputs, (peer, host_param), strict=True)
+    )
+    runner = CUDAQueueGraphRunner(Node(Op.LINEAR, src=calls), [host])
+    try:
+        assert runner._graph_exec is not None
+        peer.buffer.copyin(memoryview(b"peer"))
+        host.copyin(memoryview(b"host"))
+        runner([host])
+        assert [bytes(dst.as_buffer()) for dst in outputs] == [b"peer", b"host"]
+    finally:
+        runner.close()
 
 
 @pytest.mark.requires_multi_gpu

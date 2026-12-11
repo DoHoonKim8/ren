@@ -1,4 +1,4 @@
-"""Structural rules for compute kernels and type rules for scalar expressions."""
+"""Structural rules for scheduled calls and compute kernels, and type rules for scalar expressions."""
 
 from collections.abc import Iterable, Sequence
 
@@ -14,6 +14,12 @@ def validate(nodes: Iterable[Node], ruleset: RuleSet) -> None:
     for node in nodes:
         if ruleset.match(node) is not True:
             raise ValueError(f"Invalid IR node: {node.op} ({node.dtype.name})")
+
+
+scheduled_call = rules([
+    (pat(Op.CALL, (pat(Op.COPY, (pat(), pat.dev(Op.DEVICE))), pat.dst, pat())), lambda dev, dst: dst.device == dev.arg),
+    (pat.c(Op.CALL), lambda c: bool(c.src) and c.src[0].op is Op.SINK and isinstance(c.src[0].arg, KernelInfo)),
+])
 
 
 _indexed_output = pat(Op.PARAM).index(pat(dtype=dtypes.index))

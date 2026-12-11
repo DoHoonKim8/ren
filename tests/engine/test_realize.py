@@ -6,9 +6,10 @@ import weakref
 import numpy as np
 import pytest
 
-from ren.backends.python import PythonBackend
+from ren.backends.python import PythonBackend, PythonRenderer
 from ren.buffer import Buffer, BufferSpec
 from ren.dtype import DType, dtypes, to_np_dtype
+from ren.engine.codegen import lower_kernel
 from ren.engine.realize import resolve_buffer
 from ren.ir import Node, Op
 from ren.kernel import KernelInfo
@@ -27,7 +28,7 @@ def test_python_kernel_releases_input_storage(readonly):
     idx = Node(Op.GIDX, dtypes.index)
     value = operand.index(idx).load()
     body = Node.sink(target.index(idx).store(value + value)).replace(arg=KernelInfo("python", ring))
-    kernel = PythonBackend().make_kernel(body)
+    kernel = PythonBackend().make_kernel(lower_kernel(body, PythonRenderer.supported_dtypes))
 
     def execute():
         data = np.arange(ring.n, dtype=to_np_dtype(ring.dtype))
@@ -35,9 +36,9 @@ def test_python_kernel_releases_input_storage(readonly):
         output = Buffer(spec).allocate(opaque=bytes(source.nbytes) if readonly else None)
         if readonly:
             with pytest.raises(ValueError, match="read-only"):
-                kernel([output, source])
+                kernel([output._buf, source._buf])
         else:
-            kernel([output, source])
+            kernel([output._buf, source._buf])
         return weakref.ref(data), output
 
     source_ref, output = execute()
@@ -55,13 +56,13 @@ def test_python_kernel_bounds_temporary_memory():
     for _ in range(32):
         value = value + value
     body = Node.sink(target.index(idx).store(value)).replace(arg=KernelInfo("python", ring))
-    kernel = PythonBackend().make_kernel(body)
+    kernel = PythonBackend().make_kernel(lower_kernel(body, PythonRenderer.supported_dtypes))
     source = Buffer(spec).allocate(opaque=np.arange(ring.n, dtype=to_np_dtype(ring.dtype)))
     output = Buffer(spec).allocate()
 
     tracemalloc.start()
     try:
-        kernel([output, source])
+        kernel([output._buf, source._buf])
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -83,13 +84,13 @@ def test_python_kernel_preserves_modular_and_word_arithmetic(dtype):
     encoded = Node(Op.MOD_REDUCE, dtype, src=(Node.const(constant),))
     value = product + product.mod_reduce(None) + encoded
     body = Node.sink(target.index(idx).store(value)).replace(arg=KernelInfo("python", ring))
-    kernel = PythonBackend().make_kernel(body)
+    kernel = PythonBackend().make_kernel(lower_kernel(body, PythonRenderer.supported_dtypes))
     left_values = [a for q in ring.moduli for a in (q - 1, 0, 1, q - 2)]
     right_values = [b for q in ring.moduli for b in (q - 2, q - 1, 3, q - 1)]
     inputs = [Buffer(spec).allocate(opaque=np.asarray(values, dtype=to_np_dtype(dtype))) for values in (left_values, right_values)]
     output = Buffer(spec).allocate()
 
-    kernel([output, *inputs])
+    kernel([buf._buf for buf in (output, *inputs)])
 
     radix = 1 << (dtype.itemsize * 8)
     expected = []

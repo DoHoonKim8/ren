@@ -1,11 +1,13 @@
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from ren.buffer import Buffer
 from ren.device import Device
-from ren.ir import Op
+from ren.engine.codegen import lower_kernel
+from ren.engine.memory import plan_memory
+from ren.ir import Op, spec
 from ren.ir.node import Node
-from ren.kernel import KernelInfo
 from ren.prof import trace
 
 
@@ -53,6 +55,16 @@ def call_buffers(call: Node, bindings: Sequence[Buffer] = ()) -> list[Buffer]:
     return [src.buffer if src.op is Op.BUFFER else resolve_buffer(src, bindings) for src in call.inputs]
 
 
+def call_args(call: Node, get_buffer: Callable[[Node], Buffer]) -> list[Any]:
+    """Resolve the operands passed to a compute kernel."""
+    return [get_buffer(src).ensure_allocated()._buf for src in call.inputs]
+
+
+def copy_buffers(call: Node, bindings: Sequence[Buffer]) -> tuple[Buffer, Buffer]:
+    dst, src = call_buffers(call, bindings)
+    return dst.ensure_allocated(), src.ensure_allocated()
+
+
 def call_op(call: Node) -> Op:
     """Return the operation computed by a CALL body."""
     body = call.src[0]
@@ -66,15 +78,29 @@ capturing: dict[object, list[Node]] = {}
 
 
 def compile_linear(linear: Node) -> Node:
-    """Compile a scheduled LINEAR before executing its calls."""
+    """Record scheduled calls for JIT replay, bind storage, and compile their kernels."""
     assert linear.op is Op.LINEAR
+    if not linear.src:
+        return linear
+    for calls in capturing.values():
+        calls.extend(linear.src)
+    return compile_programs(linear.substitute(plan_memory(linear)))
+
+
+def compile_programs(linear: Node) -> Node:
+    """Lower compute calls and build their kernels after storage has been bound."""
+    spec.validate(linear.src, spec.scheduled_call)
+    calls = []
     for call in linear.src:
         body = call.src[0]
-        if body.op is not Op.COPY:
-            assert body.op is Op.SINK and isinstance(body.arg, KernelInfo)
+        if body.op is Op.SINK:
+            backend = Device[body.arg.device]
             with trace(f"make_kernel:kernel_{call_op(call).name.lower()}", device=body.arg.device):
-                Device[body.arg.device].make_kernel(body)
-    return linear
+                body = lower_kernel(body, backend.renderer.supported_dtypes)
+                backend.make_kernel(body)
+            call = body.call(*call.inputs)
+        calls.append(call)
+    return linear.replace(src=tuple(calls))
 
 
 def _copy(dst: Buffer, src: Buffer) -> None:
@@ -91,12 +117,12 @@ def _copy(dst: Buffer, src: Buffer) -> None:
 
 def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:
     """Run a compiled CALL with its buffer arguments resolved against the current bindings."""
-    bufs = [buf.ensure_allocated() for buf in call_buffers(call, bindings)]
     body = call.src[0]
     if body.op is Op.COPY:
-        _copy(*bufs)
+        _copy(*copy_buffers(call, bindings))
     else:
-        Device[call.device].make_kernel(body)(bufs)
+        kernel = Device[call.device].make_kernel(body)
+        kernel(call_args(call, lambda src: resolve_buffer(src, bindings)))
 
 
 def run_linear(linear: Node, bindings: Sequence[Buffer] = ()) -> None:

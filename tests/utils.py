@@ -134,11 +134,10 @@ def run_kernel(ast: Node, bufs: Sequence[Buffer]) -> None:
 
 def render_cuda(body: Node) -> str:
     """Return the generated CUDA source for a scheduled kernel."""
-    from ren.backends.cuda import SUPPORTED_DTYPES
     from ren.backends.cuda.renderer import CUDARenderer
     from ren.engine.codegen import lower_kernel
 
-    return CUDARenderer().render(tuple(lower_kernel(body, SUPPORTED_DTYPES).toposort()))
+    return CUDARenderer().render(tuple(lower_kernel(body, CUDARenderer.supported_dtypes).toposort()))
 
 
 def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dtype: DType) -> list[int]:

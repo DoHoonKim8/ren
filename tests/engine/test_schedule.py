@@ -4,7 +4,7 @@ import operator
 import pytest
 
 from ren import function, jit, realize
-from ren.backends.python import SUPPORTED_DTYPES
+from ren.backends.python import PythonRenderer
 from ren.buffer import Buffer, BufferSpec
 from ren.dtype import dtypes
 from ren.engine.realize import call_buffers, call_op, compile_linear, run_call, run_linear
@@ -13,7 +13,7 @@ from ren.ir import Op, spec
 from ren.ir.node import Node, ParamArg, RandomArg, ToRingArg, ToRnsArg
 from ren.polydist import Ternary
 from ren.ring import Domain, RingSpec
-from ren.kernel import KernelInfo, KernelSpec, get_output_slots
+from ren.kernel import KernelInfo, get_output_slots
 from ren.engine.schedule import schedule
 from ren.engine.pattern import rewrite, trace_rewrites
 from ren.engine.rules import analyze_ring_lowering, indexify, lower_ring
@@ -33,7 +33,7 @@ def test_lower_wide_rejects_unsupported_ops(build, message):
     out = Node(Op.PARAM, dtypes.uint64, arg=ParamArg(0, 4, "python")).index(Node(Op.GIDX, dtypes.index))
     info = KernelInfo("python", large_prime_ring(4)[:1], Domain.NTT)
     with pytest.raises(NotImplementedError, match=message):
-        lower_kernel(Node.sink(out.store(build(a).cast(dtypes.uint64))).replace(arg=info), SUPPORTED_DTYPES)
+        lower_kernel(Node.sink(out.store(build(a).cast(dtypes.uint64))).replace(arg=info), PythonRenderer.supported_dtypes)
 
 
 def test_mul_inserts_rns_ntt_pipeline_python():
@@ -849,7 +849,7 @@ def test_kernel_rejects_invalid_store_structure(specialized, case):
     }
     ast = Node(Op.SINK, src=stores[case], arg=KernelInfo("python", ring, Domain.NTT))
     with pytest.raises(ValueError, match="Invalid IR node"):
-        lower_kernel(ast, SUPPORTED_DTYPES)
+        lower_kernel(ast, PythonRenderer.supported_dtypes)
 
 
 @pytest.mark.parametrize(
@@ -874,7 +874,7 @@ def test_kernel_rejects_invalid_specialized_operation(build):
     output = Node(Op.PARAM, value.dtype, arg=ParamArg(0, ring.storage_size, "python"))
     ast = Node.sink(output.store(value)).replace(arg=KernelInfo("python", ring, Domain.NTT))
     with pytest.raises(ValueError, match="Invalid IR node"):
-        lower_kernel(ast, SUPPORTED_DTYPES)
+        lower_kernel(ast, PythonRenderer.supported_dtypes)
 
 
 def test_generated_spec_rejects_sink_as_index():
@@ -883,9 +883,8 @@ def test_generated_spec_rejects_sink_as_index():
     idx = Node(Op.GIDX, dtypes.index)
     invalid_index = Node(Op.SINK, dtypes.index, src=(idx,))
     ast = Node.sink(output.index(invalid_index).store(source.index(idx).load())).replace(arg=KernelInfo("python", ring, Domain.NTT))
-    kernel = KernelSpec(ast)
     with pytest.raises(ValueError, match="Invalid IR node"):
-        spec.validate(kernel.program, spec.modular)
+        spec.validate(ast.toposort(), spec.modular)
 
 
 def test_generated_kernel_requires_indexed_store():
@@ -894,7 +893,7 @@ def test_generated_kernel_requires_indexed_store():
     value = source.index(Node(Op.GIDX, dtypes.index)).load()
     ast = Node.sink(output.store(value)).replace(arg=KernelInfo("python", ring, Domain.NTT))
     with pytest.raises(ValueError, match="Invalid IR node: Op.STORE"):
-        lower_kernel(ast, SUPPORTED_DTYPES)
+        lower_kernel(ast, PythonRenderer.supported_dtypes)
 
 
 def test_kernel_rejects_conflicting_parameter_definitions():
@@ -904,7 +903,18 @@ def test_kernel_rejects_conflicting_parameter_definitions():
     inputs = [Node(Op.PARAM, ring.dtype, arg=ParamArg(1, size, "python")).index(idx).load() for size in (ring.storage_size, ring.storage_size * 2)]
     ast = Node(Op.SINK, src=(output.index(idx).store(inputs[0] + inputs[1]),), arg=KernelInfo("python", ring, Domain.NTT))
     with pytest.raises(ValueError, match="one PARAM definition per slot"):
-        lower_kernel(ast, SUPPORTED_DTYPES)
+        lower_kernel(ast, PythonRenderer.supported_dtypes)
+
+
+@pytest.mark.parametrize(
+    "devices", [("python",), ("python", "python", "python"), ("cuda:0", "python")], ids=["missing-src", "extra-src", "wrong-dst"]
+)
+def test_compilation_rejects_invalid_copy_operands(devices):
+    src = Node.new_buffer("python", 1, dtypes.uint8)
+    body = Node.param(1, src).copy_to_device("python")
+    call = body.call(*(Node.new_buffer(device, 1, dtypes.uint8) for device in devices))
+    with pytest.raises(ValueError):
+        compile_linear(Node(Op.LINEAR, src=(call,)))
 
 
 @pytest.mark.parametrize("device", ["python", pytest.param("cuda:0", marks=pytest.mark.requires_cuda)])
@@ -951,6 +961,7 @@ def test_kernel_is_lowered_and_compiled_once(monkeypatch):
     linear, _ = schedule(Node.sink((source + 1).node))
 
     monkeypatch.setitem(Device._backends, "python", python.PythonBackend())
+    codegen.lower_kernel.cache_clear()
     with (
         patch.object(codegen.rules, "lower_modular", wraps=codegen.rules.lower_modular) as lower,
         patch.object(python, "PythonProgram", wraps=python.PythonProgram) as build,

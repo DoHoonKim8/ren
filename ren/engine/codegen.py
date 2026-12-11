@@ -1,9 +1,12 @@
+from functools import cache
+
 from ren.dtype import DType, dtypes
 from ren.engine import rules
 from ren.engine.pattern import rewrite
 from ren.ir import Node, Op, spec
 
 
+@cache
 def lower_kernel(kernel: Node, supported: frozenset[DType]) -> Node:
     """Validate a scheduled kernel and lower its arithmetic for the target."""
     nodes = tuple(kernel.toposort())
