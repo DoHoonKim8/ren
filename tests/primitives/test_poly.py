@@ -885,7 +885,7 @@ FROM_RNS_DEVICES = ["python", pytest.param("cuda:0", marks=pytest.mark.requires_
 
 
 def test_poly_coefficients_schedule_from_rns():
-    """Reading coefficients of a computed poly schedules an Op.FROM_RNS kernel.
+    """Reading coefficients of a computed poly schedules the FROM_RNS reconstruction kernel.
 
     A computed source (here a sum) drives the real reconstruction; the scheduler
     materializes the RNS input internally (conversion sources are bufferized).
@@ -896,15 +896,16 @@ def test_poly_coefficients_schedule_from_rns():
     frn = (p + p).node.from_rns()
     linear, _ = schedule(Node.sink(frn))
 
-    assert any(call_op(call) is Op.FROM_RNS for call in linear.src)
+    # The reconstruction runs once per coefficient and loops over the primes.
+    kernels = [call.src[0] for call in linear.src]
+    assert any(k.op is Op.SINK and k.arg.ring.storage_size == ring.n and any(n.op is Op.RANGE for n in k.toposort()) for k in kernels)
 
 
 @pytest.mark.parametrize("device", FROM_RNS_DEVICES)
 def test_from_rns_materializes_raw_signed_limbs(device):
     """FROM_RNS on `device` produces little-endian signed two's-complement uint32 limbs.
 
-    Exercises the per-device kernel (the python handler and the CUDA
-    ren_from_rns_limbs kernel) over a computed poly in a single realize, then
+    Exercises the generated kernel of each device over a computed poly in a single realize, then
     decodes the limbs back to the balanced [-Q/2, Q/2) representative -- the
     same signed encoding TO_RNS consumes.
     """
