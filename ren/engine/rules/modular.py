@@ -1,11 +1,19 @@
 """Lower coefficient arithmetic to typed scalar operations and indexed constants."""
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
-from ren.dtype import dtypes
+from ren.dtype import DType, dtypes
 from ren.engine.pattern import pat, rules
 from ren.ir import Node, Op
 from ren.montgomery import context
+
+
+def limb_constant(values: Iterable[int], dtype: DType, limb: Node) -> Node:
+    """Load fixed per-prime constants, broadcasting a single value when possible."""
+    entries = tuple(values)
+    if len(set(entries)) == 1:
+        return Node.const(entries[0], dtype)
+    return Node(Op.CONST_ARRAY, dtype, arg=entries).index(limb).load()
 
 
 def mod_add(a: Node, b: Node, p: Node) -> Node:
@@ -36,9 +44,7 @@ def lower_modular(nodes: Sequence[Node]) -> Node:
     idx = Node(Op.GIDX, dtypes.index) >> (ring.n.bit_length() - 1)
 
     def table(values: tuple[int, ...]) -> Node:
-        if len(set(values)) == 1:
-            return Node.const(values[0], ring.dtype)
-        return Node(Op.CONST_ARRAY, ring.dtype, arg=values).index(idx).load()
+        return limb_constant(values, ring.dtype, idx)
 
     p = table(ring.moduli)
     contexts = tuple(context(ring.dtype, q) for q in ring.moduli)
