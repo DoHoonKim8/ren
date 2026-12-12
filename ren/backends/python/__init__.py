@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from ren.ir.node import from_rns_limb_count, python_alu
+from ren.ir.node import python_alu
 import ren.montgomery as mont
 from ren.allocator import Allocator
 from ren.backend import Backend
@@ -48,7 +48,6 @@ _handlers = rules([
     (pat.n(Op.INTT), lambda n: (n.src, lambda k, src: k.backend._handle_intt(k.ring, src[0]))),
     (pat.n(Op.TO_RING), lambda n: (n.src, lambda k, src: k.backend._handle_to_ring(k.ring, n.arg, src[0]))),
     (pat.n(Op.TO_RNS), lambda n: (n.src, lambda k, src: k.backend._handle_to_rns(k.ring, src[0]))),
-    (pat.n(Op.FROM_RNS), lambda n: (n.src, lambda k, src: k.backend._handle_from_rns(k.ring, src[0]))),
     (pat.n(Op.RESCALE), lambda n: (n.src, lambda k, src: k.backend._handle_rescale(k.ring, n.arg, src[0]))),
     (
         pat.n(Op.RANDOM),
@@ -411,22 +410,6 @@ class PythonBackend(Backend):
         for p_idx, modulus in enumerate(ring.moduli):
             rows[p_idx] = mont.context(ring.dtype, modulus).encode(coeffs)
         return rows.reshape(-1)
-
-    def _handle_from_rns(self, ring: RingSpec, operand: Any) -> np.ndarray:
-        """Inverse of TO_RNS: RNS Montgomery limbs -> raw signed two's-complement uint32 limbs.
-
-        Output is the balanced [-Q/2, Q/2) representative, packed little-endian -- the same
-        signed-limb encoding TO_RNS consumes, so the two ops are exact structural inverses.
-        """
-        limbs_mont = np.asarray(operand).reshape(len(ring.moduli), ring.n)
-        coeffs = self._reconstruct_coeffs_exact(limbs_mont, ring, residue=Residue.BALANCED)
-
-        mask = (1 << 32) - 1
-        limb_count = from_rns_limb_count(ring)
-        words = np.empty((limb_count, ring.n), dtype=np.uint32)
-        for w in range(limb_count):
-            words[w] = (coeffs >> (32 * w)) & mask  # little-endian, signed two's-complement
-        return words.reshape(-1)
 
     def _reconstruct_coeffs_exact(
         self,

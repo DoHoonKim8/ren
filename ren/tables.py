@@ -13,7 +13,6 @@ import numpy as np
 
 from ren.buffer import Buffer, BufferSpec
 from ren.dtype import dtypes, DType, to_np_dtype
-from ren.ir.node import from_rns_limb_count
 import ren.montgomery as mont
 from ren.prof import trace
 from ren.ring import RingSpec
@@ -216,15 +215,6 @@ def _host_change_tables(src: tuple[int, ...], dst: tuple[int, ...], dtype: DType
         mi_r2_scaled=_r2_scaled_rows(bc.mi_mod, dst, dtype=dtype),
         prod_r2_scaled=_r2_scaled_values(bc.prod_src_mod_dst, dst, dtype=dtype),
     )
-
-
-def _pack_u32_bignums(values: tuple[int, ...], limb_count: int) -> np.ndarray:
-    """Pack ints as [len(values), limb_count] little-endian u32 bignums."""
-    out = np.zeros((len(values), limb_count), dtype=np.uint32)
-    for i, v in enumerate(values):
-        for w in range(limb_count):
-            out[i, w] = (v >> (32 * w)) & 0xFFFFFFFF
-    return _readonly_array(out)
 
 
 @cache
@@ -440,37 +430,10 @@ class RingTables:
         vals = np.array([mont.context(self.dtype, q).r2 for q in self._ring.moduli], dtype=to_np_dtype(self.dtype))
         return _to_device(self.device, vals, self.dtype)
 
-    def _from_rns_limb_count(self) -> int:
-        return from_rns_limb_count(self._ring)
-
     @property
     def crt_precompute(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """CRT partial products and modular inverses for this ring's moduli."""
         return crt_precompute(self._ring.moduli)
-
-    @cached_property
-    def crt_inverses(self) -> Buffer:
-        # partial_prods[i]^{-1} mod moduli[i], normal form, one scalar per prime.
-        _, inverses = self.crt_precompute
-        vals = np.array(inverses, dtype=to_np_dtype(self.dtype))
-        return _to_device(self.device, vals, self.dtype)
-
-    @cached_property
-    def crt_partial_prods(self) -> Buffer:
-        # partial_prods[i] = prod(moduli[:i]) as [k, limb_count] little-endian u32.
-        partial_prods, _ = self.crt_precompute
-        out = _pack_u32_bignums(partial_prods, self._from_rns_limb_count())
-        return _to_device(self.device, out.reshape(-1), dtypes.uint32)
-
-    @cached_property
-    def crt_q(self) -> Buffer:
-        out = _pack_u32_bignums((self._ring.q,), self._from_rns_limb_count())
-        return _to_device(self.device, out.reshape(-1), dtypes.uint32)
-
-    @cached_property
-    def crt_q_half(self) -> Buffer:
-        out = _pack_u32_bignums((self._ring.q // 2,), self._from_rns_limb_count())
-        return _to_device(self.device, out.reshape(-1), dtypes.uint32)
 
     def get_rotation_factors(self, k: int) -> Buffer:
         k = k % (2 * self.n)

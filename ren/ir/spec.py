@@ -72,7 +72,7 @@ scalar = _storage + rules([
     (pat.n(GroupOp.Binary - {Op.CMPEQ, Op.CMPLT}, (_scalar, _scalar)), lambda n: n.dtype is n.src[0].dtype is n.src[1].dtype),
 ])
 
-specialized_ops = frozenset({Op.NTT, Op.INTT, Op.RESCALE, Op.TO_RING, Op.TO_RNS, Op.FROM_RNS, Op.RANDOM})
+specialized_ops = frozenset({Op.NTT, Op.INTT, Op.RESCALE, Op.TO_RING, Op.TO_RNS, Op.RANDOM})
 specialized = _storage + rules([
     (pat(Op.PARAM).store(pat(specialized_ops)), lambda: True),
     (_indexed_output.store(pat(specialized_ops)), lambda: True),
@@ -83,7 +83,6 @@ specialized = _storage + rules([
         pat.n(Op.TO_RNS, (pat(Op.PARAM, dtype=dtypes.uint32),)),
         lambda n: isinstance(n.arg, ToRnsArg) and n.arg.limb_count > 0 and n.dtype is n.arg.ring.dtype,
     ),
-    (pat.n(Op.FROM_RNS, (pat(Op.PARAM),), dtype=dtypes.uint32), lambda n: n.arg is None),
     (pat.n(Op.RANDOM, (pat(Op.PARAM, dtype=dtypes.uint32),), dtype=dtypes.uints), lambda n: isinstance(n.arg, RandomArg)),
 ])
 

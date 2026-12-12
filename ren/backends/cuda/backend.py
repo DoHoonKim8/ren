@@ -11,7 +11,7 @@ from ren.buffer import Buffer
 from ren.context import DEBUG
 from ren.engine.pattern import pat, rules
 from ren.ir import Op
-from ren.ir.node import Node, from_rns_limb_count
+from ren.ir.node import Node
 from ren.kernel import get_output_slots, kernel_params, linearize
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.random import ChaChaRng
@@ -223,7 +223,6 @@ class CUDABackend(Backend):
                     (Op.TO_RING, self._build_to_ring_launch),
                     (Op.RANDOM, self._build_random_launch),
                     (Op.TO_RNS, self._build_to_rns_launch),
-                    (Op.FROM_RNS, self._build_from_rns_launch),
                 )
             ]
             + [(pat(Op.SINK), self._build_generated_launch)]
@@ -409,27 +408,6 @@ class CUDABackend(Backend):
             ctypes.c_void_p(int(rt.mont_p_inv._buf)),
             ctypes.c_void_p(int(rt.mont_r2._buf)),
             ctypes.c_void_p(int(rt.mont_radix32._buf)),
-        ]
-        return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(in_slot, out_slot))]
-
-    def _build_from_rns_launch(self, sink: Node, *, node: Node) -> list[CUDAKernelSpec]:
-        out_slot = get_output_slots(sink)[0]
-        ring = sink.arg.ring
-        func = self._compile_file("rns_ops.cu", f"ren_from_rns_limbs<{ring.dtype.name}, {len(ring.moduli)}U, {from_rns_limb_count(ring)}U>")
-        rt = self.tables.ring(ring)
-        in_slot = self._get_input_slot(node.src[0])
-        launch_size = ring.n  # one thread per coefficient
-        grid, block = self._launch_dims(func, launch_size)
-        args = [
-            ctypes.c_ulonglong(ring.n),
-            ctypes.c_void_p(int(rt.primes._buf)),
-            ctypes.c_void_p(int(rt.mont_p_inv._buf)),
-            ctypes.c_void_p(int(rt.mont_r2._buf)),
-            ctypes.c_void_p(int(rt.mont_radix32._buf)),
-            ctypes.c_void_p(int(rt.crt_inverses._buf)),
-            ctypes.c_void_p(int(rt.crt_partial_prods._buf)),
-            ctypes.c_void_p(int(rt.crt_q._buf)),
-            ctypes.c_void_p(int(rt.crt_q_half._buf)),
         ]
         return [CUDAKernelSpec(func=func, grid=grid, block=block, shared_mem=0, fixed_args=args, buf_indices=(in_slot, out_slot))]
 

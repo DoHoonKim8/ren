@@ -862,10 +862,9 @@ def test_kernel_rejects_invalid_store_structure(specialized, case):
         lambda x, ring: Node(Op.TO_RING, ring.dtype, src=(x,), arg=ring),
         lambda x, ring: Node(Op.TO_RNS, ring.dtype, src=(x,), arg=ToRnsArg(ring, 1)),
         lambda x, ring: Node(Op.TO_RNS, ring.dtype, src=(x.replace(dtype=dtypes.uint32),), arg=ToRnsArg(ring, 0)),
-        lambda x, ring: Node(Op.FROM_RNS, ring.dtype, src=(x,)),
         lambda x, ring: Node(Op.RANDOM, ring.dtype, src=(x,), arg=RandomArg(Ternary(ring.n), 0)),
     ],
-    ids=["ntt-arity", "intt-dtype", "ntt-expression", "rescale-arg", "to-ring-arg", "to-rns-input", "to-rns-width", "from-rns-output", "rng-key"],
+    ids=["ntt-arity", "intt-dtype", "ntt-expression", "rescale-arg", "to-ring-arg", "to-rns-input", "to-rns-width", "rng-key"],
 )
 def test_kernel_rejects_invalid_specialized_operation(build):
     ring = large_prime_ring(128, dtypes.uint64)[:1]
