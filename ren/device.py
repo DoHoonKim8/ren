@@ -72,10 +72,12 @@ class _DeviceRegistry:
         lower = name.strip().lower()
         if lower in ("cpu", "python"):
             return "python"
+        if lower == "c":
+            return "c"
         backend, _, index = lower.partition(":")
         if backend == "cuda" and (not index or (index.isascii() and index.isdecimal())):
             return f"cuda:{int(index or '0')}"
-        raise ValueError(f"Invalid device {name!r}: expected 'python', 'cpu', or 'cuda[:index]' with a non-negative integer index")
+        raise ValueError(f"Invalid device {name!r}: expected 'python', 'cpu', 'c', or 'cuda[:index]' with a non-negative integer index")
 
     def is_cuda(self, name: str) -> TypeGuard[CUDADevice]:
         """Whether a device name selects CUDA, without opening the device."""
@@ -103,6 +105,10 @@ class _DeviceRegistry:
             from ren.backends.python import PythonBackend
 
             return PythonBackend()
+        if key == "c":
+            from ren.backends.c.backend import CBackend
+
+            return CBackend()
         try:
             # Lazy import to avoid importing CUDA bindings unless needed.
             from ren.backends.cuda.backend import CUDABackend

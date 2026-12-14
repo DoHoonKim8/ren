@@ -77,5 +77,7 @@ GRAPH = ContextVar("GRAPH", 1)
 DOT_TILE = ContextVar("DOT_TILE", 16)
 # Compiler cache: 1 = enabled (default), 0 = disabled.
 CCACHE = ContextVar("CCACHE", 1)
+# C compiler used by the C backend.
+CC = ContextVar("CC", "cc")
 # Cache directory for compiled CUDA kernels and other artifacts.
 CACHE_DIR = ContextVar("CACHE_DIR", str(Path.home() / ".cache" / "ren"))
