@@ -5,7 +5,7 @@ from ren.buffer import Buffer, BufferSpec
 from ren.device import Device
 from ren.dtype import dtypes
 from ren.ir import Node, Op
-from ren.ir.call import linearize
+from ren.ir.call import get_output_slots, linearize
 from ren.ir.node import KernelInfo, ParamArg
 from ren.ir.spec import validate_kernel
 from ren.ring import Domain
@@ -78,6 +78,32 @@ def test_inner_loop_bound_follows_the_outer_variable(device):
     source = np.arange(extent, dtype=np.uint64) + 1
     result = _run(kernel, device, [4 * extent, extent], dtypes.uint32, source)
     assert result.tolist() == [int(x) * (i + 1) * (i + 2) // 2 for i in range(4) for x in source]
+
+
+def test_loop_store_behind_a_top_level_store_is_an_output(device):
+    ring = large_prime_ring(128, dtypes.uint32)[:1]
+    extent, planes = ring.storage_size, 3
+    sizes = (extent, extent, planes * extent)
+    out, src, copies = (_param(slot, size, dtypes.uint32, device) for slot, size in enumerate(sizes))
+    idx, first = Node(Op.GIDX, dtypes.index), Node.const(0, dtypes.index)
+    acc = Node.register(0, 1, dtypes.uint32, device)
+    cleared = acc.index(first).store(Node.const(0, dtypes.uint32))
+    r = Node.range(planes, 0)
+    value = src.index(idx).load()
+    copied = copies.index(idx + r * extent).store(value)
+    total = acc.after(cleared, copied).index(first)
+    summed = total.store(total.load() + value).end(r)
+    # The SINK lists one STORE; the loop that writes `copies` is reached through the register it reads.
+    kernel = _sink(device, ring, out.index(idx).store(acc.after(summed).index(first).load()))
+    assert set(get_output_slots(kernel)) == {0, 2}
+
+    buffers = [Buffer(BufferSpec(dtypes.uint32, size, device)) for size in sizes]
+    source = np.arange(extent, dtype=np.uint32) + 1
+    buffers[1].copyin(memoryview(source).cast("B"))
+    run_kernel(kernel, buffers)
+    Device[device].synchronize()
+    np.testing.assert_array_equal(np.frombuffer(buffers[0].as_buffer(), dtype=np.uint32), planes * source)
+    np.testing.assert_array_equal(np.frombuffer(buffers[2].as_buffer(), dtype=np.uint32), np.tile(source, planes))
 
 
 def test_linearize_nests_loop_bodies_and_hoists_outer_values():
