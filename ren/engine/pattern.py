@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields
 from functools import lru_cache, partial
+from types import EllipsisType
 from typing import Any
 
 from ren.context import REWRITE_STACK_LIMIT
@@ -28,10 +29,10 @@ def _ops(ops: Op | Iterable[Op] | None) -> tuple[Op, ...] | None:
 class Pat(ScalarMixin):
     """Pattern for matching IR nodes.
 
-    src types after construction:
-    - None: wildcard, match any children
-    - Pat: variadic, match any number of children with this pattern
-    - tuple[tuple[Pat, ...], ...]: flattened orderings (each ordering is flat)
+    A tuple matches children in order. A trailing ... permits extra children.
+    A list tries permutations. A single Pat matches every child.
+    Repeated captures must bind the same node across children and occupy
+    the same position in every ordering. They require at least one child.
 
     .unwrap() names wrapper ops (AS_RING, AFTER, ...) to see through, however
     deeply stacked, before the structural checks. `name` binds the node the
@@ -46,12 +47,14 @@ class Pat(ScalarMixin):
     op: tuple[Op, ...] | None
     outer: str | None
     src: tuple[tuple[Pat, ...], ...] | Pat | None
+    required_len: int
+    strict_length: bool
     _unwrap: tuple[Op, ...]
 
     def __init__(
         self,
         op: Op | Iterable[Op] | None = None,
-        src: Sequence[Pat | int] | Pat | None = None,
+        src: Sequence[Pat | int | EllipsisType] | Pat | None = None,
         arg: Any = None,
         dtype: DType | tuple[DType, ...] | None = None,
         name: str | None = None,
@@ -63,15 +66,23 @@ class Pat(ScalarMixin):
         object.__setattr__(self, "outer", None)
         object.__setattr__(self, "_unwrap", ())
 
-        if src is None or isinstance(src, Pat):
-            normalized: tuple[tuple[Pat, ...], ...] | Pat | None = src
-        else:
-            # Every ordering (all permutations if commutative), expanded over each child's own orderings.
-            children = tuple(_to_pat(s) for s in src)
-            orderings = itertools.permutations(children) if isinstance(src, list) else (children,)
-            expanded = (combo for ordering in orderings for combo in itertools.product(*(c._orderings() for c in ordering)))
-            normalized = tuple(dict.fromkeys(expanded))
-        object.__setattr__(self, "src", normalized)
+        strict_length = False
+        required_len = 0
+        children = None
+        if isinstance(src, Pat):
+            required_len = int(bool(src._capture_paths()))
+            children = src
+        elif src is not None:
+            strict_length = not (isinstance(src, tuple) and src and src[-1] is ...)
+            head = src if strict_length else src[:-1]
+            order = tuple(_to_pat(child) for child in head if child is not ...)
+            if len(order) != len(head):
+                raise ValueError("... must be the last element of an ordered source tuple")
+            required_len = len(order)
+            children = tuple(dict.fromkeys(itertools.permutations(order))) if isinstance(src, list) else (order,)
+        object.__setattr__(self, "src", children)
+        object.__setattr__(self, "strict_length", strict_length)
+        object.__setattr__(self, "required_len", required_len)
 
     def _replace(self, **changes: Any) -> Pat:
         """Copy with fields overridden; values bypass normalization, so pass them normalized."""
@@ -80,47 +91,63 @@ class Pat(ScalarMixin):
             object.__setattr__(new, f.name, changes.get(f.name, getattr(self, f.name)))
         return new
 
-    def _orderings(self) -> tuple[Pat, ...]:
-        """This pattern as one flat pattern per child ordering."""
-        if not isinstance(self.src, tuple) or len(self.src) == 1:
-            return (self,)
-        return tuple(self._replace(src=(o,)) for o in self.src)
+    def _capture_paths(self) -> tuple[tuple[str, tuple], ...]:
+        """Collect the positions a repeated pattern binds in every ordering."""
+        path = (self._unwrap,) if self._unwrap else ()
+        captures: list[tuple[str, tuple]] = [(self.outer, ())] if self.outer is not None else []
+        if self.name is not None:
+            captures.append((self.name, path))
+        if isinstance(self.src, Pat):
+            children = ((..., self.src._capture_paths()),)
+        elif self.src:
+            layouts = tuple(child._capture_paths() for child in self.src[0])
+            if len(self.src) > 1 and len(set(layouts)) > 1:
+                raise ValueError("a repeated child cannot capture different positions across orderings")
+            children = enumerate(layouts)
+        else:
+            return tuple(captures)
+        captures.extend((name, (*path, position, *tail)) for position, layout in children for name, tail in layout)
+        return tuple(captures)
 
-    def _match_ordering(self, node: Node, bindings: dict[str, Node]) -> bool:
-        """Match against node; self must hold a single child ordering (see _orderings)."""
+    def _match(self, node: Node, bindings: Bindings) -> Sequence[Bindings]:
         outer = node
         while node.op in self._unwrap and node.src:
             node = node.src[0]
+        if (
+            (self.op is not None and node.op not in self.op)
+            or (self.dtype is not None and node.dtype not in self.dtype)
+            or (self.arg is not None and self.arg != (outer.const_val if node.op is Op.CONST else node.arg))
+            or len(node.src) < self.required_len
+            or (self.strict_length and len(node.src) != self.required_len)
+            or (self.outer is not None and bindings.setdefault(self.outer, outer) is not outer)
+            or (self.name is not None and bindings.setdefault(self.name, node) is not node)
+        ):
+            return ()
 
-        # Structural checks
-        if self.op is not None and node.op not in self.op:
-            return False
-        if self.arg is not None and self.arg != (outer.const_val if node.op is Op.CONST else node.arg):
-            return False
-        if self.dtype is not None and node.dtype not in self.dtype:
-            return False
-
-        # Match children
-        if isinstance(self.src, Pat):  # variadic: every child matches it
+        if self.src is None:
+            return (bindings,)
+        if isinstance(self.src, Pat):
+            # Each successful ordering captures the same nodes.
             for child in node.src:
-                if not self.src._match_ordering(child, bindings):
-                    return False
-        elif self.src is not None:  # fixed: this flat ordering
-            ordering = self.src[0]
-            if len(ordering) != len(node.src):
-                return False
-            for p, c in zip(ordering, node.src):
-                if not p._match_ordering(c, bindings):
-                    return False
+                if not (matches := self.src._match(child, bindings)):
+                    return ()
+                bindings = matches[0]
+            return (bindings,)
 
-        if self.outer is not None and not _capture(self.outer, outer, bindings):
-            return False
-        return self.name is None or _capture(self.name, node, bindings)
+        results = []
+        for order in self.src:
+            states = [bindings.copy() if len(self.src) > 1 else bindings]
+            for child_pat, child in zip(order, node.src):
+                states = [match for state in states for match in child_pat._match(child, state)]
+                if not states:
+                    break
+            results.extend(states)
+        return results
 
     def __call__(
         self,
         op: Op | Iterable[Op] | None = None,
-        src: Sequence[Pat | int] | Pat | None = None,
+        src: Sequence[Pat | int | EllipsisType] | Pat | None = None,
         *,
         arg: Any = None,
         dtype: DType | tuple[DType, ...] | None = None,
@@ -175,7 +202,7 @@ class PatNamespace:
     def __call__(
         self,
         op: Op | Iterable[Op] | None = None,
-        src: Sequence[Pat | int] | Pat | None = None,
+        src: Sequence[Pat | int | EllipsisType] | Pat | None = None,
         *,
         arg: Any = None,
         dtype: DType | tuple[DType, ...] | None = None,
@@ -188,14 +215,6 @@ pat = PatNamespace()
 
 def _to_pat(x: Pat | int) -> Pat:
     return x if isinstance(x, Pat) else Pat().const(x)
-
-
-def _capture(name: str, node: Node, bindings: dict[str, Node]) -> bool:
-    """Bind name to node; a name bound twice must be the same node."""
-    if name in bindings:
-        return bindings[name] is node
-    bindings[name] = node
-    return True
 
 
 RuleAction = Callable[..., Any]
@@ -233,22 +252,16 @@ def _compile_matcher(pattern: Pat) -> Matcher:
         name = pattern.name
         return lambda node: ({name: node},)
 
-    patterns = pattern._orderings()
-    # Per op-constrained child, the ops (own or wrapper) some child of a matching node must carry.
+    # For exact orderings, reject a missing child op before trying permutations.
     early_reject: tuple[frozenset[Op], ...] = ()
-    if isinstance(pattern.src, tuple) and not pattern._unwrap:
+    if isinstance(pattern.src, tuple) and pattern.strict_length and not pattern._unwrap:
         early_reject = tuple(frozenset((*c.op, *c._unwrap)) for c in pattern.src[0] if c.op is not None)
 
     def matcher(node: Node) -> Sequence[Bindings]:
         for child_ops in early_reject:
             if not any(source.op in child_ops for source in node.src):
                 return ()
-        matches: list[Bindings] = []
-        for pat in patterns:
-            bindings: Bindings = {}
-            if pat._match_ordering(node, bindings):
-                matches.append(bindings)
-        return matches
+        return pattern._match(node, {})
 
     return matcher
 
@@ -377,19 +390,16 @@ def rewrite(
 
     def apply_fixpoint(node: Node) -> Node | Gate:
         seen: set[Node] = set()
-        while True:
-            if node in seen:
-                raise RuntimeError("infinite loop in fixed_point_rewrite")
-            seen.add(node)
-            try:
-                out = bottom_up_cache[node]
-            except KeyError:
-                out = bottom_up_cache[node] = apply_once(node)
-            if out is None:
+        while node not in seen:
+            if node not in bottom_up_cache:
+                bottom_up_cache[node] = apply_once(node)
+            if (out := bottom_up_cache[node]) is None:
                 return node
             if isinstance(out, Gate):
                 return out
+            seen.add(node)
             node = out
+        raise RuntimeError("infinite loop in fixed_point_rewrite")
 
     def apply_once(node: Node) -> Node | Gate | None:
         out = _apply_rules(node, index, actions, _call)
@@ -437,7 +447,8 @@ def rewrite(
                 cur = res
             stack.append((orig, 1, cur))
             for s in reversed(cur.src if enter_calls else cur.inputs):
-                stack.append((s, 0, s))
+                if s not in results:
+                    stack.append((s, 0, s))
             continue
 
         # Ascending: rebuild from rewritten children, optionally transform.

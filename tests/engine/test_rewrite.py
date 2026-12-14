@@ -31,11 +31,59 @@ def test_pattern_rejects_empty_op():
         pat(set())
 
 
-def test_commutative_pattern_deduplicates_equal_orderings():
-    pattern = pat.x + pat.x
+def test_nested_products_retry_the_shared_factor():
+    a, b, c = (Node.const(value, dtypes.uint64) for value in (2, 3, 5))
+    matcher = rules([(pat.x * pat.c1.const() + pat.x * pat.c2.const(), lambda x, c1, c2: (x, c1, c2))])
+    assert matcher.match((a * b) + (b * c)) == (b, a, c)
 
-    assert isinstance(pattern.src, tuple)
-    assert len(pattern.src) == 1
+
+def test_repeated_sums_capture_the_same_left_operand():
+    a, b, c = _dummy(), _dummy(), _dummy()
+    matcher = rules([(pat(Op.SINK, src=pat(Op.ADD, (pat.x, pat()))), lambda x: x)])
+    assert matcher.match(Node.sink(a + b, a + c)) is a
+    assert matcher.match(Node.sink(a + b, b + c)) is None
+    assert matcher.match(Node.sink()) is None
+
+
+def test_repeated_sums_can_match_a_constant_on_either_side():
+    a, b = _dummy(), _dummy()
+    const = Node.const(3, dtypes.uint64)
+    matcher = rules([(pat(Op.SINK, src=pat() + pat().const()), lambda: True)])
+    assert matcher.match(Node.sink(a + const, const + b)) is True
+    assert matcher.match(Node.sink(a + const, a + b)) is None
+    assert matcher.match(Node.sink()) is True
+
+    same_sum = rules([(pat(Op.SINK, src=pat.x(Op.ADD, [pat(), pat().const()])), lambda x: x)])
+    assert same_sum.match(Node.sink(const + a, const + a)) is (const + a)
+    assert same_sum.match(Node.sink(const + a, const + b)) is None
+
+
+def test_repeated_sums_share_captures_when_terms_swap():
+    a, b = _dummy(), _dummy()
+    matcher = rules([(pat(Op.SINK, src=(pat.x - 1) + (pat.x - 2)), lambda x: x)])
+    assert matcher.match(Node.sink((a - 1) + (a - 2), (a - 2) + (a - 1))) is a
+    assert matcher.match(Node.sink((a - 1) + (b - 2))) is None
+
+
+@pytest.mark.parametrize("child", [pat.x + pat(), pat() + pat.c.const(), (pat.x + pat()).cast()])
+def test_repeated_pattern_rejects_captures_that_change_position(child):
+    with pytest.raises(ValueError, match="capture"):
+        pat(Op.SINK, src=child)
+
+
+def test_ordered_prefix_matches_only_leading_sources():
+    body, arg = Node.sink(), _dummy()
+    matcher = rules([(pat(Op.CALL, src=(pat.body(Op.SINK), ...)), lambda body: body)])
+    assert matcher.match(body.call()) is body
+    assert matcher.match(body.call(arg, arg)) is body
+    assert matcher.match(Node(Op.CALL)) is None
+    assert matcher.match(arg.call(body)) is None
+
+
+@pytest.mark.parametrize("src", [(..., pat()), [pat(), ...]])
+def test_ellipsis_requires_end_of_ordered_sources(src):
+    with pytest.raises(ValueError, match="last element of an ordered source tuple"):
+        pat(src=src)
 
 
 def test_multi_op_pattern_dispatches_by_each_op():
