@@ -1,4 +1,3 @@
-import ctypes
 from dataclasses import replace
 
 import numpy as np
@@ -7,16 +6,19 @@ import pytest
 pytest.importorskip("cuda.bindings")
 
 from ren.allocator import BufferSpec
-from ren.backends.cuda import api as cuda
-from ren.backends.cuda.backend import CUDABackend, CUDAKernelSpec
+from ren.backends.cuda.backend import CUDABackend, CUDAProgram
 from ren.backends.cuda.kernels import load_kernel
 from ren.backends.cuda.ntt import _build_merge_ntt_schedule
 from ren.buffer import Buffer
 from ren.dtype import dtypes
-from ren.engine.codegen import to_program
+from ren.engine.codegen import lower_calls
+from ren.engine.realize import call_args, compile_linear, resolve_buffer
+from ren.engine.schedule import schedule
+from ren.poly import Poly
 from ren.ir import Op
 from ren.ir.node import KernelInfo, Node, ParamArg
 from ren.ring import RingSpec
+from ren.tables import Tables
 from tests.utils import _ring
 
 
@@ -65,36 +67,30 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
     slot = Node(Op.PARAM, dtype, arg=ParamArg(0, ring.storage_size, backend.device))
     output = Node(Op.PARAM, dtype, arg=ParamArg(1, ring.storage_size, backend.device))
 
-    def launches_for(op: Op):
-        sink = Node.sink(output.store(Node(op, dtype, (slot,)))).replace(arg=KernelInfo(backend.device, ring))
-        return backend.make_kernel(to_program(sink, backend.renderer)).specs
+    def phases(op):
+        body = Node.sink(output.store(Node(op, dtype, (slot,)))).replace(arg=KernelInfo(backend.device, ring))
+        calls = lower_calls(Node(Op.LINEAR, src=(body.call(slot, output),))).src
+        return [(backend.make_kernel(call.body), call) for call in calls]
 
-    launches, recovery_launches = (launches_for(op) for op in ((Op.INTT, Op.NTT) if inverse else (Op.NTT, Op.INTT)))
-    assert len(launches) == len(recovery_launches) == 2
-    phase0, phase1 = launches
+    launches = phases(Op.INTT if inverse else Op.NTT)
+    recovery = phases(Op.NTT if inverse else Op.INTT)
+    (phase0, _), (phase1, _) = launches
     use_radix8 = backend.arch == "sm_120" and n == 65536 and (dtype is dtypes.uint32 or len(moduli) >= 5)
     assert (int(phase0.func) != int(merge)) == use_radix8
     assert (int(phase1.func) != int(merge)) == use_radix8
     if use_radix8:
-        for i, phase in enumerate(launches):
+        for i, (phase, _) in enumerate(launches):
             name = f"ren_ntt_{direction}_radix8_phase{i}<{coeff_type},{str(lazy).lower()}>"
             assert int(phase.func) == int(backend._compile(source, name))
         large, small = (phase1, phase0) if inverse else (phase0, phase1)
         grid, threads = (32, 256) if dtype is dtypes.uint32 else (64, 128)
         assert large.grid == (grid, 1, len(moduli)) and large.block == (threads, 1) and large.shared_mem == 8192
         assert small.grid == (1, 128, len(moduli)) and small.block == (64, 1) and small.shared_mem == 512 * dtype.itemsize
-    baseline = _build_merge_ntt_schedule(ring, inverse=inverse)
-    baseline_phase0, baseline_phase1 = (
-        replace(
-            launch,
-            func=merge,
-            grid=(*phase.grid_xy, len(moduli)),
-            block=phase.block,
-            shared_mem=phase.shared_bytes,
-            fixed_args=launch.fixed_args[:-2] + [ctypes.c_int(phase.logm), ctypes.c_int(phase.outer_count)],
-        )
-        for launch, phase in zip(launches, baseline, strict=True)
-    )
+    baseline = []
+    for (launch, call), phase in zip(launches, _build_merge_ntt_schedule(ring, inverse=inverse), strict=True):
+        ref = replace(launch, func=merge, grid=(*phase.grid_xy, len(moduli)), block=phase.block, shared_mem=phase.shared_bytes)
+        args = (*call.inputs[:-2], Node.const(phase.logm, dtypes.int32), Node.const(phase.outer_count, dtypes.int32))
+        baseline.append((ref, call.body.call(*args)))
     bufs = [Buffer(BufferSpec(dtype, ring.storage_size, backend.device)).allocate() for _ in range(4)]
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
     q = np.array(moduli, dtype=np_dtype)[:, None]
@@ -112,35 +108,62 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
     bufs[0].copyin(memoryview(data).cast("B"))
     backend.synchronize()
 
-    def run(launch: CUDAKernelSpec, src: int, dst: int) -> None:
-        args = [ctypes.c_void_p(int(bufs[i]._buf)) for i in (src, dst)] + launch.fixed_args
-        cuda.ctx_set_current(backend.context)
-        cuda.launch_kernel(launch.func, launch.grid, launch.block, args, backend.compute_queue.stream, launch.shared_mem)
+    def run(phase: tuple[CUDAProgram, Node], src: int, dst: int) -> None:
+        launch, call = phase
+        bound = call.body.call(slot, output, *call.inputs[2:])
+        launch(call_args(bound, lambda arg: resolve_buffer(arg, (bufs[src], bufs[dst]))))
 
     def read(index: int):
         backend.synchronize()
         return np.frombuffer(bufs[index].as_buffer(), dtype=np_dtype).copy()
 
-    run(baseline_phase0, 0, 1)
+    run(baseline[0], 0, 1)
     intermediate = read(1)
-    run(baseline_phase1, 1, 2)
+    run(baseline[1], 1, 2)
     expected = read(2)
-    run(phase0, 0, 3)
+    run(launches[0], 0, 3)
     np.testing.assert_array_equal(read(3), intermediate)
     assert np.all(intermediate.reshape(len(moduli), n) < q)
     np.testing.assert_array_equal(read(0), data.ravel())
-    run(phase1, 3, 1)
+    run(launches[1], 3, 1)
     np.testing.assert_array_equal(read(1), expected)
     np.testing.assert_array_equal(read(3), intermediate)
-    run(phase1, 3, 3)
+    run(launches[1], 3, 3)
     np.testing.assert_array_equal(read(3), expected)
     bufs[1].copyin(memoryview(data).cast("B"))
     backend.synchronize()
-    run(phase0, 1, 1)
+    run(launches[0], 1, 1)
     np.testing.assert_array_equal(read(1), intermediate)
-    run(phase1, 1, 1)
+    run(launches[1], 1, 1)
     np.testing.assert_array_equal(read(1), expected)
     assert np.all(expected.reshape(len(moduli), n) < q)
-    run(recovery_launches[0], 1, 3)
-    run(recovery_launches[1], 3, 3)
+    run(recovery[0], 1, 3)
+    run(recovery[1], 3, 3)
     np.testing.assert_array_equal(read(3), data.ravel())
+
+
+@pytest.mark.requires_cuda
+def test_ntt_binds_current_tables_after_clear(cuda_device: CUDABackend):
+    device, ring = cuda_device.device, _ring(16, [31, 31])
+    source, out = (Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, device)) for i in range(2))
+    body = Node.sink(out.store(Node(Op.NTT, ring.dtype, (source,)))).replace(arg=KernelInfo(device, ring))
+    linear = Node(Op.LINEAR, src=(body.call(source, out),))
+
+    for _ in range(2):
+        primes = Tables(device).ring(ring).primes
+        (call,) = lower_calls(linear).src
+        assert any(arg.op is Op.BUFFER and arg.buffer is primes for arg in call.inputs)
+        Tables.clear(device)
+
+
+@pytest.mark.requires_cuda
+def test_launch_buffer_arguments_have_independent_addresses(cuda_device: CUDABackend):
+    x = Poly(list(range(16)), _ring(16, [31]), device=cuda_device.device).realize()
+    linear, _ = schedule(Node.sink(x.ntt().node))
+    (call,) = compile_linear(linear).src
+    launch = cuda_device.make_kernel(call.body)
+    first, second = (launch.args(call_args(call, lambda src: resolve_buffer(src, ()))) for _ in range(2))
+    address = second[0].value
+    assert address
+    first[0].value = None
+    assert second[0].value == address

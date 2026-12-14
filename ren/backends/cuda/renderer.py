@@ -1,6 +1,6 @@
 from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
-from ren.ir import Op, spec
+from ren.ir import Op
 from ren.ir.node import Node
 from ren.renderer.cstyle import CStyleRenderer, cstyle_rules
 
@@ -18,10 +18,8 @@ class CUDARenderer(CStyleRenderer):
         + cstyle_rules
     )
 
-    def render(self, nodes: tuple[Node, ...]) -> str | None:
+    def render(self, nodes: tuple[Node, ...]) -> str:
         sink = nodes[-1]
-        if spec.specialized_kernel.match(sink):
-            return None
         tables, params, lines = self.render_body(nodes)
         arrays = "\n".join(f"__device__ constexpr {decl}" for decl in tables)
         return "\n".join([

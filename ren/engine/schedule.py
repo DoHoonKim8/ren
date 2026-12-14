@@ -84,7 +84,7 @@ def schedule(root: Node) -> tuple[Node, dict[Node, Node]]:
     linear, output_nodes = _schedule_body(body, DOT_TILE.value)
     # Result buffers outlive this schedule.
     held = {value.storage_base for value in output_nodes}
-    root = rewrite(Node.sink(linear, *output_nodes), rules.instantiate(bindings, held), bottom_up=True, name="instantiate")
+    root = rewrite(Node.sink(linear, *output_nodes), rules.instantiate(bindings, held), name="instantiate")
     root = rewrite(root, rules.resolve_calls, name="resolve_calls")
     linear, output_nodes = root.src[0], root.src[1:]
     calls = (node for node in linear.toposort() if node.op is Op.CALL)

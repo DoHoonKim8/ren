@@ -5,6 +5,7 @@ from typing import Any, Protocol
 from ren.allocator import Allocator
 from ren.buffer import Buffer
 from ren.dtype import DType
+from ren.engine.pattern import RuleSet
 from ren.ir.node import Node
 from ren.random import ChaChaRng
 
@@ -33,6 +34,7 @@ class GraphRunner(Protocol):
 
 class Backend(ABC):
     graph: type[GraphRunner] | None = None
+    call_lowering: RuleSet | None = None
 
     @property
     @abstractmethod

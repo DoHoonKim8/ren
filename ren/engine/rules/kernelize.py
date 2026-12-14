@@ -62,6 +62,12 @@ def _split_store(store: Node) -> Node | None:
 
     lowered = rewrite(store, lower_ops(store.device) + _parameterize(bindings), bottom_up=True)
     stored, target_base = lowered.src[1].base, lowered.src[0].base
+    inputs = [dep for _, dep in bindings.values()]
+    if stored.op is Op.RANDOM:
+        stream = Node.const(stored.arg.stream_id, dtypes.uint64)
+        sampler = stored.replace(src=(*stored.src, Node.param(len(inputs), stream)), arg=stored.arg.dist)
+        inputs.append(stream)
+        lowered = lowered.substitute({stored: sampler})
     if target_base.op is Op.PARAM and stored.op is Op.PARAM:
         lowered = stored.copy_to_device(target_base.device)
     elif stored.op is Op.COPY:
@@ -75,7 +81,7 @@ def _split_store(store: Node) -> Node | None:
         info = KernelInfo(device=store.device, ring=ring, domain=domain, name=f"ren_kernel_{stored.op.name.lower()}")
         lowered = Node(Op.SINK, dtypes.void, src=(lowered,), arg=info)
 
-    return lowered.call(*(dep for _, dep in bindings.values()))
+    return lowered.call(*inputs)
 
 
 kernelize = rules([(pat.store(Op.STORE), _split_store)])

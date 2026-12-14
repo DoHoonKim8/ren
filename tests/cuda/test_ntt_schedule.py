@@ -1,24 +1,38 @@
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from ren.backends.cuda.ntt import NTTLaunchConfig, _build_merge_ntt_schedule, _select_ntt_schedule
+from ren.backends.cuda.lowering import call_lowering
+from ren.backends.cuda.ntt import NTTLaunchConfig, _build_merge_ntt_schedule, _build_radix8_ntt_schedule
 from ren.dtype import dtypes
-from ren.engine.codegen import to_program
 from ren.ir import Op
 from ren.ir.node import KernelInfo, Node, ParamArg
-from tests.utils import _ring
+from ren.tables import Tables
+from tests.cuda.program_signature import assert_matches_signature
+from tests.utils import _ring, stand_in_ring_tables
 
 
-@pytest.mark.parametrize("arch", [None, "sm_89", "sm_120"])
+def _device_tables(monkeypatch, ring):
+    tables = {device: stand_in_ring_tables(ring.dtype) for device in ("cuda:0", "cuda:1")}
+    for device, rt in tables.items():
+        monkeypatch.setitem(Tables._instances, device, Mock(ring=Mock(return_value=rt)))
+    return tables
+
+
+def _ntt_calls(rules, ring, inverse, *, device="cuda:0", out_slot=1):
+    source, out = (Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, device)) for i in (0, out_slot))
+    kernel = Node.sink(out.store(Node(Op.INTT if inverse else Op.NTT, ring.dtype, (source,)))).replace(arg=KernelInfo(device, ring))
+    linear = rules.match(kernel)
+    assert linear is not None
+    return linear.src
+
+
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
-@pytest.mark.parametrize("k", [1, 5])
-@pytest.mark.parametrize("logn", [1, 10, 11, 12, 15, 16, 17])
+@pytest.mark.parametrize("build,logn", [(_build_merge_ntt_schedule, n) for n in (1, 10, 11, 12, 15, 16, 17)] + [(_build_radix8_ntt_schedule, 16)])
 @pytest.mark.parametrize("inverse", [False, True])
-def test_ntt_schedule_kernel_contract(arch, dtype, k, logn, inverse):
-    ring = _ring(1 << logn, [31] * k, dtype=dtype)
-    schedule = _select_ntt_schedule(arch, ring, inverse=inverse)
+def test_ntt_schedule_kernel_contract(build, dtype, logn, inverse):
+    ring = _ring(1 << logn, [31], dtype=dtype)
+    schedule = build(ring, inverse=inverse)
     assert sum(phase.outer_count for phase in schedule) == logn
     forward_order = schedule[::-1] if inverse else schedule
     next_stage = 0
@@ -26,10 +40,9 @@ def test_ntt_schedule_kernel_contract(arch, dtype, k, logn, inverse):
         assert phase.logm == next_stage
         next_stage += phase.outer_count
 
-    specialized = arch == "sm_120" and logn == 16 and (dtype is dtypes.uint32 or k >= 5)
     direction = "inverse" if inverse else "forward"
     for i, phase in enumerate(schedule):
-        if specialized:
+        if build is _build_radix8_ntt_schedule:
             assert phase.kernel_name == f"ren_ntt_{direction}_radix8_phase{i}<{dtype.name},{str(dtype is dtypes.uint64).lower()}>"
             values = 512 if i == (0 if inverse else 1) else 8192 // dtype.itemsize
             assert phase.block[0] * phase.block[1] * 8 == values
@@ -46,10 +59,10 @@ def test_ntt_schedule_kernel_contract(arch, dtype, k, logn, inverse):
             assert phase.shared_bytes == 2 * bx * by * dtype.itemsize
 
 
-@pytest.mark.parametrize("dtype,k", [(dtypes.uint32, 1), (dtypes.uint64, 1), (dtypes.uint64, 5)])
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 @pytest.mark.parametrize("inverse", [False, True])
-def test_selected_schedule_keeps_original_merge_baseline(dtype, k, inverse):
-    ring = _ring(65536, [31] * k, dtype=dtype)
+def test_merge_schedule_at_65536(dtype, inverse):
+    ring = _ring(65536, [31], dtype=dtype)
     baseline = _build_merge_ntt_schedule(ring, inverse=inverse)
     direction = "inverse" if inverse else "forward"
     name = f"ren_ntt_{direction}_merge<{dtype.name}>"
@@ -58,52 +71,29 @@ def test_selected_schedule_keeps_original_merge_baseline(dtype, k, inverse):
         NTTLaunchConfig(name, (1, 128), (1, 256), 512 * dtype.itemsize, 7, 9),
     )
     assert baseline == (expected[::-1] if inverse else expected)
-    _select_ntt_schedule("sm_120", ring, inverse=False)
-    _select_ntt_schedule("sm_120", ring, inverse=True)
-    assert _build_merge_ntt_schedule(ring, inverse=inverse) == baseline
 
 
-@pytest.mark.parametrize("dtype,k", [(dtypes.uint32, 2), (dtypes.uint64, 4), (dtypes.uint64, 5)])
+@pytest.mark.parametrize("arch", ["sm_89", "sm_120"])
 @pytest.mark.parametrize("inverse", [False, True])
-def test_ntt_launch_functions_geometry_and_buffer_slots(dtype, k, inverse, monkeypatch: pytest.MonkeyPatch):
-    pytest.importorskip("cuda.bindings")
-    from ren.backends.cuda import api as cuda
-    from ren.backends.cuda.backend import CUDABackend
-
-    ring = _ring(65536, [31] * k, dtype=dtype)
-    op = Op.INTT if inverse else Op.NTT
-    slot = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, ring.storage_size, "cuda:0"))
-    bodies = [
-        Node(
-            Op.SINK,
-            src=(Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")).store(Node(op, ring.dtype, (slot,))),),
-            arg=KernelInfo("cuda:0", ring),
-        )
-        for i in (1, 2)
-    ]
-    schedule = _select_ntt_schedule("sm_120", ring, inverse=inverse)
-    backend = object.__new__(CUDABackend)
-    backend.arch = "sm_120"
-    tables = SimpleNamespace(**{
-        name: SimpleNamespace(_buf=i) for i, name in enumerate(("ntt_psis", "ntt_psis_inv", "primes", "mont_p_inv", "n_inv"), 1)
-    })
-    monkeypatch.setattr(backend, "tables", SimpleNamespace(ring=lambda ring: tables), raising=False)
-    backend.context = Mock()
-    backend._make_kernel_cache = {}
-    funcs = {phase.kernel_name: object() for phase in schedule}
-    monkeypatch.setattr(backend, "_compile", lambda source, name: funcs[name])
-    monkeypatch.setattr(cuda, "ctx_set_current", Mock())
-    programs = [to_program(body, backend.renderer) for body in bodies]
-    first, second = (backend.make_kernel(program).specs for program in programs)
-    for i, (a, b, phase) in enumerate(zip(first, second, schedule, strict=True)):
-        assert a.func is b.func is funcs[phase.kernel_name]
-        assert a.grid == b.grid == (*phase.grid_xy, k)
-        assert a.block == b.block == phase.block
-        assert a.shared_mem == b.shared_mem == phase.shared_bytes
-        for program, launch, out in zip(programs, (a, b), (1, 2), strict=True):
-            slots = tuple(program.arg.params[idx].arg.slot for idx in launch.arg_indices)
-            assert slots == ((0, out) if i == 0 else (out, out))
-        assert [arg.value for arg in a.fixed_args[-3:]] == [16, phase.logm, phase.outer_count]
+def test_ntt_calls_bind_each_phase(arch, inverse, monkeypatch):
+    ring = _ring(65536, [31] * 5)
+    rules = call_lowering(arch)
+    build = _build_radix8_ntt_schedule if arch == "sm_120" else _build_merge_ntt_schedule
+    phases = build(ring, inverse=inverse)
+    assert len(phases) > 1
+    for device, rt in _device_tables(monkeypatch, ring).items():
+        calls, rebound = (_ntt_calls(rules, ring, inverse, device=device, out_slot=slot) for slot in (1, 2))
+        tables = [rt.ntt_psis_inv, rt.primes, rt.mont_p_inv, rt.n_inv] if inverse else [rt.ntt_psis, rt.primes, rt.mont_p_inv]
+        for i, (call, other_call, phase) in enumerate(zip(calls, rebound, phases, strict=True)):
+            program = call.body
+            assert_matches_signature(call)
+            assert program is other_call.body and program.src[0].arg.name == phase.kernel_name
+            assert [arg.arg.slot for arg in call.inputs[:2]] == [0 if i == 0 else 1, 1]
+            assert [arg.arg.slot for arg in other_call.inputs[:2]] == [0 if i == 0 else 2, 2]
+            assert [arg.buffer for arg in call.inputs[2:-3]] == tables
+            assert [arg.const_val for arg in call.inputs[-3:]] == [16, phase.logm, phase.outer_count]
+            assert (program.arg.global_size, program.arg.local_size, program.arg.shared_mem) == ((*phase.grid_xy, 5), phase.block, phase.shared_bytes)
+            assert program.arg.threads == 0
 
 
 @pytest.mark.parametrize(
@@ -127,18 +117,18 @@ def test_ntt_launch_functions_geometry_and_buffer_slots(dtype, k, inverse, monke
         ("sm_120", 65536, dtypes.uint32, [30, 30, 31], "false"),
         ("sm_120", 65536, dtypes.uint32, [31] * 5, "false"),
         ("sm_89", 65536, dtypes.uint64, [61] * 5, "merge"),
-        (None, 65536, dtypes.uint64, [61] * 5, "merge"),
         ("sm_120", 32768, dtypes.uint64, [61] * 5, "merge"),
         ("sm_120", 131072, dtypes.uint64, [61] * 5, "merge"),
     ],
 )
 @pytest.mark.parametrize("inverse", [False, True])
-def test_ntt_schedule_lazy_prime_boundary(arch, n, dtype, prime_sizes, arithmetic, inverse):
+def test_ntt_schedule_lazy_prime_boundary(arch, n, dtype, prime_sizes, arithmetic, inverse, monkeypatch):
     """A single wide prime disables lazy arithmetic without changing the radix schedule."""
     ring = _ring(n, prime_sizes, dtype=dtype)
-    schedule = _select_ntt_schedule(arch, ring, inverse=inverse)
+    _device_tables(monkeypatch, ring)
+    names = [call.body.src[0].arg.name for call in _ntt_calls(call_lowering(arch), ring, inverse)]
+    direction = "inverse" if inverse else "forward"
     if arithmetic == "merge":
-        assert schedule == _build_merge_ntt_schedule(ring, inverse=inverse)
+        assert names == [f"ren_ntt_{direction}_merge<{dtype.name}>"] * 2
     else:
-        direction = "inverse" if inverse else "forward"
-        assert [phase.kernel_name for phase in schedule] == [f"ren_ntt_{direction}_radix8_phase{i}<{dtype.name},{arithmetic}>" for i in range(2)]
+        assert names == [f"ren_ntt_{direction}_radix8_phase{i}<{dtype.name},{arithmetic}>" for i in range(2)]

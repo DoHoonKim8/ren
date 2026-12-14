@@ -44,10 +44,7 @@ _handlers = rules([
     (pat.n(Op.TO_RNS), lambda n: (n.src, lambda k, src: k.backend._handle_to_rns(k.ring, src[0]))),
     (pat.n(Op.FROM_RNS), lambda n: (n.src, lambda k, src: k.backend._handle_from_rns(k.ring, src[0]))),
     (pat.n(Op.RESCALE), lambda n: (n.src, lambda k, src: k.backend._handle_rescale(k.ring, n.arg, src[0]))),
-    (
-        pat.n(Op.RANDOM),
-        lambda n: (n.src, lambda k, src: rand(n.arg.dist, k.ring, key=src[0].tobytes(), stream_id=n.arg.stream_id, tables=k.backend.tables.dists)),
-    ),
+    (pat.n(Op.RANDOM), lambda n: (n.src, lambda k, src: rand(n.arg, k.ring, key=src[0].tobytes(), stream_id=src[1], tables=k.backend.tables.dists))),
 ])
 
 

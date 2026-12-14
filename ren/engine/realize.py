@@ -4,7 +4,7 @@ from typing import Any
 
 from ren.buffer import Buffer
 from ren.device import Device
-from ren.engine.codegen import to_program
+from ren.engine.codegen import lower_calls, to_program
 from ren.engine.memory import plan_memory
 from ren.ir import Op, spec
 from ren.ir.call import buffer_bindings, program_bindings
@@ -77,10 +77,11 @@ capturing: dict[object, list[Node]] = {}
 
 
 def compile_linear(linear: Node) -> Node:
-    """Record scheduled calls for JIT replay, bind storage, and compile their kernels."""
+    """Lower scheduled calls, record them for JIT replay, and bind temporary storage."""
     assert linear.op is Op.LINEAR
     if not linear.src:
         return linear
+    linear = lower_calls(linear)
     for calls in capturing.values():
         calls.extend(linear.src)
     return compile_programs(linear.substitute(plan_memory(linear)))
@@ -97,7 +98,7 @@ def _compile_call(call: Node) -> Node:
 
 
 def compile_programs(linear: Node) -> Node:
-    """Build programs for scheduled calls after storage has been bound."""
+    """Build programs for lowered calls after storage has been bound."""
     with trace("compile_programs"):
         spec.validate(linear.src, spec.scheduled_call)
         return linear.replace(src=tuple(_compile_call(call) for call in linear.src))

@@ -1,7 +1,11 @@
 import pytest
 
+import ren
+
 from ren.dtype import dtypes
+from ren.device import Device
 from ren.engine.memory import plan_memory
+from ren.engine.pattern import pat, rules
 from ren.ir.node import KernelInfo, Node, ParamArg
 from ren.ring import Domain
 from ren.engine.schedule import schedule
@@ -63,6 +67,26 @@ def test_memory_planner_optimizes_scheduled_intermediates():
     assert any(buf is output_buffer for buf in buffers)
     assert output_buffer.base is output_buffer
     assert any(buf.base is not buf for buf in buffers)
+
+
+def test_jit_plans_scratch_introduced_by_backend_calls(monkeypatch):
+    ring = large_prime_ring(4)
+    backend = Device["python"]
+
+    def expand(kernel, out, src):
+        scratch = Node.alloc(out.device, out.size, out.dtype)
+        transform = kernel.call(scratch, src)
+        return Node(Op.LINEAR, src=(transform, src.copy_to_device(out.device).call(out, scratch)))
+
+    pattern = pat.kernel.sink(pat.out(Op.PARAM).store(pat(Op.NTT, (pat.src(Op.PARAM),))))
+    monkeypatch.setattr(backend, "call_lowering", rules([(pattern, expand)]))
+    step = ren.jit(lambda x: x.ntt(), prune=True)
+    for values in ([1, 2, 3, 4], [4, 3, 2, 1]):
+        result = step(Poly(values, ring, device="python"))
+        assert result.tolist() == values
+    transform, copy = next(iter(step._plans.values())).linear.src
+    assert copy.body.op is Op.COPY and transform.inputs[0] is copy.inputs[1]
+    assert copy.inputs[1].op is Op.BUFFER
 
 
 def test_memory_planner_optimizes_buffer_view_storage():

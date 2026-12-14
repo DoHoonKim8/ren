@@ -114,12 +114,14 @@ def _compute_deps(calls: Sequence[Node], buffers: dict[Node, Buffer]) -> list[li
     Track reads and writes by byte range within each base buffer. A write waits
     for overlapping reads and writes. A read waits for overlapping writes.
     """
-    ranges = {src: (buf.base, buf._offset, buf._offset + buf.nbytes) for src, buf in buffers.items()}
+    # A read can only conflict with a write to the same base, possibly through a different view.
+    written_bases = {buffers[call.inputs[slot]].base for call in calls for slot in get_output_slots(call.body)}
+    ranges = {src: (buf.base, buf._offset, buf._offset + buf.nbytes) for src, buf in buffers.items() if buf.base in written_bases}
     writers: dict[Buffer, _IntervalPartition] = defaultdict(_IntervalPartition)
     readers: dict[Buffer, _IntervalPartition] = defaultdict(_IntervalPartition)
     deps: list[list[int]] = []
     for idx, call in enumerate(calls):
-        accesses = {slot: ranges[src] for slot, src in buffer_bindings(call)}
+        accesses = {slot: ranges[src] for slot, src in buffer_bindings(call) if src in ranges}
         outs = get_output_slots(call.body)
         written = (accesses[slot] for slot in outs)
         cur_deps = {dep for base, start, end in accesses.values() for dep in writers[base].overlapping(start, end)}
@@ -241,24 +243,21 @@ class CUDAQueueGraphRunner:
             return None
         return self._binding_indices.setdefault(binding, len(self._binding_indices))
 
-    def _add_kernel_nodes(self, dep_nodes: list[Any], call: Node, buffers: dict[Node, Buffer]) -> Any:
+    def _add_kernel_node(self, dep_nodes: list[Any], call: Node, buffers: dict[Node, Buffer]) -> Any:
         program = self.backend.make_kernel(call.body)
-        values = call_args(call, buffers.__getitem__)
-        binding_indices = [None if p.is_scalar_param else self._binding_index(src) for p, src in program_bindings(call)]
-        prev = None
-        for spec in program.specs:
-            # Each phase needs its own pointer cells so replay detects changes independently.
-            args = spec.args(program.args(values))
-            params, param_array = cuda.make_kernel_node_params(spec.func, spec.grid, spec.block, args, spec.shared_mem)
-            node = cuda.graph_add_kernel_node(self._graph, dep_nodes if prev is None else [prev], params)
-            dynamic_args = [(pos, idx) for pos, i in enumerate(spec.arg_indices) if (idx := binding_indices[i]) is not None]
-            # CUDA copies arguments when adding the node; retain only state needed for replay updates.
-            if dynamic_args:
-                self._kernel_nodes.append(_KernelNodeState(node=node, params=params, param_array=param_array, args=args, dynamic_args=dynamic_args))
-            prev = node
-        if prev is None:
-            raise ValueError("CUDA program has no launches")
-        return prev
+        # Keep these pointer cells alive so replay can update the graph node's arguments.
+        args = program.args(call_args(call, buffers.__getitem__))
+        params, param_array = cuda.make_kernel_node_params(program.func, program.grid, program.block, args, program.shared_mem)
+        node = cuda.graph_add_kernel_node(self._graph, dep_nodes, params)
+        dynamic_args = [
+            (arg_pos, binding_idx)
+            for arg_pos, (param, binding) in enumerate(program_bindings(call))
+            if not param.is_scalar_param and (binding_idx := self._binding_index(binding)) is not None
+        ]
+        # CUDA copies arguments when adding the node; retain only state needed for replay updates.
+        if dynamic_args:
+            self._kernel_nodes.append(_KernelNodeState(node=node, params=params, param_array=param_array, args=args, dynamic_args=dynamic_args))
+        return node
 
     def _add_copy_node(self, dep_nodes: list[Any], src_copies: dict[CUDABackend, list[Any]], call: Node, dst: Buffer, src: Buffer) -> Any:
         dst_binding, src_binding = call.src[1:3]
@@ -329,7 +328,7 @@ class CUDAQueueGraphRunner:
                     dst, src = call.inputs
                     node = self._add_copy_node(dep_nodes, src_copies, call, buffers[dst], buffers[src])
                 else:
-                    node = self._add_kernel_nodes(dep_nodes, call, buffers)
+                    node = self._add_kernel_node(dep_nodes, call, buffers)
                 unit_nodes.append(node)
 
             # Allow source reuse as soon as all its copies finish.

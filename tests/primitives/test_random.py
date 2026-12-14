@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 
+from ren.device import Device
 from ren.dtype import dtypes
 from ren.backends.python.random import _chacha_blocks, _reduce_uniform_blocks, _sample_one
 from ren.poly import Poly
@@ -49,6 +50,19 @@ def test_chacha_rng_replays_a_reserved_stream():
     second = _stream_bytes(rng, stream_id)
 
     assert first == second
+
+
+def test_draws_keep_their_stream_when_realized_in_reverse_order():
+    ring = mixed_prime_ring(64)
+    seed = bytes(range(32))
+    ref = ChaChaRng(Device.DEFAULT, seed)
+    expected = [Poly.uniform(ring, rng=ref).tolist() for _ in range(2)]
+    assert expected[0] != expected[1]
+
+    rng = ChaChaRng(Device.DEFAULT, seed)
+    first, second = (Poly.uniform(ring, rng=rng) for _ in range(2))
+    assert second.tolist() == expected[1]
+    assert first.tolist() == expected[0]
 
 
 def test_chacha_rng_derivation_is_hierarchical_and_does_not_advance_parent():

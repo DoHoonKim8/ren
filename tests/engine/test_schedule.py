@@ -877,6 +877,12 @@ def test_kernel_rejects_invalid_specialized_operation(build):
         lower_kernel(ast, PythonRenderer.supported_dtypes)
 
 
+def test_compile_linear_rejects_call_without_kernel_info():
+    call = Node.sink().call()
+    with pytest.raises(ValueError, match="Invalid IR node: Op.CALL"):
+        compile_linear(Node(Op.LINEAR, src=(call,)))
+
+
 def test_generated_spec_rejects_sink_as_index():
     ring = large_prime_ring(8)[:1]
     output, source = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
@@ -965,7 +971,6 @@ def test_kernel_is_lowered_and_compiled_once(monkeypatch):
     linear, _ = schedule(Node.sink((source + 1).node))
 
     monkeypatch.setitem(Device._backends, "python", python.PythonBackend())
-    codegen.lower_kernel.cache_clear()
     codegen._compile_kernel.cache_clear()
     with (
         patch.object(codegen.rules, "lower_modular", wraps=codegen.rules.lower_modular) as lower,

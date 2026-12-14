@@ -2,6 +2,7 @@ import random
 from collections.abc import Callable, Sequence
 from functools import cache
 from math import pi, cos, sin
+from types import SimpleNamespace
 
 from flint import fmpz_poly
 
@@ -123,6 +124,14 @@ def neg_convolve(arr1: list[int], arr2: list[int], *, n: int, q: int) -> list[in
     assert len(arr1) <= n and len(arr2) <= n, "inputs must have at most n coefficients"
     product = fmpz_poly(arr1) * fmpz_poly(arr2)
     return [int(product[i] - product[i + n]) % q for i in range(n)]
+
+
+def stand_in_ring_tables(dtype: DType) -> SimpleNamespace:
+    """One-element buffers for tests that inspect table bindings without reading their contents."""
+    from ren.buffer import BufferSpec
+
+    names = ("ntt_psis", "ntt_psis_inv", "primes", "mont_p_inv", "n_inv")
+    return SimpleNamespace(**{name: Buffer(BufferSpec(dtype, 1, "python")) for name in names})
 
 
 def call_op(call: Node) -> Op:

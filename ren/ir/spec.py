@@ -4,9 +4,10 @@ from collections.abc import Iterable, Sequence
 
 from ren.dtype import dtypes
 from ren.engine.pattern import RuleSet, pat, rules
-from ren.ir.node import KernelInfo, Node, ParamArg, ProgramInfo, RandomArg, ToRingArg, ToRnsArg
+from ren.ir.node import KernelInfo, Node, ParamArg, ProgramInfo, ToRingArg, ToRnsArg
 from ren.ir.op import GroupOp, Op
 from ren.ir.call import get_output_slots
+from ren.polydist import PolyDist
 from ren.ring import RingSpec
 
 
@@ -68,7 +69,11 @@ specialized = _storage + rules([
         lambda n: isinstance(n.arg, ToRnsArg) and n.arg.limb_count > 0 and n.dtype is n.arg.ring.dtype,
     ),
     (pat.n(Op.FROM_RNS, (pat(Op.PARAM),), dtype=dtypes.uint32), lambda n: n.arg is None),
-    (pat.n(Op.RANDOM, (pat(Op.PARAM, dtype=dtypes.uint32),), dtype=dtypes.uints), lambda n: isinstance(n.arg, RandomArg)),
+    (pat.n(Op.PARAM, (), dtype=dtypes.uint64), lambda n: n.is_scalar_param or None),
+    (
+        pat.n(Op.RANDOM, (pat.key(Op.PARAM, dtype=dtypes.uint32), pat.stream(Op.PARAM, dtype=dtypes.uint64)), dtype=dtypes.uints),
+        lambda n, key, stream: isinstance(n.arg, PolyDist) and not key.is_scalar_param and stream.is_scalar_param,
+    ),
 ])
 
 modular = scalar + rules([
@@ -79,7 +84,7 @@ modular = scalar + rules([
 ])
 
 
-specialized_kernel = rules([(pat().sink(pat().store(pat(specialized_ops))), lambda: True)])
+_specialized_kernel = rules([(pat().sink(pat().store(pat(specialized_ops))), lambda: True)])
 
 
 def validate_kernel(nodes: Sequence[Node]) -> None:
@@ -87,7 +92,7 @@ def validate_kernel(nodes: Sequence[Node]) -> None:
     kernel = nodes[-1]
     if kernel.op is not Op.SINK:
         raise ValueError("kernel requires a SINK")
-    is_specialized = specialized_kernel.match(kernel) is True
+    is_specialized = _specialized_kernel.match(kernel) is True
     validate(nodes, specialized if is_specialized else modular)
     slots = [n.arg.slot for n in nodes if n.op is Op.PARAM]
     if len(set(slots)) != len(slots):

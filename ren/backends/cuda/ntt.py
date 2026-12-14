@@ -1,7 +1,6 @@
 from dataclasses import dataclass
 from functools import cache
 
-from ren.dtype import dtypes
 from ren.ring import RingSpec
 
 
@@ -71,25 +70,11 @@ def _build_radix8_ntt_schedule(ring: RingSpec, *, inverse: bool) -> tuple[NTTLau
     ]
     direction = "inverse" if inverse else "forward"
     phases = reversed(geometry) if inverse else geometry
+
+    def name(phase: int):
+        return f"ren_ntt_{direction}_radix8_phase{phase}<{ring.dtype.name},{str(lazy).lower()}>"
+
     return tuple(
-        NTTLaunchConfig(
-            f"ren_ntt_{direction}_radix8_phase{i}<{ring.dtype.name},{str(lazy).lower()}>",
-            grid,
-            block,
-            values_per_thread * block[0] * block[1] * ring.dtype.itemsize,
-            logm,
-            count,
-        )
+        NTTLaunchConfig(name(i), grid, block, values_per_thread * block[0] * block[1] * ring.dtype.itemsize, logm, count)
         for i, (grid, block, logm, count) in enumerate(phases)
     )
-
-
-@cache
-def _select_ntt_schedule(arch: str | None, ring: RingSpec, *, inverse: bool) -> tuple[NTTLaunchConfig, ...]:
-    """Select measured configurations; other layouts and small uint64 rings use merge."""
-    if arch == "sm_120" and ring.n == 65536:
-        # Measured on RTX PRO 6000 with 256-thread uint32 / 128-thread uint64 row tiles.
-        num_primes = len(ring.moduli)
-        if ring.dtype is dtypes.uint32 or (ring.dtype is dtypes.uint64 and num_primes >= 5):
-            return _build_radix8_ntt_schedule(ring, inverse=inverse)
-    return _build_merge_ntt_schedule(ring, inverse=inverse)

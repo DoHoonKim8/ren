@@ -84,10 +84,9 @@ __device__ __forceinline__ void ren_intt_butterfly(T &a, T &b, T w, T q,
  */
 template <typename T>
 __global__ void
-ren_ntt_forward_merge(const T *__restrict__ src, T *__restrict__ dst,
-                      const T *__restrict__ roots, const T *__restrict__ primes,
-                      const T *__restrict__ p_inv, int logn, int logm,
-                      int outer_iteration_count) {
+ren_ntt_forward_merge(const T *src, T *dst, const T *__restrict__ roots,
+                      const T *__restrict__ primes, const T *__restrict__ p_inv,
+                      int logn, int logm, int outer_iteration_count) {
   extern __shared__ T shared[];
 
 #if DEBUG >= 1
@@ -246,10 +245,11 @@ __device__ __forceinline__ void ren_ntt_radix8(T (&local)[8], const T *roots,
 // grid=(512/Columns,1,K), block=(16*Columns,1), shared=8192 bytes. The global layout, canonical
 // Montgomery residues, and in-place/out-of-place ABI match the merge kernel.
 template <typename T, bool Lazy = false>
-__global__ void ren_ntt_forward_radix8_phase0(
-    const T *__restrict__ src, T *__restrict__ dst, const T *__restrict__ roots,
-    const T *__restrict__ primes, const T *__restrict__ p_inv, int logn,
-    int logm, int outer_iteration_count) {
+__global__ void
+ren_ntt_forward_radix8_phase0(const T *src, T *dst, const T *__restrict__ roots,
+                              const T *__restrict__ primes,
+                              const T *__restrict__ p_inv, int logn, int logm,
+                              int outer_iteration_count) {
   constexpr int Columns = 64 / sizeof(T);
   extern __shared__ __align__(16) unsigned char phase0_shared_raw[];
   T *phase0_shared = reinterpret_cast<T *>(phase0_shared_raw);
@@ -326,10 +326,11 @@ __global__ void ren_ntt_forward_radix8_phase0(
 // dynamic shared memory=512*sizeof(T). Both in-place and out-of-place
 // launches are supported.
 template <typename T, bool Lazy = false>
-__global__ void ren_ntt_forward_radix8_phase1(
-    const T *__restrict__ src, T *__restrict__ dst, const T *__restrict__ roots,
-    const T *__restrict__ primes, const T *__restrict__ p_inv, int logn,
-    int logm, int outer_iteration_count) {
+__global__ void
+ren_ntt_forward_radix8_phase1(const T *src, T *dst, const T *__restrict__ roots,
+                              const T *__restrict__ primes,
+                              const T *__restrict__ p_inv, int logn, int logm,
+                              int outer_iteration_count) {
   extern __shared__ __align__(16) unsigned char radix8_shared_raw[];
   T *radix8_shared = reinterpret_cast<T *>(radix8_shared_raw);
   const int tid = threadIdx.x;
@@ -415,8 +416,7 @@ __global__ void ren_ntt_forward_radix8_phase1(
  */
 template <typename T>
 __global__ void
-ren_ntt_inverse_merge(const T *__restrict__ src, T *__restrict__ dst,
-                      const T *__restrict__ roots_inv,
+ren_ntt_inverse_merge(const T *src, T *dst, const T *__restrict__ roots_inv,
                       const T *__restrict__ primes, const T *__restrict__ p_inv,
                       const T *__restrict__ n_inv, int logn, int logm_final,
                       int outer_iteration_count) {
@@ -548,11 +548,12 @@ __device__ __forceinline__ void ren_intt_radix8(T (&local)[8], const T *roots,
 // Each shared-memory reader overwrites only its own previously read addresses;
 // the two barriers separate changes of ownership. Both aliasing modes work.
 template <typename T, bool Lazy = false>
-__global__ void ren_ntt_inverse_radix8_phase0(
-    const T *__restrict__ src, T *__restrict__ dst, const T *__restrict__ roots,
-    const T *__restrict__ primes, const T *__restrict__ p_inv,
-    const T *__restrict__ n_inv, int logn, int logm_final,
-    int outer_iteration_count) {
+__global__ void
+ren_ntt_inverse_radix8_phase0(const T *src, T *dst, const T *__restrict__ roots,
+                              const T *__restrict__ primes,
+                              const T *__restrict__ p_inv,
+                              const T *__restrict__ n_inv, int logn,
+                              int logm_final, int outer_iteration_count) {
   extern __shared__ __align__(16) unsigned char inverse_radix8_shared_raw[];
   T *inverse_radix8_shared = reinterpret_cast<T *>(inverse_radix8_shared_raw);
   const int tid = threadIdx.x;
@@ -615,11 +616,12 @@ __global__ void ren_ntt_inverse_radix8_phase0(
 // Tile 64 bytes per row, as in forward phase 0.
 // grid=(512/Columns,1,K), block=(16*Columns,1), shared=8192 bytes.
 template <typename T, bool Lazy = false>
-__global__ void ren_ntt_inverse_radix8_phase1(
-    const T *__restrict__ src, T *__restrict__ dst, const T *__restrict__ roots,
-    const T *__restrict__ primes, const T *__restrict__ p_inv,
-    const T *__restrict__ n_inv, int logn, int logm_final,
-    int outer_iteration_count) {
+__global__ void
+ren_ntt_inverse_radix8_phase1(const T *src, T *dst, const T *__restrict__ roots,
+                              const T *__restrict__ primes,
+                              const T *__restrict__ p_inv,
+                              const T *__restrict__ n_inv, int logn,
+                              int logm_final, int outer_iteration_count) {
   constexpr int Columns = 64 / sizeof(T);
   extern __shared__ __align__(16) unsigned char phase1_shared_raw[];
   T *phase1_shared = reinterpret_cast<T *>(phase1_shared_raw);

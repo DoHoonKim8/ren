@@ -149,7 +149,7 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, cuda_backen
     first, repeated, changed = (cuda_backend.make_kernel(call.body) for call in (first_call, repeated_call, changed_call))
     assert render.call_count == cuda_backend._compile.call_count == 2
     assert first is repeated
-    assert changed.specs[0].func is not first.specs[0].func
+    assert changed.func is not first.func
     rendered, changed_rendered = [call.args[0] for call in cuda_backend._compile.call_args_list]
     assert f"if (idx >= {ring.storage_size}ULL) return;" in rendered
     assert rendered != changed_rendered
@@ -164,7 +164,7 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, cuda_backen
             buf.spec = BufferSpec(dtype, ring.storage_size, "cuda:0")
             buf.ensure_allocated.return_value = buf
         args = first.args(call_args(first_call, lambda src: resolve_buffer(src, buffers)))
-        return [arg.value for arg in first.specs[0].args(args)]
+        return [arg.value for arg in args]
 
     assert addresses(100) == [100 + i for i in slots]
     assert addresses(200) == [200 + i for i in slots]

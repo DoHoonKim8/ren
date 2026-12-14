@@ -179,10 +179,6 @@ class Node(ScalarMixin, metaclass=CacheMeta):
 
     @staticmethod
     def random(dist: PolyDist, ring: RingSpec, rng: ChaChaRng) -> Node:
-        from ren.engine.realize import capturing
-
-        if capturing:
-            raise RuntimeError("Random number generation during jit capture is not supported")
         if dist.n != ring.n:
             raise ValueError(f"Ring degree mismatch: {ring.n} != {dist.n}")
         stream_id = rng.reserve()

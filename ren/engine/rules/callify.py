@@ -5,9 +5,13 @@ from ren.engine.pattern import Gate, RuleSet, pat, rewrite, rules
 from ren.ir import Node, Op, ParamArg
 
 
+_param = pat.param(Op.PARAM)
+_alloc = pat.alloc(Op.ALLOC)
+
+
 def number_allocs() -> RuleSet:
     slots = count(-1, -1)
-    return rules([(pat.node(Op.ALLOC), lambda node: Gate(node.replace(arg=ParamArg(next(slots), node.arg.size, node.arg.device))))])
+    return rules([(_alloc, lambda alloc: Gate(alloc.replace(arg=ParamArg(next(slots), alloc.arg.size, alloc.arg.device))))])
 
 
 def capture(bindings: list[Node]) -> RuleSet:
@@ -41,14 +45,9 @@ def instantiate(sources: Sequence[Node], held: Collection[Node] = ()) -> RuleSet
         make = Node.new_buffer if alloc in held else Node.alloc
         return Gate(make(alloc.device, alloc.size, alloc.dtype))
 
-    return rules([(pat.param(Op.PARAM), bind_param), (pat.alloc(Op.ALLOC), bind_alloc)])
+    return rules([(_param, bind_param), (_alloc, bind_alloc)])
 
 
-def _instantiate_call(call: Node) -> Node | None:
-    body = call.body
-    if body.op is not Op.LINEAR:
-        return None
-    return rewrite(body, instantiate(call.inputs), bottom_up=True)
-
-
-resolve_calls = rules([(pat.call(Op.CALL), _instantiate_call)])
+resolve_calls = rules([
+    (pat.call(Op.CALL, src=(pat(Op.LINEAR), ...)), lambda call: rewrite(call.body, instantiate(call.inputs))),
+])

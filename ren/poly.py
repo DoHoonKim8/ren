@@ -253,6 +253,8 @@ class Poly(OpMixin):
     @classmethod
     def rand(cls, dist: PolyDist, ring: RingSpec, *, rng: ChaChaRng | None = None) -> Poly:
         """Create a polynomial with coefficients drawn from the given distribution."""
+        if capturing:
+            raise RuntimeError("Random number generation during jit capture is not supported")
         if rng is None:
             rng = global_rng()
         node = Node.random(rng=rng, dist=dist, ring=ring)
