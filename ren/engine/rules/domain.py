@@ -111,4 +111,4 @@ def bind_inputs(call: Node) -> Node:
         source = inputs[param.arg.slot]
         return node.replace(arg=(source.ring, source.domain)) if source.ring is not None else None
 
-    return call.src[0].map(resolve)
+    return call.body.map(resolve)

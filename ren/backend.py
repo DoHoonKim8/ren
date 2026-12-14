@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from typing import Any, Protocol
 
 from ren.allocator import Allocator
@@ -9,8 +9,12 @@ from ren.ir.node import Node
 from ren.random import ChaChaRng
 
 
-class Renderer(Protocol):
+class Renderer(Hashable, Protocol):
     supported_dtypes: frozenset[DType]
+
+    def render(self, nodes: tuple[Node, ...]) -> str | None:
+        """Emit source for a lowered kernel, or return None when the backend handles the SINK directly."""
+        ...
 
 
 class GraphRunner(Protocol):
@@ -51,8 +55,8 @@ class Backend(ABC):
     def set_default_rng(self, rng: ChaChaRng): ...
 
     @abstractmethod
-    def make_kernel(self, ast: Node) -> Callable[[Sequence[Any]], None]:
-        """Build a lowered compute SINK into a kernel that takes resolved runtime arguments."""
+    def make_kernel(self, body: Node) -> Callable[[Sequence[Any]], None]:
+        """Return a kernel that takes resolved runtime arguments."""
         ...
 
 

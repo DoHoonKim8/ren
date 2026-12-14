@@ -456,7 +456,7 @@ def rewrite(
         src = tuple(results[source] for source in sources)
         # Preserve the callable body while rebuilding its argument bindings.
         if not enter_calls and cur.op is Op.CALL:
-            src = (cur.src[0], *src)
+            src = (cur.body, *src)
         if src != cur.src:
             cur = cur.replace(src=src)
 

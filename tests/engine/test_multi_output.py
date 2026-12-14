@@ -5,8 +5,7 @@ from ren.buffer import Buffer, BufferSpec
 from ren.device import Device
 from ren.dtype import dtypes
 from ren.ir import Node, Op
-from ren.ir.node import ParamArg
-from ren.kernel import KernelInfo
+from ren.ir.node import KernelInfo, ParamArg
 from ren.ring import Domain
 from tests.utils import large_prime_ring, run_kernel
 

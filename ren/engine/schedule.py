@@ -30,7 +30,7 @@ def _schedule_calls() -> pattern.RuleSet:
     outputs: dict[tuple[Node, Node], Node] = {}
 
     def schedule_call(call: Node) -> Gate | None:
-        body = call.src[0]
+        body = call.body
         if body.op is not Op.SINK or body.arg is not None:
             return None
         linear, slots = _schedule_function(rules.domain.bind_inputs(call), DOT_TILE.value)
@@ -88,10 +88,10 @@ def schedule(root: Node) -> tuple[Node, dict[Node, Node]]:
     root = rewrite(root, rules.resolve_calls, name="resolve_calls")
     linear, output_nodes = root.src[0], root.src[1:]
     calls = (node for node in linear.toposort() if node.op is Op.CALL)
-    linear = Node(Op.LINEAR, src=tuple(call.src[0].call(*(arg.buffer_binding for arg in call.inputs)) for call in calls))
+    linear = Node(Op.LINEAR, src=tuple(call.body.call(*(arg.buffer_binding for arg in call.inputs)) for call in calls))
     if DEBUG:
-        for kernel in linear.src:
-            assert all(n.op is not Op.BUFFER for n in kernel.src[0].toposort(enter_calls=True)), "CALL body must not contain BUFFER nodes"
+        for call in linear.src:
+            assert all(n.op is not Op.BUFFER for n in call.body.toposort(enter_calls=True)), "CALL body must not contain BUFFER nodes"
 
     if DEBUG >= 2:
         print(f"schedule: ops={len(linear.src)}")

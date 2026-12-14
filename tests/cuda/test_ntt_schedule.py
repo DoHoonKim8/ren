@@ -5,9 +5,9 @@ import pytest
 
 from ren.backends.cuda.ntt import NTTLaunchConfig, _build_merge_ntt_schedule, _select_ntt_schedule
 from ren.dtype import dtypes
+from ren.engine.codegen import to_program
 from ren.ir import Op
-from ren.ir.node import Node, ParamArg
-from ren.kernel import KernelInfo
+from ren.ir.node import KernelInfo, Node, ParamArg
 from tests.utils import _ring
 
 
@@ -93,14 +93,16 @@ def test_ntt_launch_functions_geometry_and_buffer_slots(dtype, k, inverse, monke
     funcs = {phase.kernel_name: object() for phase in schedule}
     monkeypatch.setattr(backend, "_compile", lambda source, name: funcs[name])
     monkeypatch.setattr(cuda, "ctx_set_current", Mock())
-    first, second = (backend.make_kernel(body).specs for body in bodies)
+    programs = [to_program(body, backend.renderer) for body in bodies]
+    first, second = (backend.make_kernel(program).specs for program in programs)
     for i, (a, b, phase) in enumerate(zip(first, second, schedule, strict=True)):
         assert a.func is b.func is funcs[phase.kernel_name]
         assert a.grid == b.grid == (*phase.grid_xy, k)
         assert a.block == b.block == phase.block
         assert a.shared_mem == b.shared_mem == phase.shared_bytes
-        assert a.buf_indices == ((0, 1) if i == 0 else (1, 1))
-        assert b.buf_indices == ((0, 2) if i == 0 else (2, 2))
+        for program, launch, out in zip(programs, (a, b), (1, 2), strict=True):
+            slots = tuple(program.arg.params[idx].arg.slot for idx in launch.arg_indices)
+            assert slots == ((0, out) if i == 0 else (out, out))
         assert [arg.value for arg in a.fixed_args[-3:]] == [16, phase.logm, phase.outer_count]
 
 

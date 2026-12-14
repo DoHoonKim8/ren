@@ -9,7 +9,6 @@ from flint import acb, arb
 
 from ren.bigfloat import BigFloat
 from ren.dtype import dtypes
-from ren.engine.realize import call_op
 from ren.engine.schedule import schedule
 from ren.ir import Node, Op
 from ren.poly import Poly
@@ -32,7 +31,7 @@ from ren.ckks import encoding
 from ren.ckks.encoding import flint_precision
 from ren.ckks.utils import select_moduli
 from ren.ckks.errors import InvalidParameterError
-from tests.utils import random_ciphertext, random_complex_with_norm, random_values_with_norm
+from tests.utils import call_op, random_ciphertext, random_complex_with_norm, random_values_with_norm
 from tests.ckks.params import non_prefix_params, small_params
 
 

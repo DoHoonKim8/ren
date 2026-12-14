@@ -4,9 +4,9 @@ from collections.abc import Iterable, Sequence
 
 from ren.dtype import dtypes
 from ren.engine.pattern import RuleSet, pat, rules
-from ren.ir.node import Node, ParamArg, RandomArg, ToRingArg, ToRnsArg
+from ren.ir.node import KernelInfo, Node, ParamArg, ProgramInfo, RandomArg, ToRingArg, ToRnsArg
 from ren.ir.op import GroupOp, Op
-from ren.kernel import KernelInfo, get_output_slots
+from ren.ir.call import get_output_slots
 from ren.ring import RingSpec
 
 
@@ -18,6 +18,7 @@ def validate(nodes: Iterable[Node], ruleset: RuleSet) -> None:
 
 scheduled_call = rules([
     (pat(Op.CALL, src=(pat.body(Op.SINK), ...)), lambda body: isinstance(body.arg, KernelInfo)),
+    (pat(Op.CALL, src=(pat.body(Op.PROGRAM), ...)), lambda body: isinstance(body.arg, ProgramInfo)),
     (pat(Op.CALL, (pat(Op.COPY, (pat(), pat.dev(Op.DEVICE))), pat.dst, pat())), lambda dev, dst: dst.device == dev.arg),
 ])
 
@@ -28,7 +29,7 @@ _indexed_output = pat(Op.PARAM).index(pat(dtype=dtypes.index))
 _storage = rules([
     (pat.n(Op.STORE, (pat.target, pat.value)), lambda n, target, value: None if n.dtype is target.dtype is value.dtype else False),
     (pat.n(Op.SINK, pat(Op.STORE)), lambda n: isinstance(n.arg, KernelInfo) and n.arg.ring is not None and bool(n.src)),
-    (pat.n(Op.PARAM, (), dtype=dtypes.uints), lambda n: isinstance(n.arg, ParamArg)),
+    (pat.n(Op.PARAM, (), dtype=dtypes.uints), lambda n: True if isinstance(n.arg, ParamArg) and n.arg.size is not None else None),
     (pat.n(Op.DEVICE, (), dtype=dtypes.void), lambda n: isinstance(n.arg, str)),
     (pat.n(Op.GIDX, (), dtype=dtypes.index), lambda n: n.arg in (None, 0)),
     (pat.n(Op.INDEX, (pat.buf({Op.PARAM, Op.CONST_ARRAY}), pat(dtype=dtypes.index))), lambda n, buf: n.dtype is buf.dtype),
@@ -78,7 +79,7 @@ modular = scalar + rules([
 ])
 
 
-_specialized_kernel = rules([(pat().sink(pat().store(pat(specialized_ops))), lambda: True)])
+specialized_kernel = rules([(pat().sink(pat().store(pat(specialized_ops))), lambda: True)])
 
 
 def validate_kernel(nodes: Sequence[Node]) -> None:
@@ -86,7 +87,7 @@ def validate_kernel(nodes: Sequence[Node]) -> None:
     kernel = nodes[-1]
     if kernel.op is not Op.SINK:
         raise ValueError("kernel requires a SINK")
-    is_specialized = _specialized_kernel.match(kernel) is True
+    is_specialized = specialized_kernel.match(kernel) is True
     validate(nodes, specialized if is_specialized else modular)
     slots = [n.arg.slot for n in nodes if n.op is Op.PARAM]
     if len(set(slots)) != len(slots):

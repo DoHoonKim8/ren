@@ -38,7 +38,7 @@ class Op(IntEnum):
     SHR = auto()  # Logical right shift by src[1] in [0, width)
 
     # -- Kernel IR: indexing + memory ops in lowered kernels --
-    PARAM = auto()  # Positional buffer parameter in an opaque function or call body
+    PARAM = auto()  # Positional storage or by-value scalar parameter in a call body
     CONST_ARRAY = auto()  # Immutable typed values addressed by INDEX/LOAD
     GIDX = auto()  # Global thread index (arg=dim: 0=X, 1=Y; None for 1D)
     INDEX = auto()  # Pointer arithmetic: INDEX(slot, idx_expr) computes address
@@ -56,6 +56,8 @@ class Op(IntEnum):
     AS_RING = auto()  # Metadata wrapper: attaches ring + domain without changing storage
     CALL = auto()  # Callable body and positional input/output bindings: src=(body, bindings...)
     LINEAR = auto()  # Ordered sequence of CALLs
+    PROGRAM = auto()  # Device kernel with sources (SINK, optional SOURCE) and launch metadata in ProgramInfo
+    SOURCE = auto()  # Rendered kernel source
     AFTER = auto()  # Dependency edge: AFTER(value, *deps) passes through value after deps complete
 
     # -- Randomness --

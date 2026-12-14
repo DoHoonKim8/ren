@@ -5,7 +5,7 @@ from ren.dtype import DType, dtypes
 from ren.engine.pattern import pat, rules
 from ren.ir import Op
 from ren.ir.node import Node
-from ren.kernel import get_output_slots, kernel_params
+from ren.ir.call import get_output_slots
 
 
 def _c_type(dtype: DType) -> str:
@@ -58,17 +58,6 @@ def c_array(name: str, values, dtype: str) -> str:
     return f"{dtype} {name}[] = {{{arr}}};"
 
 
-def _params(nodes: Sequence[Node], names: dict[Node, str]) -> str:
-    outputs = set(get_output_slots(nodes[-1]))
-    parts = []
-    for param in kernel_params(nodes):
-        writable = param.arg.slot in outputs
-        const = "" if writable else "const "
-        restrict = "" if writable else "__restrict__ "
-        parts.append(f"{const}{param.dtype.name}* {restrict}{names[param]}")
-    return ", ".join(parts)
-
-
 class CStyleRenderer:
     """Renders a lowered kernel's scalar program as C statements over `idx`.
 
@@ -79,24 +68,26 @@ class CStyleRenderer:
 
     def render_body(self, nodes: Sequence[Node]) -> tuple[list[str], str, list[str]]:
         """Return the table declarations, the parameter list, and the statements for element `idx`."""
-        tables = {n: f"table{i}" for i, n in enumerate(n for n in nodes if n.op is Op.CONST_ARRAY)}
-        lines, expr_for = self._render_expr(nodes, tables)
-        arrays = [c_array(name, node.arg, _c_type(node.dtype)) for node, name in tables.items()]
-        return arrays, _params(nodes, expr_for), lines
-
-    def _render_expr(self, program: Sequence[Node], tables: dict[Node, str]) -> tuple[list[str], dict[Node, str]]:
-        materialize = {s for n in program if n.op is Op.AFTER for s in n.src[1:]}
-        expr_for = tables.copy()
+        outputs = set(get_output_slots(nodes[-1]))
+        materialize = {s for n in nodes if n.op is Op.AFTER for s in n.src[1:]}
+        child_count = Counter(child for n in nodes for child in n.src if n.op is not Op.CAST or child.op is not Op.CONST)
+        expr_for: dict[Node, str] = {}
+        tables: list[str] = []
+        params: list[str] = []
         lines: list[str] = []
-        child_count = Counter(child for n in program for child in n.src if n.op is not Op.CAST or child.op is not Op.CONST)
 
-        for n in program:
+        for n in nodes:
             if n.op is Op.PARAM:
-                expr_for[n] = f"buf{n.arg.slot}"
+                name = expr_for[n] = f"buf{n.arg.slot}"
+                params.append(f"{n.dtype.name}* {name}" if n.arg.slot in outputs else f"const {n.dtype.name}* __restrict__ {name}")
+                continue
+            if n.op is Op.CONST_ARRAY:
+                name = expr_for[n] = f"table{len(tables)}"
+                tables.append(c_array(name, n.arg, _c_type(n.dtype)))
                 continue
             if n.op is Op.CONST and child_count[n]:
                 raise ValueError("Rendering requires a concrete dtype for weakint operands")
-            if n.op in {Op.CONST, Op.CONST_ARRAY, Op.SINK, Op.DEVICE}:
+            if n.op in {Op.CONST, Op.SINK, Op.DEVICE}:
                 continue
             if n.op is Op.AFTER:
                 expr = expr_for[n.src[0]]
@@ -115,7 +106,7 @@ class CStyleRenderer:
                 lines.append(f"{_c_type(n.dtype)} {var} = {expr};")
                 expr_for[n] = var
 
-        return lines, expr_for
+        return tables, ", ".join(params), lines
 
 
 __all__ = ["CStyleRenderer", "cstyle_rules"]

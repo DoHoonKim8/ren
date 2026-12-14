@@ -2,8 +2,7 @@ import pytest
 
 from ren.dtype import dtypes
 from ren.engine.memory import plan_memory
-from ren.ir.node import Node, ParamArg
-from ren.kernel import KernelInfo
+from ren.ir.node import KernelInfo, Node, ParamArg
 from ren.ring import Domain
 from ren.engine.schedule import schedule
 from ren.engine.realize import call_buffers, compile_linear
@@ -75,7 +74,7 @@ def test_memory_planner_optimizes_buffer_view_storage():
     binding = next(source for call in linear.src for source in call.inputs if source.op is Op.BUFFER_VIEW)
     assert binding.storage_base.op is Op.ALLOC
 
-    calls = compile_linear(plan(linear)).src
+    calls = compile_linear(linear).src
 
     call, slot = next((call, slot) for call in calls for slot, source in enumerate(call.inputs) if source.op is Op.BUFFER_VIEW)
     source = call.inputs[slot].storage_base.buffer

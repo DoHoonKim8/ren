@@ -13,9 +13,9 @@ from ren.backends.cuda.kernels import load_kernel
 from ren.backends.cuda.ntt import _build_merge_ntt_schedule
 from ren.buffer import Buffer
 from ren.dtype import dtypes
+from ren.engine.codegen import to_program
 from ren.ir import Op
-from ren.ir.node import Node, ParamArg
-from ren.kernel import KernelInfo
+from ren.ir.node import KernelInfo, Node, ParamArg
 from ren.ring import RingSpec
 from tests.utils import _ring
 
@@ -64,10 +64,12 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
     merge = backend._compile(source, f"ren_ntt_{direction}_merge<{coeff_type}>")
     slot = Node(Op.PARAM, dtype, arg=ParamArg(0, ring.storage_size, backend.device))
     output = Node(Op.PARAM, dtype, arg=ParamArg(1, ring.storage_size, backend.device))
-    launches, recovery_launches = (
-        backend.make_kernel(Node(Op.SINK, src=(output.store(Node(op, dtype, (slot,))),), arg=KernelInfo(backend.device, ring))).specs
-        for op in ((Op.INTT, Op.NTT) if inverse else (Op.NTT, Op.INTT))
-    )
+
+    def launches_for(op: Op):
+        sink = Node.sink(output.store(Node(op, dtype, (slot,)))).replace(arg=KernelInfo(backend.device, ring))
+        return backend.make_kernel(to_program(sink, backend.renderer)).specs
+
+    launches, recovery_launches = (launches_for(op) for op in ((Op.INTT, Op.NTT) if inverse else (Op.NTT, Op.INTT)))
     assert len(launches) == len(recovery_launches) == 2
     phase0, phase1 = launches
     use_radix8 = backend.arch == "sm_120" and n == 65536 and (dtype is dtypes.uint32 or len(moduli) >= 5)

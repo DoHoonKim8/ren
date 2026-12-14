@@ -11,7 +11,6 @@ from ren import function, realize
 from ren.allocator import BufferSpec
 from ren.buffer import Buffer
 from ren.dtype import dtypes
-from ren.engine.realize import call_op
 from ren.engine.schedule import schedule
 from ren.ir import Node
 from ren.ir.node import from_rns_limb_count
@@ -19,7 +18,7 @@ from ren.poly import Poly
 from ren.ir import Op
 from ren.polydist import DiscreteGaussian
 from ren.ring import Domain, Residue, RingSpec
-from tests.utils import _ring, large_prime_ring, mixed_prime_ring, neg_convolve
+from tests.utils import _ring, call_op, large_prime_ring, mixed_prime_ring, neg_convolve
 
 RING_DEGREES = [2**2, 2**10, 2**16]
 DEGREE_DTYPE_CASES = [pytest.param(n, dtypes.uint64, id=f"{n}-uint64") for n in RING_DEGREES] + [pytest.param(256, dtypes.uint32, id="256-uint32")]

@@ -26,7 +26,7 @@ def plan_memory(linear: Node) -> dict[Node, Node]:
 
     for ki, call in enumerate(linear.src):
         allocs = [base for source in call.inputs if (base := source.storage_base).op is Op.ALLOC]
-        if call.src[0].op is Op.COPY:
+        if call.body.op is Op.COPY:
             copy_allocs.update(allocs)
         for alloc in allocs:
             if alloc not in first_use:

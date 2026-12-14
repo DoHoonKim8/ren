@@ -65,17 +65,47 @@ class recursive_property[TNode: Node, TValue]:
         return node.__dict__[self.attrname]
 
 
+@dataclass(frozen=True, slots=True)
+class KernelInfo:
+    """Kernel metadata attached to compute SINK roots."""
+
+    device: str
+    ring: RingSpec | None = None  # Ring for inputs
+    domain: Domain | None = None  # Domain for CONST expansion (NTT=broadcast, COEFF=sparse)
+    name: str = "ren_kernel"
+
+
+@dataclass(frozen=True, slots=True)
+class ProgramInfo:
+    """Launch metadata for a PROGRAM.
+
+    The SINK names the kernel. Compiled backends also attach the rendered SOURCE.
+    Parameters select positional CALL operands in launch order.
+    """
+
+    params: tuple[Node, ...]
+    outs: tuple[int, ...]  # CALL slots the kernel writes
+    threads: int = 0  # Thread count for a 1-D launch with a backend-selected block size
+    global_size: tuple[int, ...] = ()  # Explicit launch dimensions, used when threads is 0
+    local_size: tuple[int, ...] = ()
+    shared_mem: int = 0
+
+
 @dataclass(frozen=True, slots=True, order=True)
 class ParamArg:
-    """Storage identity, extent, device, and optional backing buffer."""
+    """Slot with an extent and device for storage, or just a slot for a by-value parameter."""
 
     slot: int
-    size: int
-    device: str
+    size: int | None = None
+    device: str | None = None
     buffer: Buffer | None = None
 
     def __post_init__(self) -> None:
-        if self.size <= 0:
+        if (self.size is None) != (self.device is None):
+            raise ValueError("storage size and device must be supplied together")
+        if self.size is None and self.buffer is not None:
+            raise ValueError("a by-value parameter cannot have a backing buffer")
+        if self.size is not None and self.size <= 0:
             raise ValueError("storage size must be positive")
 
 
@@ -171,10 +201,16 @@ class Node(ScalarMixin, metaclass=CacheMeta):
     def param(slot: int, source: Node) -> Node:
         if slot < 0:
             raise ValueError("parameter slot must be non-negative")
+        if source.is_scalar_param or source.op in {Op.CONST, Op.CAST} and source.const_val is not None:
+            return Node(Op.PARAM, source.dtype, arg=ParamArg(slot))
         return Node(Op.PARAM, source.dtype, arg=ParamArg(slot, source._storage_size(), source.device))
 
+    @property
+    def is_scalar_param(self) -> bool:
+        return self.op is Op.PARAM and isinstance(self.arg, ParamArg) and self.arg.size is None
+
     def call(self, *inputs: Node) -> Node:
-        """Call a body with supplied input and output storage."""
+        """Bind storage and by-value operands in positional slot order."""
         return Node(Op.CALL, src=(self, *inputs))
 
     @staticmethod
@@ -226,10 +262,10 @@ class Node(ScalarMixin, metaclass=CacheMeta):
 
     @property
     def size(self) -> int:
-        if self.op in GroupOp.Defines:
+        if self.op in GroupOp.Defines and not self.is_scalar_param:
             return self.arg.size
 
-        raise RuntimeError(f"size is only defined for BUFFER, ALLOC and PARAM nodes, not {self.op}")
+        raise RuntimeError(f"size requires a storage reference, got {self.op}")
 
     def _storage_size(self, ring: RingSpec | None = None) -> int:
         """Element count for this node's materialized buffer."""
@@ -467,7 +503,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         n = self.base
         while n.op is Op.BUFFER_VIEW or n.view_offset is not None:
             n = n.src[0].base
-        return n.op in GroupOp.Defines
+        return n.op in GroupOp.Defines and not n.is_scalar_param
 
     def copy_to_device(self, device: str):
         return Node(Op.COPY, self.dtype, src=(self, Node(Op.DEVICE, arg=device)))
@@ -495,6 +531,13 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         if op is self.op and dtype is self.dtype and src == self.src and (arg is self.arg or arg == self.arg):
             return self
         return Node(op, dtype, src, arg)
+
+    @property
+    def body(self) -> Node:
+        """Return the node invoked by this CALL."""
+        if self.op is not Op.CALL:
+            raise RuntimeError(f"{self.op} has no call body")
+        return self.src[0]
 
     @property
     def inputs(self) -> tuple[Node, ...]:
@@ -543,7 +586,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
                 continue
             src = tuple(replacements[source] for source in sources)
             if not enter_calls and node.op is Op.CALL:
-                src = (node.src[0], *src)
+                src = (node.body, *src)
             replacements[node] = node if src == node.src else node.replace(src=src)
         return replacements[self]
 
@@ -672,6 +715,8 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         return "[" + ", ".join(str(node_map[s]) for s in self.src) + "]"
 
     def _format_arg(self) -> str:
+        if self.is_scalar_param:
+            return f"scalar {self.arg.slot}"
         if self.op is Op.CONST:
             return _format_int(self.arg)
         if self.op in GroupOp.Defines:

@@ -4,9 +4,10 @@ from typing import Any
 
 from ren.buffer import Buffer
 from ren.device import Device
-from ren.engine.codegen import lower_kernel
+from ren.engine.codegen import to_program
 from ren.engine.memory import plan_memory
 from ren.ir import Op, spec
+from ren.ir.call import buffer_bindings, program_bindings
 from ren.ir.node import Node
 from ren.prof import trace
 
@@ -51,13 +52,13 @@ def resolve_buffer(node: Node, bindings: Sequence[Buffer]) -> Buffer:
 
 
 def call_buffers(call: Node, bindings: Sequence[Buffer] = ()) -> list[Buffer]:
-    """Resolve a CALL's positional buffer arguments."""
-    return [src.buffer if src.op is Op.BUFFER else resolve_buffer(src, bindings) for src in call.inputs]
+    """Resolve the storage operands of a CALL."""
+    return [src.buffer if src.op is Op.BUFFER else resolve_buffer(src, bindings) for _, src in buffer_bindings(call)]
 
 
 def call_args(call: Node, get_buffer: Callable[[Node], Buffer]) -> list[Any]:
     """Resolve the operands passed to a compute kernel."""
-    return [get_buffer(src).ensure_allocated()._buf for src in call.inputs]
+    return [resolve_scalar(src) if param.is_scalar_param else get_buffer(src).ensure_allocated()._buf for param, src in program_bindings(call)]
 
 
 def copy_buffers(call: Node, bindings: Sequence[Buffer]) -> tuple[Buffer, Buffer]:
@@ -65,12 +66,10 @@ def copy_buffers(call: Node, bindings: Sequence[Buffer]) -> tuple[Buffer, Buffer
     return dst.ensure_allocated(), src.ensure_allocated()
 
 
-def call_op(call: Node) -> Op:
-    """Return the operation computed by a CALL body."""
-    body = call.src[0]
-    if body.op is Op.SINK and body.src and body.src[0].op is Op.STORE:
-        return body.src[0].src[1].op
-    return body.op
+def resolve_scalar(node: Node) -> int:
+    if node.op in {Op.CONST, Op.CAST} and (value := node.const_val) is not None:
+        return value
+    raise TypeError(f"expected a scalar constant, got {node.op}")
 
 
 # Scheduled calls collected by the active JIT capture.
@@ -87,20 +86,21 @@ def compile_linear(linear: Node) -> Node:
     return compile_programs(linear.substitute(plan_memory(linear)))
 
 
+def _compile_call(call: Node) -> Node:
+    if call.body.op is Op.COPY:
+        return call
+    backend = Device[call.device]
+    program = to_program(call.body, backend.renderer)
+    with trace(f"make_kernel:{program.src[0].arg.name}", device=call.device):
+        backend.make_kernel(program)
+    return program.call(*call.inputs)
+
+
 def compile_programs(linear: Node) -> Node:
-    """Lower compute calls and build their kernels after storage has been bound."""
-    spec.validate(linear.src, spec.scheduled_call)
-    calls = []
-    for call in linear.src:
-        body = call.src[0]
-        if body.op is Op.SINK:
-            backend = Device[body.arg.device]
-            with trace(f"make_kernel:kernel_{call_op(call).name.lower()}", device=body.arg.device):
-                body = lower_kernel(body, backend.renderer.supported_dtypes)
-                backend.make_kernel(body)
-            call = body.call(*call.inputs)
-        calls.append(call)
-    return linear.replace(src=tuple(calls))
+    """Build programs for scheduled calls after storage has been bound."""
+    with trace("compile_programs"):
+        spec.validate(linear.src, spec.scheduled_call)
+        return linear.replace(src=tuple(_compile_call(call) for call in linear.src))
 
 
 def _copy(dst: Buffer, src: Buffer) -> None:
@@ -117,7 +117,7 @@ def _copy(dst: Buffer, src: Buffer) -> None:
 
 def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:
     """Run a compiled CALL with its buffer arguments resolved against the current bindings."""
-    body = call.src[0]
+    body = call.body
     if body.op is Op.COPY:
         _copy(*copy_buffers(call, bindings))
     else:

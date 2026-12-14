@@ -12,7 +12,7 @@ from ren.context import DEBUG
 from ren.device import Device
 from ren.engine.realize import call_args, copy_buffers, resolve_buffer, run_call, unwrap_view
 from ren.ir import Node, Op
-from ren.kernel import get_output_slots
+from ren.ir.call import buffer_bindings, get_output_slots, program_bindings
 
 from . import api as cuda
 from .queue import Signal
@@ -119,8 +119,8 @@ def _compute_deps(calls: Sequence[Node], buffers: dict[Node, Buffer]) -> list[li
     readers: dict[Buffer, _IntervalPartition] = defaultdict(_IntervalPartition)
     deps: list[list[int]] = []
     for idx, call in enumerate(calls):
-        accesses = {slot: ranges[src] for slot, src in enumerate(call.inputs)}
-        outs = get_output_slots(call.src[0])
+        accesses = {slot: ranges[src] for slot, src in buffer_bindings(call)}
+        outs = get_output_slots(call.body)
         written = (accesses[slot] for slot in outs)
         cur_deps = {dep for base, start, end in accesses.values() for dep in writers[base].overlapping(start, end)}
         cur_deps.update(dep for base, start, end in written for dep in readers[base].overlapping(start, end))
@@ -137,7 +137,7 @@ def _compute_deps(calls: Sequence[Node], buffers: dict[Node, Buffer]) -> list[li
 
 
 def _queue_id(call: Node) -> int:
-    return 1 if call.src[0].op is Op.COPY else 0
+    return 1 if call.body.op is Op.COPY else 0
 
 
 def _build_queue_sync(
@@ -206,7 +206,7 @@ class CUDAQueueGraphRunner:
         device = calls[0].device
         assert Device.is_cuda(device), f"{device!r} is not a CUDA device"
         self.backend: CUDABackend = Device[device]
-        inputs = dict.fromkeys(src for call in calls for src in call.inputs)
+        inputs = dict.fromkeys(src for call in calls for _, src in buffer_bindings(call))
         # Peer allocation can change the current context. Allocate before selecting the graph's context.
         buffers = {src: resolve_buffer(src, bindings).ensure_allocated() for src in inputs}
 
@@ -242,23 +242,22 @@ class CUDAQueueGraphRunner:
         return self._binding_indices.setdefault(binding, len(self._binding_indices))
 
     def _add_kernel_nodes(self, dep_nodes: list[Any], call: Node, buffers: dict[Node, Buffer]) -> Any:
-        inputs = call_args(call, buffers.__getitem__)
+        program = self.backend.make_kernel(call.body)
+        values = call_args(call, buffers.__getitem__)
+        binding_indices = [None if p.is_scalar_param else self._binding_index(src) for p, src in program_bindings(call)]
         prev = None
-        for spec in self.backend.make_kernel(call.src[0]).specs:
-            args = spec.args(inputs)
+        for spec in program.specs:
+            # Each phase needs its own pointer cells so replay detects changes independently.
+            args = spec.args(program.args(values))
             params, param_array = cuda.make_kernel_node_params(spec.func, spec.grid, spec.block, args, spec.shared_mem)
             node = cuda.graph_add_kernel_node(self._graph, dep_nodes if prev is None else [prev], params)
-            dynamic_args = [
-                (arg_pos, binding_idx)
-                for arg_pos, buf_idx in enumerate(spec.buf_indices)
-                if (binding_idx := self._binding_index(call.src[buf_idx + 1])) is not None
-            ]
+            dynamic_args = [(pos, idx) for pos, i in enumerate(spec.arg_indices) if (idx := binding_indices[i]) is not None]
             # CUDA copies arguments when adding the node; retain only state needed for replay updates.
             if dynamic_args:
                 self._kernel_nodes.append(_KernelNodeState(node=node, params=params, param_array=param_array, args=args, dynamic_args=dynamic_args))
             prev = node
         if prev is None:
-            raise ValueError("SINK call has no kernel specs")
+            raise ValueError("CUDA program has no launches")
         return prev
 
     def _add_copy_node(self, dep_nodes: list[Any], src_copies: dict[CUDABackend, list[Any]], call: Node, dst: Buffer, src: Buffer) -> Any:
@@ -326,7 +325,7 @@ class CUDAQueueGraphRunner:
 
             for idx, call in enumerate(self.calls):
                 dep_nodes = [unit_nodes[d] for d in deps[idx]]
-                if call.src[0].op is Op.COPY:
+                if call.body.op is Op.COPY:
                     dst, src = call.inputs
                     node = self._add_copy_node(dep_nodes, src_copies, call, buffers[dst], buffers[src])
                 else:
@@ -346,7 +345,7 @@ class CUDAQueueGraphRunner:
                 self._owned_signals.append(self._staging_event)
                 self._staging_event.record(self.backend.compute_queue.stream)
             if DEBUG >= 1:
-                print(f"graph runner: instantiated {len(self.calls)} calls ({sum(c.src[0].op is Op.COPY for c in self.calls)} copies)")
+                print(f"graph runner: instantiated {len(self.calls)} calls ({sum(c.body.op is Op.COPY for c in self.calls)} copies)")
         except Exception as e:
             tb = traceback.format_exc()
             warnings.warn(f"CUDA graph construction failed, falling back to queue mode: {e}\n{tb}", stacklevel=2)
@@ -382,7 +381,7 @@ class CUDAQueueGraphRunner:
             for sig in self.unit_waits[idx]:
                 q.wait(sig)
 
-            if call.src[0].op is Op.COPY:
+            if call.body.op is Op.COPY:
                 self._dispatch_copy_queue(*copy_buffers(call, bindings))
             else:
                 run_call(call, bindings)

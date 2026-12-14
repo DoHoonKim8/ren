@@ -10,8 +10,7 @@ from ren.dtype import dtypes
 from ren.engine.codegen import lower_kernel
 from ren.engine.rules.modular import mod_add, mod_sub, mont_mul
 from ren.ir import Node, Op
-from ren.ir.node import ParamArg
-from ren.kernel import KernelInfo
+from ren.ir.node import KernelInfo, ParamArg
 from ren.ring import Domain
 from ren.ckks.utils import get_prev_prime
 from tests.utils import eval_scalar, mixed_prime_ring, run_kernel

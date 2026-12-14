@@ -1,4 +1,3 @@
-from ren.engine.codegen import lower_kernel
 import operator
 
 import pytest
@@ -7,17 +6,18 @@ from ren import function, jit, realize
 from ren.backends.python import PythonRenderer
 from ren.buffer import Buffer, BufferSpec
 from ren.dtype import dtypes
-from ren.engine.realize import call_buffers, call_op, compile_linear, run_call, run_linear
+from ren.engine.codegen import lower_kernel
+from ren.engine.realize import call_buffers, compile_linear, run_call, run_linear
 from ren.poly import Poly
 from ren.ir import Op, spec
-from ren.ir.node import Node, ParamArg, RandomArg, ToRingArg, ToRnsArg
+from ren.ir.node import KernelInfo, Node, ParamArg, RandomArg, ToRingArg, ToRnsArg
 from ren.polydist import Ternary
 from ren.ring import Domain, RingSpec
-from ren.kernel import KernelInfo, get_output_slots
+from ren.ir.call import get_output_slots
 from ren.engine.schedule import schedule
 from ren.engine.pattern import rewrite, trace_rewrites
 from ren.engine.rules import analyze_ring_lowering, indexify, lower_ring
-from tests.utils import large_prime_ring
+from tests.utils import call_op, large_prime_ring
 
 
 @pytest.mark.parametrize(
@@ -924,20 +924,24 @@ def test_execution_uses_bound_outputs_without_return_values(device, op):
     buf_spec = BufferSpec(dtype=ring.dtype, size=ring.storage_size, device=device)
     source = Buffer(buf_spec)
     output = Buffer(buf_spec)
-    target, operand = (Node.param(i, Node.from_buffer(buf)) for i, buf in enumerate((output, source)))
+    out, src = Node.from_buffer(output), Node.from_buffer(source)
     if op is Op.SINK:
+        # Slot 1 has no execution binding. Only slots 0 and 2 belong to this kernel.
+        inputs = (src, Node.param(99, src), out)
+        target, operand = Node.param(2, out), Node.param(0, src)
         idx = Node(Op.GIDX, dtypes.index)
         store = target.index(idx).store(operand.index(idx).load())
         ast = Node(Op.SINK, src=(store,), arg=KernelInfo(device, ring, Domain.NTT))
     else:
-        ast = operand.copy_to_device(device)
-    call = Node(Op.CALL, src=(ast, Node.from_buffer(output), Node.from_buffer(source)))
+        inputs = (out, src)
+        ast = Node.param(1, src).copy_to_device(device)
+    call = ast.call(*inputs)
     linear = compile_linear(Node(Op.LINEAR, src=(call,)))
 
     def run_each():
         for lowered in linear.src:
             assert run_call(lowered) is None
-            assert get_output_slots(lowered.src[0]) == (0,)
+            assert get_output_slots(lowered.body) == ((2,) if op is Op.SINK else (0,))
 
     for iteration, execute in enumerate((run_each, lambda: run_linear(linear)), 1):
         payload = bytes((i + iteration) % 256 for i in range(source.nbytes))
@@ -962,6 +966,7 @@ def test_kernel_is_lowered_and_compiled_once(monkeypatch):
 
     monkeypatch.setitem(Device._backends, "python", python.PythonBackend())
     codegen.lower_kernel.cache_clear()
+    codegen._compile_kernel.cache_clear()
     with (
         patch.object(codegen.rules, "lower_modular", wraps=codegen.rules.lower_modular) as lower,
         patch.object(python, "PythonProgram", wraps=python.PythonProgram) as build,

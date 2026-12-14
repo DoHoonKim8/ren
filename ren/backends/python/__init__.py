@@ -59,13 +59,13 @@ def _cast(val: Any, dtype: DType) -> np.ndarray:
 
 
 class PythonProgram:
-    def __init__(self, backend: PythonBackend, sink: Node):
-        self.backend, self.ring = backend, sink.arg.ring
-        nodes = tuple(sink.toposort())
-        self.params = tuple(n for n in nodes if n.op is Op.PARAM)
+    def __init__(self, backend: PythonBackend, body: Node):
+        self.params = body.arg.params
+        (kernel,) = body.src
+        self.backend, self.ring = backend, kernel.arg.ring
         self.program = []
-        needed = set(sink.src)
-        for node in reversed(nodes):
+        needed = set(kernel.src)
+        for node in reversed(tuple(kernel.toposort())):
             if node not in needed or node.op is Op.PARAM:
                 continue
             if (prepared := _handlers.match(node)) is None:
@@ -78,7 +78,10 @@ class PythonProgram:
         self.program.reverse()
 
     def __call__(self, args: Sequence[Any]) -> None:
-        values: dict[Node, Any] = {p: np.frombuffer(args[p.arg.slot], dtype=to_np_dtype(p.dtype), count=p.arg.size) for p in self.params}
+        values: dict[Node, Any] = {
+            p: arg if p.is_scalar_param else np.frombuffer(arg, dtype=to_np_dtype(p.dtype), count=p.arg.size)
+            for p, arg in zip(self.params, args, strict=True)
+        }
         for node, operands, handler, release in self.program:
             value = handler(self, [values[s] for s in operands])
             if node.op is not Op.STORE:
@@ -116,6 +119,9 @@ class PythonAllocator(Allocator):
 class PythonRenderer:
     supported_dtypes = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64})
 
+    def render(self, nodes: tuple[Node, ...]) -> None:
+        return None
+
 
 class PythonBackend(Backend):
     renderer = PythonRenderer()
@@ -137,9 +143,9 @@ class PythonBackend(Backend):
     def finalize(self) -> None:
         return None
 
-    def make_kernel(self, ast: Node) -> PythonProgram:
-        if (program := self._make_kernel_cache.get(ast)) is None:
-            program = self._make_kernel_cache[ast] = PythonProgram(self, ast)
+    def make_kernel(self, body: Node) -> PythonProgram:
+        if (program := self._make_kernel_cache.get(body)) is None:
+            program = self._make_kernel_cache[body] = PythonProgram(self, body)
         return program
 
     def set_default_rng(self, rng: ChaChaRng):

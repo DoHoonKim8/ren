@@ -1,8 +1,7 @@
 from ren.context import DEBUG
-from ren.kernel import KernelInfo
 from ren.engine.pattern import Gate, RuleSet, pat, rewrite, rules
 from ren.ir import GroupOp, Op
-from ren.ir.node import Node
+from ren.ir.node import KernelInfo, Node
 from ren.dtype import dtypes
 
 from .indexing import indexify, is_conversion_store_value
@@ -73,7 +72,8 @@ def _split_store(store: Node) -> Node | None:
         ring = conv_src.ring if conv_src is not None and conv_src.ring is not None else value.ring
         domain = conv_src.domain if conv_src is not None else value.domain
         assert ring is not None
-        lowered = Node(Op.SINK, dtypes.void, src=(lowered,), arg=KernelInfo(device=store.device, ring=ring, domain=domain))
+        info = KernelInfo(device=store.device, ring=ring, domain=domain, name=f"ren_kernel_{stored.op.name.lower()}")
+        lowered = Node(Op.SINK, dtypes.void, src=(lowered,), arg=info)
 
     return lowered.call(*(dep for _, dep in bindings.values()))
 

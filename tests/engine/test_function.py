@@ -7,11 +7,10 @@ from ren.context import Context
 from ren.device import Device
 from ren.dtype import dtypes
 from ren.engine import schedule
-from ren.engine.realize import call_op
 from ren.ir import Node, Op
 from ren.poly import Poly
 from ren.ring import Domain, RingSpec
-from tests.utils import large_prime_ring
+from tests.utils import call_op, large_prime_ring
 
 
 @pytest.mark.parametrize("decorator", [ren.function, ren.jit])

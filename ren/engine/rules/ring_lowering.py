@@ -176,7 +176,7 @@ def lower_ring(analysis: RingLoweringAnalysis) -> RuleSet:
         if not src:
             return None
         new_src = tuple(reduce_edge(n, s, i) for i, s in enumerate(src))
-        return n.replace(src=(n.src[0], *new_src) if n.op is Op.CALL else new_src)
+        return n.replace(src=(n.body, *new_src) if n.op is Op.CALL else new_src)
 
     return rules([
         (

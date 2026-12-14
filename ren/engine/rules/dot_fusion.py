@@ -73,12 +73,12 @@ def _dot_tiles(root: Node, tile_size: int) -> Iterator[list[Node]]:
     match_body = cache(_dot_body.match)
     for n in root.toposort():
         depths[n] = max((depths[s] for s in n.inputs), default=0) + (n.op is Op.CALL)
-        if n.op is not Op.CALL or (matched := match_body(n.src[0])) is None:
+        if n.op is not Op.CALL or (matched := match_body(n.body)) is None:
             continue
         info, offset, slots = matched
         args = n.inputs
         buffers = frozenset(args[slot].base for slot in slots)
-        buckets[info, depths[n], offset].append((n, buffers))
+        buckets[info.device, info.ring, depths[n], offset].append((n, buffers))
 
     for bucket in buckets.values():
         calls, inputs = zip(*bucket)
@@ -108,9 +108,9 @@ def _merge(tile: list[Node]) -> Node:
     stores = []
     for call in tile:
         slots = [add_buffer(bindings, dep) for dep in call.inputs]
-        (store,) = call.src[0].src
+        (store,) = call.body.src
         stores.append(store.map(lambda n: slots[n.arg.slot] if n.op is Op.PARAM else None))
-    return tile[0].src[0].replace(src=tuple(stores)).call(*(dep for _, dep in bindings.values()))
+    return tile[0].body.replace(src=tuple(stores)).call(*(dep for _, dep in bindings.values()))
 
 
 def fuse_dots(root: Node, tile_size: int) -> Node:

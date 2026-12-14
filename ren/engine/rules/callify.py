@@ -33,7 +33,7 @@ def instantiate(sources: Sequence[Node], held: Collection[Node] = ()) -> RuleSet
         if slot >= len(sources):
             raise RuntimeError(f"ren.function: missing argument for parameter {slot}")
         source = sources[slot]
-        if (param.dtype, param.arg.size, param.arg.device) != (source.dtype, source._storage_size(), source.device):
+        if Node.param(slot, source) is not param:
             raise ValueError(f"ren.function: argument {slot} does not match its parameter")
         return Gate(source)
 
@@ -45,7 +45,7 @@ def instantiate(sources: Sequence[Node], held: Collection[Node] = ()) -> RuleSet
 
 
 def _instantiate_call(call: Node) -> Node | None:
-    body = call.src[0]
+    body = call.body
     if body.op is not Op.LINEAR:
         return None
     return rewrite(body, instantiate(call.inputs), bottom_up=True)

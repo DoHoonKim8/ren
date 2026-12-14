@@ -11,7 +11,6 @@ import pytest
 
 from ren.bigfloat import BigFloat
 from ren.dtype import dtypes
-from ren.engine.realize import call_op
 from ren.engine.schedule import schedule
 from ren.ir import Node, Op
 from ren.poly import Poly
@@ -35,7 +34,7 @@ from ren.ckks.params import CKKSTransition, RescaleStep
 from ren.ckks.metadata import CKKSNoiseInfo
 from ren.ckks.utils import select_moduli, steps_to_galois_elt
 from ren.ckks.errors import InvalidParameterError, ParameterMismatchError
-from tests.utils import mixed_prime_ring
+from tests.utils import call_op, mixed_prime_ring
 from tests.ckks.params import high_precision_params, non_prefix_params, small_params
 
 

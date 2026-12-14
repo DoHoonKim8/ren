@@ -59,7 +59,7 @@ def bufferize(root: Node) -> Node:
     insert = rules([
         (pat(Op.STORE, (pat.dst, pat.x)), lambda dst, x: dst.store(mark(x)) if uses[x] > 1 else None),
         (pat.n(Op.AFTER), lambda n: n.replace(src=(mark(n.src[0]), *n.src[1:]))),
-        (pat.n(Op.CALL), lambda n: n.src[0].call(*map(mark, n.inputs))),
+        (pat.n(Op.CALL), lambda n: n.body.call(*map(mark, n.inputs))),
         (pat.n(Op.SINK), lambda n: n.replace(src=tuple(mark(s) if s._device is not None else s for s in n.src))),
         (
             pat.n(GroupOp.Elementwise | GroupOp.Conversion | GroupOp.Ring | {Op.AS_RING, Op.CONTIGUOUS}),

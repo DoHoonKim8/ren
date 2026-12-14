@@ -18,7 +18,7 @@ from ren.dtype import DType
 from ren.engine.memory import bind_alloc, plan_memory
 from ren.engine.realize import capturing, compile_programs, resolve_buffer, run_linear
 from ren.ir import Node, Op
-from ren.kernel import get_output_slots
+from ren.ir.call import get_output_slots
 from ren.poly import Poly, realize
 from ren.prof import trace
 from ren.ring import Domain, RingSpec
@@ -96,7 +96,7 @@ def _storage(binding: Node) -> Buffer | Node:
 
 def _bound_outputs(linear: Node) -> Generator[Node]:
     for call in linear.src:
-        for slot in get_output_slots(call.src[0]):
+        for slot in get_output_slots(call.body):
             if (output := call.inputs[slot]).storage_base.op is Op.BUFFER:
                 yield output
 
@@ -122,7 +122,7 @@ def _prepare_prune(linear: Node, bindings: list[Buffer]) -> Node:
     for call in linear.src:
         storage = [_storage(source) for source in call.inputs]
         if any(s in changing for s in storage):
-            changing.update(storage[slot] for slot in get_output_slots(call.src[0]))
+            changing.update(storage[slot] for slot in get_output_slots(call.body))
             replay.append(call)
         else:
             onetime.append(call)
@@ -257,7 +257,7 @@ class CapturedPlan:
                         print(f"graph runner: rejected, {exc}")
         if self.runner is not None:
             if DEBUG >= 1:
-                copies = sum(call.src[0].op is Op.COPY for call in self.linear.src)
+                copies = sum(call.body.op is Op.COPY for call in self.linear.src)
                 print(f"graph runner: created with {len(self.linear.src)} calls ({copies} copies)")
             _CAPTURED_PLANS.add(self)
 

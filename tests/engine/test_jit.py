@@ -18,7 +18,7 @@ from ren.ring import Domain, RingSpec
 from ren.ckks import Ciphertext
 from ren.ckks.metadata import CKKSNoiseInfo
 from ren.utils import disable_gc
-from tests.utils import large_prime_ring, neg_convolve_naive
+from tests.utils import call_op, large_prime_ring, neg_convolve_naive
 
 
 @pytest.mark.parametrize("invalid", [None, 1])
@@ -89,7 +89,8 @@ def test_jit_failed_plan_build_preserves_surviving_polys(monkeypatch: pytest.Mon
 
 @pytest.mark.parametrize("prune", [False, True])
 def test_jit_view_output_computes_producer_once(prune: bool):
-    from ren.engine.realize import call_op
+    from ren.engine.realize import compile_linear
+    from ren.engine.schedule import schedule
 
     ring = large_prime_ring(4)
     small = ring[:2]
@@ -99,7 +100,11 @@ def test_jit_view_output_computes_producer_once(prune: bool):
         x = Poly(values, ring).realize()
         assert step(x, y).tolist() == (x * y).intt().to_quotient_ring(small).tolist()
     plan = next(iter(step._plans.values()))
-    assert sum(call_op(call) is Op.INTT for call in plan.linear.src) == 1
+    # The quotient view should reuse the result of a single INTT.
+    linear, _ = schedule(Node.sink((x * y).intt().node))
+    intt = next(call for call in linear.src if call_op(call) is Op.INTT)
+    bodies = [call.body for call in compile_linear(Node(Op.LINEAR, src=(intt,))).src]
+    assert [call.body for call in plan.linear.src if call.body in bodies] == bodies
 
 
 @pytest.mark.parametrize("record", [dataclass, lambda cls: cls], ids=["dataclass", "annotated-class"])
@@ -962,7 +967,7 @@ def test_jit_replay_does_not_mutate_or_retain_inputs_after_exception(monkeypatch
 
 def test_jit_replay_builds_fresh_output_after_execution():
     from ren.engine.realize import compile_linear
-    from ren.kernel import KernelInfo
+    from ren.ir.node import KernelInfo
 
     jit_module = importlib.import_module("ren.engine.jit")
     ring = large_prime_ring(4)

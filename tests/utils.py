@@ -9,7 +9,8 @@ from flint import fmpz_poly
 from ren.buffer import Buffer
 from ren.dtype import DType, dtypes
 from ren.poly import Poly
-from ren.ir.node import Node, ParamArg
+from ren.ir import Node, Op
+from ren.ir.node import KernelInfo, ParamArg
 from ren.ring import RingSpec
 from ren.ckks import Ciphertext, encrypt, encode
 from ren.ckks.ckks import Plaintext
@@ -124,20 +125,28 @@ def neg_convolve(arr1: list[int], arr2: list[int], *, n: int, q: int) -> list[in
     return [int(product[i] - product[i + n]) % q for i in range(n)]
 
 
+def call_op(call: Node) -> Op:
+    """Return the operation computed by a CALL body."""
+    body = call.body
+    if body.op is Op.SINK and body.src and body.src[0].op is Op.STORE:
+        return body.src[0].src[1].op
+    return body.op
+
+
 def run_kernel(ast: Node, bufs: Sequence[Buffer]) -> None:
     """Compile and run a compute SINK with buffers in CALL slot order."""
     from ren.engine.realize import compile_linear, run_linear
-    from ren.ir import Op
 
-    run_linear(compile_linear(Node(Op.LINEAR, src=(ast.call(*(Node.from_buffer(buf) for buf in bufs)),))))
+    linear = Node(Op.LINEAR, src=(ast.call(*(Node.from_buffer(buf) for buf in bufs)),))
+    run_linear(compile_linear(linear))
 
 
 def render_cuda(body: Node) -> str:
     """Return the generated CUDA source for a scheduled kernel."""
     from ren.backends.cuda.renderer import CUDARenderer
-    from ren.engine.codegen import lower_kernel
+    from ren.engine.codegen import to_program
 
-    return CUDARenderer().render(tuple(lower_kernel(body, CUDARenderer.supported_dtypes).toposort()))
+    return to_program(body, CUDARenderer()).src[1].arg
 
 
 def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dtype: DType) -> list[int]:
@@ -149,8 +158,6 @@ def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dt
 
     from ren.buffer import BufferSpec
     from ren.device import Device
-    from ren.ir import Op
-    from ren.kernel import KernelInfo
 
     count = len(columns[0])
     gidx = Node(Op.GIDX, dtypes.index)

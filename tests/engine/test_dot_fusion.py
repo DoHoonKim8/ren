@@ -10,8 +10,8 @@ from ren.dtype import dtypes
 from ren.engine.rules.dot_fusion import dot_steps, fuse_dots
 from ren.engine.schedule import schedule
 from ren.ir import Op
-from ren.ir.node import Node, ParamArg
-from ren.kernel import KernelInfo, get_output_slots
+from ren.ir.node import KernelInfo, Node, ParamArg
+from ren.ir.call import get_output_slots
 from ren.ring import Domain
 from tests.utils import render_cuda, large_prime_ring
 
@@ -109,7 +109,7 @@ def test_dot_fusion_reuses_loads_with_mixed_scalar_outputs(dtype):
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
-@pytest.mark.parametrize("shape", ["scaled", "nested", "shared"])
+@pytest.mark.parametrize("shape", ["scaled", "one_scaled", "nested", "shared"])
 def test_dot_fusion_preserves_composite_outputs(dtype, shape):
     ring = large_prime_ring(128, dtype)[:3]
 
@@ -117,6 +117,7 @@ def test_dot_fusion_preserves_composite_outputs(dtype, shape):
         left, right = x * a + y * b, x * c + y * d
         return {
             "scaled": (left * 3, right * 5),
+            "one_scaled": (left, right * 5),
             "nested": (left + right, left + x * d + y * c),
             "shared": ((left + right) * (left + x * d), (left + right) * 3),
         }[shape]
@@ -125,7 +126,7 @@ def test_dot_fusion_preserves_composite_outputs(dtype, shape):
     with Context(DOT_TILE=8):
         linear, _ = schedule(Node.sink(*outputs(*inputs)))
     assert len(linear.src) == 1
-    ast = linear.src[0].src[0]
+    ast = linear.src[0].body
     assert len(ast.src) == 2
     kernel = render_cuda(ast)
     assert kernel.count("__ldg(&buf") == 6

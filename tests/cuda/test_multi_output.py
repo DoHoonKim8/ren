@@ -1,4 +1,3 @@
-from ren.engine.codegen import lower_kernel
 import re
 from contextlib import nullcontext
 from functools import reduce
@@ -14,10 +13,11 @@ from ren.buffer import Buffer, BufferSpec
 from ren.context import Context
 from ren.dtype import dtypes
 from ren.device import Device
-from ren.engine.realize import compile_linear
+from ren.engine.codegen import lower_kernel
+from ren.engine.realize import call_args, compile_linear, resolve_buffer
 from ren.ir import Op
-from ren.ir.node import Node, ParamArg
-from ren.kernel import KernelInfo, get_output_slots
+from ren.ir.node import KernelInfo, Node, ParamArg
+from ren.ir.call import get_output_slots
 from ren.poly import Poly
 from ren.ring import Domain
 from tests.utils import render_cuda, large_prime_ring, run_kernel
@@ -141,12 +141,12 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, cuda_backen
     (first_call,), (repeated_call,), (changed_call,) = lowered
     padded = asts[0].call(*bindings, bindings[0])
     (padded_call,) = compile_linear(Node(Op.LINEAR, src=(padded,))).src
-    assert padded_call.src[0] is first_call.src[0]
+    assert padded_call.body is first_call.body
     assert padded_call.inputs == (*first_call.inputs, bindings[0])
     assert first_call is repeated_call
     assert first_call.inputs == tuple(bindings)
-    assert get_output_slots(first_call.src[0]) == (4, 7)
-    first, repeated, changed = (cuda_backend.make_kernel(call.src[0]) for call in (first_call, repeated_call, changed_call))
+    assert first_call.body.arg.outs == (4, 7)
+    first, repeated, changed = (cuda_backend.make_kernel(call.body) for call in (first_call, repeated_call, changed_call))
     assert render.call_count == cuda_backend._compile.call_count == 2
     assert first is repeated
     assert changed.specs[0].func is not first.specs[0].func
@@ -154,13 +154,20 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, cuda_backen
     assert f"if (idx >= {ring.storage_size}ULL) return;" in rendered
     assert rendered != changed_rendered
     params = rendered.split("void ren_kernel", 1)[1].split("(", 1)[1].split(")", 1)[0]
-    assert tuple(map(int, re.findall(r"\bbuf(\d+)\b", params))) == first.specs[0].buf_indices == slots
+    assert tuple(map(int, re.findall(r"\bbuf(\d+)\b", params))) == slots
     assert f"const {dtype.name}* __restrict__ buf0" in params
     assert f"{dtype.name}* buf4" in params and f"{dtype.name}* buf7" in params
 
-    first_args, second_args = (first.specs[0].args(range(base, base + 10)) for base in (100, 200))
-    assert [arg.value for arg in first_args] == [100 + i for i in slots]
-    assert [arg.value for arg in second_args] == [200 + i for i in slots]
+    def addresses(base):
+        buffers = [Mock(spec=Buffer, _buf=base + i) for i in range(len(bindings))]
+        for buf in buffers:
+            buf.spec = BufferSpec(dtype, ring.storage_size, "cuda:0")
+            buf.ensure_allocated.return_value = buf
+        args = first.args(call_args(first_call, lambda src: resolve_buffer(src, buffers)))
+        return [arg.value for arg in first.specs[0].args(args)]
+
+    assert addresses(100) == [100 + i for i in slots]
+    assert addresses(200) == [200 + i for i in slots]
 
 
 def test_after_dependency_order_controls_source_and_cache(cuda_backend):
@@ -180,14 +187,14 @@ def test_after_dependency_order_controls_source_and_cache(cuda_backend):
 
     def make_kernel(ast):
         (lowered,) = compile_linear(Node(Op.LINEAR, src=(ast.call(*slots),))).src
-        return cuda_backend.make_kernel(lowered.src[0])
+        return cuda_backend.make_kernel(lowered.body)
 
     first = make_kernel(asts[0])
     repeated = make_kernel(asts[0])
     make_kernel(asts[1])
     make_kernel(inline)
     assert cuda_backend._compile.call_count == 3
-    assert first.specs[0].func is repeated.specs[0].func
+    assert first is repeated
     forward, reverse, inline_source = [call.args[0] for call in cuda_backend._compile.call_args_list]
     assert len({forward, reverse, inline_source}) == 3
     for source, first, second in ((forward, 2, 3), (reverse, 3, 2)):
@@ -391,7 +398,7 @@ def test_sparse_dot_tile_gpu_replay(dtype, prune, graph, terms, function, monkey
         retained_bytes = actual_bytes
     for fn, expected_outputs in ((baseline, 1), (tiled, 8)):
         plan = next(iter(fn._plans.values()))
-        assert max(len(call.src[0].src) for call in plan.linear.src if call.src[0].op is Op.SINK) == expected_outputs
+        assert max(len(get_output_slots(call.body)) for call in plan.linear.src if call.body.op is not Op.COPY) == expected_outputs
         runner = plan.runner
         if graph == 0:
             assert runner is None

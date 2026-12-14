@@ -1,4 +1,3 @@
-import ctypes
 import gc
 from array import array
 import weakref
@@ -14,7 +13,7 @@ from ren.allocator import BufferSpec
 import ren
 from ren.backends.cuda import api as cuda_api
 from ren.backends.cuda import graph as cuda_graph
-from ren.backends.cuda.backend import CUDABackend, CUDAKernelSpec, CUDAKernelProgram
+from ren.backends.cuda.backend import CUDABackend
 from ren.backends.cuda.queue import Signal
 from ren.device import Device
 from ren.backends.cuda.graph import CUDAQueueGraphRunner, _compute_deps
@@ -22,8 +21,7 @@ from ren.buffer import Buffer
 from ren.context import Context
 from ren.dtype import dtypes
 from ren.ir import Op
-from ren.kernel import KernelInfo
-from ren.ir.node import Node, ParamArg
+from ren.ir.node import KernelInfo, Node, ParamArg, ProgramInfo
 from ren.poly import Poly
 from ren.ring import Domain
 
@@ -244,17 +242,12 @@ def test_cross_device_copies_release_source_before_destination_compute(monkeypat
     def copy(dst, src):
         return Node.param(1, src).copy_to_device(destination.device).call(Node.from_buffer(dst), src)
 
-    programs = {}
-    kernel = destination._compile(kernel_source, "delayed_add")
-
     def compute(dst, a, b, cycles):
-        args = tuple(Node.from_buffer(buf) for buf in (dst, a, b))
-        body = Node.sink(Node.param(0, args[0]).store(Node.const(cycles, dtypes.uint32)))
-        spec = CUDAKernelSpec(kernel, (1,), (1,), 0, [ctypes.c_ulonglong(cycles)], (0, 1, 2))
-        programs[body] = CUDAKernelProgram([spec], destination)
-        return body.call(*args)
-
-    monkeypatch.setattr(destination, "make_kernel", programs.__getitem__)
+        args = (*map(Node.from_buffer, (dst, a, b)), Node.const(cycles, dtypes.uint64))
+        params = tuple(Node.param(i, arg) for i, arg in enumerate(args))
+        sink = Node.sink(*params).replace(arg=KernelInfo(destination.device, name="delayed_add"))
+        info = ProgramInfo(params, outs=(0,), global_size=(1,), local_size=(1,))
+        return Node(Op.PROGRAM, src=(sink, Node(Op.SOURCE, arg=kernel_source)), arg=info).call(*args)
 
     # Delay the second copy, then keep computing after both copies have finished.
     calls = (copy(left, a), compute(right, left, left, 100000000), copy(right, b), compute(output, left, right, 1000000000))
@@ -478,10 +471,22 @@ def test_mixed_copy_compute_replays_fresh_inputs(mode, source_device, monkeypatc
                 retained = result
 
     plan = next(iter(add_one._plans.values()))
-    assert {call.src[0].op for call in plan.linear.src} == {Op.COPY, Op.SINK}
+    assert {call.body.op for call in plan.linear.src} == {Op.COPY, Op.PROGRAM}
     runner = plan.runner
     assert isinstance(runner, CUDAQueueGraphRunner)
     assert (runner._graph_exec is not None) == (mode == "graph")
+
+
+@pytest.mark.requires_cuda
+def test_graph_rebinds_output_across_ntt_phases():
+    ring = _ring(2048, [31])
+    ntt = ren.jit(lambda x: x.ntt())
+    inputs = [list(range(ring.n)), list(reversed(range(ring.n)))]
+    with Context(GRAPH=1):
+        outputs = [ntt(Poly(values, ring, device="cuda:0")) for values in inputs]
+    runner = next(iter(ntt._plans.values())).runner
+    assert isinstance(runner, CUDAQueueGraphRunner) and runner._graph_exec is not None
+    assert [out.tolist() for out in outputs] == inputs
 
 
 @pytest.mark.requires_cuda
