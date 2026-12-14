@@ -11,6 +11,7 @@ from ren.engine.schedule import schedule
 from ren.ir import Node, Op
 from ren.poly import Poly
 from ren.ring import RingSpec
+from ren.tables import Tables
 from tests.utils import mixed_prime_ring, render_cuda
 
 
@@ -72,6 +73,19 @@ def test_from_rns_lowering_loops_instead_of_growing_with_the_ring(dtype):
         operations.append(Counter(n.op for n in scalar.toposort() if n not in constants))
     assert operations[0][Op.RANGE] == 6
     assert operations[0] == operations[1]
+
+
+def test_from_rns_reads_its_tables_from_buffers_so_rings_of_one_shape_share_a_kernel():
+    full = mixed_prime_ring(8, dtypes.uint64)
+    sources = []
+    for ring in (full[3:6], full[4:7]):
+        poly = Poly([1, -1] * (ring.n // 2), ring, device="python")
+        linear, _ = schedule(Node.sink(Poly(poly.node.from_rns()).node))
+        call = linear.src[-1]
+        assert call.inputs[2].buffer is Tables("python").ring(ring).primes
+        assert all(n.op is not Op.CONST_ARRAY for n in call.src[0].toposort())
+        sources.append(render_cuda(call.src[0]))
+    assert sources[0] == sources[1]
 
 
 @pytest.mark.requires_cuda

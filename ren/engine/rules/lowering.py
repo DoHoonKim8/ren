@@ -5,6 +5,8 @@ from ren.ring import Domain
 from ren.dtype import dtypes
 from ren.tables import Tables
 
+from .rns import bind_from_rns_tables
+
 
 def _lower_rotate(n: Node, x: Node, device: str) -> Node:
     """Expand ROTATE to multiply by rotation factors."""
@@ -77,9 +79,11 @@ def _lower_quotient_store(target: Node, conversion: Node, x: Node) -> Node | Non
 def lower_ops(device: str) -> RuleSet:
     """Lower ring operations for the destination device.
     In NTT form, ROTATE(x, k) becomes x * rotation_factors[k]. AUTOMORPHISM writes to permuted indices.
+    FROM_RNS gains its tables as sources.
     """
     return rules([
         (pat.n(Op.ROTATE, pat.x), lambda n, x: _lower_rotate(n, x, device)),
+        (pat.n(Op.FROM_RNS, (pat.x,)), lambda n, x: bind_from_rns_tables(n, x, device)),
         (pat.n(Op.STORE, (pat.target, pat.auto(Op.AUTOMORPHISM, pat.x))), _lower_automorphism_store),
         (pat.target.store(pat.conversion(Op.TO_RING, pat.x)), _lower_quotient_store),
     ])
