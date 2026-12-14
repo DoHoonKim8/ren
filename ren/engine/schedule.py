@@ -5,7 +5,7 @@ from ren.engine import pattern, rules
 from ren.engine.pattern import Gate, pat, rewrite
 from ren.engine.rules.simplify import simplify_graph
 from ren.ir import Op
-from ren.ir.node import Node
+from ren.ir.node import AddrSpace, Node
 from ren.ring import Domain, RingSpec
 
 
@@ -91,7 +91,9 @@ def schedule(root: Node) -> tuple[Node, dict[Node, Node]]:
     linear = Node(Op.LINEAR, src=tuple(call.body.call(*(arg.buffer_binding for arg in call.inputs)) for call in calls))
     if DEBUG:
         for call in linear.src:
-            assert all(n.op is not Op.BUFFER for n in call.body.toposort(enter_calls=True)), "CALL body must not contain BUFFER nodes"
+            # Registers are private to the kernel; only device storage has to arrive through PARAMs.
+            nodes = call.body.toposort(enter_calls=True)
+            assert all(n.op is not Op.BUFFER or n.arg.addrspace is AddrSpace.REG for n in nodes), "CALL body must not contain device BUFFER nodes"
 
     if DEBUG >= 2:
         print(f"schedule: ops={len(linear.src)}")

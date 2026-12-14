@@ -4,6 +4,7 @@ import pytest
 
 from ren.backends.cuda.renderer import CUDARenderer
 from ren.backends.python import PythonBackend, PythonRenderer
+from ren.context import Context
 from ren.dtype import dtypes
 from ren.engine.codegen import lower_kernel, to_program
 from ren.engine.schedule import schedule
@@ -41,6 +42,13 @@ def test_lowered_from_rns_reads_unreduced_words_frombytes(dtype):
     raw = b"".join((radix - 1 - (radix - 1 - x * radix) % q).to_bytes(dtype.itemsize, "little") for q in ring.moduli for x in coeffs)
     poly = Poly.frombytes(raw, ring=ring, device="python")
     assert poly.to_centered_list() == coeffs
+
+
+def test_debug_schedule_accepts_the_registers_of_the_from_rns_lowering():
+    ring = mixed_prime_ring(8, dtypes.uint64)[:3]
+    coeffs = [1, -1] * (ring.n // 2)
+    with Context(DEBUG=1):
+        assert Poly(coeffs, ring, device="python").to_centered_list() == coeffs
 
 
 def test_cuda_can_render_the_scheduled_from_rns_kernel():
