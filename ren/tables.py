@@ -11,8 +11,8 @@ from typing import ClassVar
 import mpmath
 import numpy as np
 
-from ren.buffer import Buffer, BufferSpec
 from ren.dtype import dtypes, DType, to_np_dtype
+from ren.ir import Node
 from ren.ir.node import from_rns_limb_count
 import ren.montgomery as mont
 from ren.prof import trace
@@ -36,27 +36,15 @@ def _get_bitrev_indices(n: int) -> np.ndarray:
     return _readonly_array(rev)
 
 
-def _to_device(device: str, data: np.ndarray, dtype: DType) -> Buffer:
-    """Copy numpy array to a device buffer (zero-copy memoryview)."""
-    size = len(data)
-    if size == 0:
-        spec = BufferSpec(dtype=dtype, size=1, device=device)
-        return Buffer(spec).allocate()
-    spec = BufferSpec(dtype=dtype, size=size, device=device)
-    buf = Buffer(spec).allocate()
-    buf.copyin(memoryview(data).cast("B"))
-    return buf
-
-
-def _bytes_to_device(device: str, data: bytearray, dtype: DType) -> Buffer:
-    size = len(data) // dtype.itemsize
-    if size == 0:
-        spec = BufferSpec(dtype=dtype, size=1, device=device)
-        return Buffer(spec).allocate()
-    spec = BufferSpec(dtype=dtype, size=size, device=device)
-    buf = Buffer(spec).allocate()
-    buf.copyin(memoryview(data).cast("B"))
-    return buf
+def _to_device(device: str, data: np.ndarray | bytearray, dtype: DType) -> Node:
+    """Upload the table and keep its element type on the buffer node."""
+    raw = memoryview(data).cast("B")
+    node = Node.new_buffer(device, max(1, raw.nbytes // dtype.itemsize), dtype)
+    if raw.nbytes:
+        node.buffer.copyin(raw)
+    else:
+        node.buffer.allocate()
+    return node
 
 
 class NTTParams:
@@ -362,7 +350,7 @@ class RingTables:
         self._ntt_params: tuple[NTTParams, ...] = () if parent is not None else tuple(_ntt_params(ring.n, p) for p in ring.moduli)
         self._parent = parent
         self._prime_offset = prime_offset
-        self._rot_cache: dict[int, Buffer] = {}
+        self._rot_cache: dict[int, Node] = {}
 
     @property
     def device(self) -> str:
@@ -380,44 +368,40 @@ class RingTables:
     def dtype(self) -> DType:
         return self._ring.dtype
 
-    def _view(self, parent_buf: Buffer, size: int, offset: int) -> Buffer:
-        itemsize = parent_buf.dtype.itemsize
-        return parent_buf.view(size * itemsize, offset * itemsize).ensure_allocated()
-
     @cached_property
-    def primes(self) -> Buffer:
+    def primes(self) -> Node:
         if self._parent is not None:
-            return self._view(self._parent.primes, self.num_primes, self._prime_offset)
+            return self._parent.primes.view(self.num_primes, self._prime_offset)
         with trace("tables.primes", device=self.device):
             primes = np.array(self._ring.moduli, dtype=to_np_dtype(self.dtype))
             return _to_device(self.device, primes, self.dtype)
 
     @cached_property
-    def mont_radix32(self) -> Buffer:
+    def mont_radix32(self) -> Node:
         # Base 2^32 in Montgomery form, for signed integer limb conversion.
         if self._parent is not None:
-            return self._view(self._parent.mont_radix32, self.num_primes, self._prime_offset)
+            return self._parent.mont_radix32.view(self.num_primes, self._prime_offset)
         vals = np.array([mont.context(self.dtype, q).encode(1 << 32) for q in self._ring.moduli], dtype=to_np_dtype(self.dtype))
         return _to_device(self.device, vals, self.dtype)
 
     @cached_property
-    def ntt_psis(self) -> Buffer:
+    def ntt_psis(self) -> Node:
         if self._parent is not None:
-            return self._view(self._parent.ntt_psis, self.n * self.num_primes, self.n * self._prime_offset)
+            return self._parent.ntt_psis.view(self._ring.storage_size, self.n * self._prime_offset)
         flat = np.concatenate([mont.context(self.dtype, params.p).encode(params.psis_bitrev) for params in self._ntt_params])
         return _to_device(self.device, flat, self.dtype)
 
     @cached_property
-    def ntt_psis_inv(self) -> Buffer:
+    def ntt_psis_inv(self) -> Node:
         if self._parent is not None:
-            return self._view(self._parent.ntt_psis_inv, self.n * self.num_primes, self.n * self._prime_offset)
+            return self._parent.ntt_psis_inv.view(self._ring.storage_size, self.n * self._prime_offset)
         flat = np.concatenate([mont.context(self.dtype, params.p).encode(params.psis_inv_bitrev) for params in self._ntt_params])
         return _to_device(self.device, flat, self.dtype)
 
     @cached_property
-    def n_inv(self) -> Buffer:
+    def n_inv(self) -> Node:
         if self._parent is not None:
-            return self._view(self._parent.n_inv, self.num_primes, self._prime_offset)
+            return self._parent.n_inv.view(self.num_primes, self._prime_offset)
         n_invs = np.array(
             [mont.context(self.dtype, params.p).encode(params.n_inv) for params in self._ntt_params],
             dtype=to_np_dtype(self.dtype),
@@ -425,19 +409,19 @@ class RingTables:
         return _to_device(self.device, n_invs, self.dtype)
 
     @cached_property
-    def mont_p_inv(self) -> Buffer:
+    def mont_p_inv(self) -> Node:
         if self._parent is not None:
-            return self._view(self._parent.mont_p_inv, self.num_primes, self._prime_offset)
+            return self._parent.mont_p_inv.view(self.num_primes, self._prime_offset)
         vals = np.array([mont.context(self.dtype, q).p_inv for q in self._ring.moduli], dtype=to_np_dtype(self.dtype))
         return _to_device(self.device, vals, self.dtype)
 
     @cached_property
-    def mont_r2(self) -> Buffer:
+    def mont_r2(self) -> Node:
         # R^2 mod p, for using Montgomery multiplication to convert to Montgomery form
         # It may be faster to do the conversion using Shoup multiplication, but that
         # requires storing twice as much data.
         if self._parent is not None:
-            return self._view(self._parent.mont_r2, self.num_primes, self._prime_offset)
+            return self._parent.mont_r2.view(self.num_primes, self._prime_offset)
         vals = np.array([mont.context(self.dtype, q).r2 for q in self._ring.moduli], dtype=to_np_dtype(self.dtype))
         return _to_device(self.device, vals, self.dtype)
 
@@ -450,34 +434,34 @@ class RingTables:
         return crt_precompute(self._ring.moduli)
 
     @cached_property
-    def crt_inverses(self) -> Buffer:
+    def crt_inverses(self) -> Node:
         # partial_prods[i]^{-1} mod moduli[i], normal form, one scalar per prime.
         _, inverses = self.crt_precompute
         vals = np.array(inverses, dtype=to_np_dtype(self.dtype))
         return _to_device(self.device, vals, self.dtype)
 
     @cached_property
-    def crt_partial_prods(self) -> Buffer:
+    def crt_partial_prods(self) -> Node:
         # partial_prods[i] = prod(moduli[:i]) as [k, limb_count] little-endian u32.
         partial_prods, _ = self.crt_precompute
         out = _pack_u32_bignums(partial_prods, self._from_rns_limb_count())
         return _to_device(self.device, out.reshape(-1), dtypes.uint32)
 
     @cached_property
-    def crt_q(self) -> Buffer:
+    def crt_q(self) -> Node:
         out = _pack_u32_bignums((self._ring.q,), self._from_rns_limb_count())
         return _to_device(self.device, out.reshape(-1), dtypes.uint32)
 
     @cached_property
-    def crt_q_half(self) -> Buffer:
+    def crt_q_half(self) -> Node:
         out = _pack_u32_bignums((self._ring.q // 2,), self._from_rns_limb_count())
         return _to_device(self.device, out.reshape(-1), dtypes.uint32)
 
-    def get_rotation_factors(self, k: int) -> Buffer:
+    def get_rotation_factors(self, k: int) -> Node:
         k = k % (2 * self.n)
         if k not in self._rot_cache:
             if self._parent is not None:
-                self._rot_cache[k] = self._view(self._parent.get_rotation_factors(k), self.n * self.num_primes, self.n * self._prime_offset)
+                self._rot_cache[k] = self._parent.get_rotation_factors(k).view(self._ring.storage_size, self.n * self._prime_offset)
             else:
                 flat = np.concatenate([mont.context(self.dtype, params.p).encode(params.get_rotation_factors(k)) for params in self._ntt_params])
                 self._rot_cache[k] = _to_device(self.device, flat, self.dtype)
@@ -502,21 +486,21 @@ class BaseChangeTables:
         return self._device
 
     @cached_property
-    def dst_src_indices(self) -> Buffer:
+    def dst_src_indices(self) -> Node:
         return _to_device(self.device, self._dst_src_indices_host, dtypes.uint32)
 
     @cached_property
-    def inv_src(self) -> Buffer:
+    def inv_src(self) -> Node:
         host = _host_change_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
         return _to_device(self.device, host.inv_src, self._dst.dtype)
 
     @cached_property
-    def mi_r2_scaled(self) -> Buffer:
+    def mi_r2_scaled(self) -> Node:
         host = _host_change_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
         return _to_device(self.device, host.mi_r2_scaled, self._dst.dtype)
 
     @cached_property
-    def prod_r2_scaled(self) -> Buffer:
+    def prod_r2_scaled(self) -> Node:
         host = _host_change_tables(self._src.moduli, self._dst.moduli, self._dst.dtype)
         return _to_device(self.device, host.prod_r2_scaled, self._dst.dtype)
 
@@ -570,37 +554,37 @@ class RescaleTables:
         return self._added_prod
 
     @cached_property
-    def removed_src_indices(self) -> Buffer:
+    def removed_src_indices(self) -> Node:
         return _to_device(self.device, self._removed_src_indices_host, dtypes.uint32)
 
     @cached_property
-    def dst_src_indices(self) -> Buffer:
+    def dst_src_indices(self) -> Node:
         return _to_device(self.device, self._dst_src_indices_host, dtypes.uint32)
 
     @cached_property
-    def added_prod_removed_mont(self) -> Buffer:
+    def added_prod_removed_mont(self) -> Node:
         host = _host_encoded_scalar(self._added_prod, self._removed_ring.moduli, self._src.dtype)
         return _to_device(self.device, host, self._src.dtype)
 
     @cached_property
-    def added_prod_dst_mont(self) -> Buffer:
+    def added_prod_dst_mont(self) -> Node:
         host = _host_encoded_scalar(self._added_prod, self._dst.moduli, self._dst.dtype)
         return _to_device(self.device, host, self._dst.dtype)
 
     @cached_property
-    def inv_src(self) -> Buffer:
+    def inv_src(self) -> Node:
         return Tables(self.device).base_change(self._removed_ring, self._dst).inv_src
 
     @property
-    def mi_r2_scaled(self) -> Buffer:
+    def mi_r2_scaled(self) -> Node:
         return Tables(self.device).base_change(self._removed_ring, self._dst).mi_r2_scaled
 
     @property
-    def prod_r2_scaled(self) -> Buffer:
+    def prod_r2_scaled(self) -> Node:
         return Tables(self.device).base_change(self._removed_ring, self._dst).prod_r2_scaled
 
     @cached_property
-    def inv_prod_mont(self) -> Buffer:
+    def inv_prod_mont(self) -> Node:
         host = _host_inv_prod_mont(self._removed_ring.moduli, self._dst.moduli, self._dst.dtype)
         return _to_device(self.device, host, self._dst.dtype)
 
@@ -642,8 +626,8 @@ class TreeNodeEncoder:
 
 @dataclass(frozen=True, slots=True)
 class DiscreteGaussianPlan:
-    base_sampler_table: Buffer
-    sample_combination_table: Buffer | None
+    base_sampler_table: Node
+    sample_combination_table: Node | None
     base_sample_dtype: DType
 
 
@@ -783,13 +767,13 @@ class DistTables:
         total = cumulative[-1]
         return [value / total for value in cumulative]
 
-    def _discrete_gaussian_base(self, stdev: mpmath.MpfType) -> tuple[Buffer, DType]:
+    def _discrete_gaussian_base(self, stdev: mpmath.MpfType) -> tuple[Node, DType]:
         if stdev <= 0:
             raise ValueError(f"expected positive stdev, got {stdev}")
         cdf = self._discrete_gaussian_cdf(stdev)
         dtype = self._discrete_gaussian_dtype(len(cdf))
         tree = self._generate_tree(cdf, self.MAX_DEPTH, TreeNodeEncoder(dtype))
-        return _bytes_to_device(self.device, tree, dtype=dtypes.uint32), dtype
+        return _to_device(self.device, tree, dtype=dtypes.uint32), dtype
 
     def __init__(self, device: str):
         self._device = device

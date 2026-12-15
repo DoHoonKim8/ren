@@ -152,11 +152,11 @@ def event_synchronize(event: int) -> None:
     _check(_drv.cuEventSynchronize(event))
 
 
-def mem_alloc(nbytes: int) -> Any:
+def mem_alloc(nbytes: int) -> CUdeviceptr:
     return _check(_drv.cuMemAlloc(nbytes))
 
 
-def mem_host_alloc(nbytes: int, flags: int = 0x01) -> Any:
+def mem_host_alloc(nbytes: int, flags: int = 0x01) -> int:
     return _check(_drv.cuMemHostAlloc(nbytes, flags))
 
 

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from ren.backends.c.compiler import CCompiler
-from ren.buffer import Buffer, BufferSpec
+from ren.buffer import Buffer
 from ren.device import Device
 from ren.dtype import dtypes
 from ren.ir import Node, Op
@@ -36,7 +36,7 @@ def _sink(device, ring, *effects):
 
 def _run(kernel, device, sizes, dtype, source):
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
-    buffers = [Buffer(BufferSpec(dtype, size, device)) for size in sizes]
+    buffers = [Buffer(device, size * dtype.itemsize) for size in sizes]
     buffers[1].copyin(memoryview(source.astype(np_dtype)).cast("B"))
     run_kernel(kernel, buffers)
     Device[device].synchronize()
@@ -106,7 +106,7 @@ def test_loop_store_behind_a_top_level_store_is_an_output(device):
     kernel = _sink(device, ring, out.index(idx).store(acc.after(summed).index(first).load()))
     assert set(get_output_slots(kernel)) == {0, 2}
 
-    buffers = [Buffer(BufferSpec(dtypes.uint32, size, device)) for size in sizes]
+    buffers = [Buffer(device, size * dtypes.uint32.itemsize) for size in sizes]
     source = np.arange(extent, dtype=np.uint32) + 1
     buffers[1].copyin(memoryview(source).cast("B"))
     run_kernel(kernel, buffers)

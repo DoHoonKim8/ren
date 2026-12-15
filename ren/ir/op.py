@@ -50,7 +50,7 @@ class Op(IntEnum):
     # -- Scheduling / materialization --
     BUFFERIZE = auto()  # Marks a materialization point - lowered to ALLOC + STORE + AFTER
     CONTIGUOUS = auto()  # Marks "needs contiguous access" - lowered to BUFFER_VIEW or BUFFERIZE
-    BUFFER_VIEW = auto()  # Zero-copy view into a buffer: src=(base,), arg=(nbytes, byte offset)
+    BUFFER_VIEW = auto()  # Zero-copy view: src=(base,), arg=(result element count, offset in source elements)
     COPY = auto()  # Device-to-device transfer: COPY(src, DEVICE(target_device))
     BUFFER = auto()  # Owned storage: arg=ParamArg with backing Buffer, or a kernel register (AddrSpace.REG)
     ALLOC = auto()  # Storage request bound per invocation: arg=ParamArg

@@ -78,9 +78,9 @@ def plan_memory(linear: Node) -> Node:
         if DEBUG >= 2:
             print(f"memory arena device={device} bytes={arena_size}")
 
-        # All views use byte ranges, even when two temporaries sharing storage have different dtypes.
+        # Arena offsets count bytes because the arena holds uint8 elements.
         for alloc in allocs:
-            bound[alloc] = Node(Op.BUFFER_VIEW, alloc.dtype, (arena,), (nbytes[alloc], offsets[alloc]))
+            bound[alloc] = arena.view(alloc.size, offsets[alloc], alloc.dtype)
 
     if DEBUG >= 2:
         print(f"memory plan: packed {len(first_use)} buffers into {len(lanes)} arenas")

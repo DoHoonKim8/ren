@@ -22,7 +22,7 @@ def _from_rns(kernel: Node, out: Node, conversion: Node) -> Node:
     coeff, first = Node(Op.GIDX, dtypes.index), Node.const(0, dtypes.index)
     rt = Tables(device).ring(ring)
     tables = (rt.primes, rt.mont_p_inv, rt.mont_r2, rt.mont_radix32, rt.crt_inverses, rt.crt_partial_prods, rt.crt_q_half, rt.crt_q)
-    inputs = (out, conversion.src[0], *(Node.from_buffer(table) for table in tables))
+    inputs = (out, conversion.src[0], *tables)
     dst, src, primes, pinvs, r2s, radixes, inverses, prefixes, half, q = (Node.param(slot, arg) for slot, arg in enumerate(inputs))
 
     # Registers keep one word type, so the uint128 products stay inside an iteration.

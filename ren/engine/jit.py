@@ -17,7 +17,7 @@ from ren.context import DEBUG, GRAPH
 from ren.device import Device
 from ren.dtype import DType
 from ren.engine.memory import plan_memory
-from ren.engine.realize import bind_alloc, capturing, compile_programs, link_linear, resolve_buffer, run_linear
+from ren.engine.realize import bind_alloc, capturing, compile_programs, link_linear, run_linear
 from ren.ir import Node, Op
 from ren.ir.call import get_output_slots
 from ren.poly import Poly, realize
@@ -39,14 +39,18 @@ class RealizedArgSpec:
     buffer_slot: int
 
 
-ArgSpec = RealizedArgSpec | Node
+ArgSpec = RealizedArgSpec | Node | int  # A repeated Poly refers to its first position.
 
 
 def _specs_and_bufs(arg_polys: list[Poly]) -> tuple[tuple[ArgSpec, ...], list[Buffer]]:
     specs: list[ArgSpec] = []
-    input_bufs: list[Buffer] = []
+    first: dict[int, int] = {}
     buffer_slots: dict[Buffer, int] = {}
-    for poly in arg_polys:
+    for position, poly in enumerate(arg_polys):
+        if (source := first.get(id(poly))) is not None:
+            specs.append(source)
+            continue
+        first[id(poly)] = position
         node = poly.node
         base = node.base
         if (realized := base.realized) is None:
@@ -57,11 +61,9 @@ def _specs_and_bufs(arg_polys: list[Poly]) -> tuple[tuple[ArgSpec, ...], list[Bu
             if poly.device is not None and not poly.is_realized:
                 raise RuntimeError("ren.jit: input Poly did not realize")
             return _specs_and_bufs(arg_polys)
-        if (buffer_slot := buffer_slots.get(realized)) is None:
-            buffer_slot = buffer_slots[realized] = len(input_bufs)
-            input_bufs.append(realized)
-        specs.append(RealizedArgSpec(poly.ring, realized.size, base.dtype, base.device, poly.domain, buffer_slot))
-    return tuple(specs), input_bufs
+        buffer_slot = buffer_slots.setdefault(realized, len(buffer_slots))
+        specs.append(RealizedArgSpec(poly.ring, base.size, base.dtype, base.device, poly.domain, buffer_slot))
+    return tuple(specs), list(buffer_slots)
 
 
 # Static (frozen) argument values baked into the captured graph as constants.
@@ -77,29 +79,17 @@ def _collect_scalars(args: tuple, kwargs: dict) -> tuple:
     return tuple(scalars)
 
 
-def _snapshot_into(dst: Buffer, src: Buffer) -> None:
-    """Copy data from *src* into *dst*, using D2D transfer when available."""
-    assert dst.device == src.device and dst.nbytes == src.nbytes
-    src.ensure_allocated()
-    dst.ensure_allocated()
-    dev = Device[src.device]
-    if dev.allocator.supports_transfer:
-        dev.allocator.transfer(dst._buf, src._buf, src.nbytes, dev, dev)
-    else:
-        dst.copyin(src.as_buffer())
-
-
 def _storage(binding: Node) -> Buffer | Node:
     """Return the base buffer or unbound storage node used to track writes during capture."""
     base = binding.storage_base
     return base.buffer.base if base.op is Op.BUFFER else base
 
 
-def _bound_outputs(linear: Node) -> Generator[Node]:
+def _bound_outputs(linear: Node) -> Generator[Buffer]:
     for call in linear.src:
         for slot in get_output_slots(call.body):
             if (output := call.inputs[slot]).storage_base.op is Op.BUFFER:
-                yield output
+                yield output.buffer
 
 
 def _parameterize(linear: Node, bindings: list[Buffer]) -> Node:
@@ -137,11 +127,11 @@ def _prepare_prune(linear: Node, bindings: list[Buffer]) -> Node:
 class _OutputPlan:
     """Record which buffers to allocate on replay and how to rebuild the return value."""
 
-    specs: tuple[BufferSpec, ...]
+    specs: tuple[tuple[str, int, BufferSpec], ...]
     build: Callable[[list[Buffer]], Any]
 
     def acquire(self) -> list[Buffer]:
-        return [Buffer(spec).allocate() for spec in self.specs]
+        return [Buffer(*spec).allocate() for spec in self.specs]
 
     @staticmethod
     def normalize(out_polys: list[Poly], input_bufs: list[Buffer], capture_calls: list[Node]) -> list[Poly]:
@@ -152,7 +142,7 @@ class _OutputPlan:
         """
         input_bases = {buf.base for buf in input_bufs}
         # Only bound buffers can alias an output.
-        bound = (resolve_buffer(source, ()) for call in capture_calls for source in call.inputs if source.storage_base.op is Op.BUFFER)
+        bound = (source.buffer for call in capture_calls for source in call.inputs if source.storage_base.op is Op.BUFFER)
         viewed = {buf._base for buf in bound if buf._base is not None}
         clones: dict[tuple[Buffer, RingSpec, Domain | None], Poly] = {}
         unowned: dict[int, Poly] = {}
@@ -180,17 +170,18 @@ class _OutputPlan:
         first: dict[int, int] = {}
         for destination, p in enumerate(out_polys):
             if (source := first.get(id(p))) is not None:
-                initial[destination] = initial[source]
-                if initial[source] is None:
-                    aliases.append((destination, source))
+                aliases.append((destination, source))
                 continue
             first[id(p)] = destination
-            if p.node.base.op is not Op.BUFFER or (b := p.node.base.buffer) not in written:
+            base = p.node.base
+            if base.op is not Op.BUFFER or (b := base.buffer) not in written:
                 initial[destination] = p
                 continue
-            if (slot := slots.get(b)) is None:
-                slot = slots[b] = len(slots)
-            outputs.append((destination, slot, p.ring, unwrap(p.domain)))
+            ring = p.ring
+            if base.dtype is not ring.dtype or base.size != ring.storage_size:
+                raise ValueError(f"ren.jit: output storage does not match {ring}, got {base.size} elements of {base.dtype}")
+            slot = slots.setdefault(b, len(slots))
+            outputs.append((destination, slot, ring, unwrap(p.domain)))
 
         from_buffer = Poly._from_buffer
 
@@ -202,7 +193,7 @@ class _OutputPlan:
                 values[destination] = values[source]
             return spec.unflatten(values)
 
-        return cls(tuple(buf.spec for buf in slots), build), list(slots)
+        return cls(tuple((buf.device, buf.nbytes, buf.options) for buf in slots), build), list(slots)
 
 
 @dataclass(slots=True, eq=False, weakref_slot=True)
@@ -219,7 +210,7 @@ class CapturedPlan:
 
     def __post_init__(self, bindings: list[Buffer]) -> None:
         """Track fixed storage written on replay and build the single-device runner when available."""
-        self.fixed_writes = {output.storage_base.buffer.base for output in _bound_outputs(self.linear)}
+        self.fixed_writes = {buf.base for buf in _bound_outputs(self.linear)}
         if self.linear.src and GRAPH:
             devices = {call.device for call in self.linear.src}
             if len(devices) != 1:
@@ -244,9 +235,7 @@ class CapturedPlan:
                 for input_idx, input_buf in enumerate(bindings):
                     if input_buf.base not in self.fixed_writes:
                         continue
-                    snapshot = Buffer(input_buf.spec)
-                    _snapshot_into(snapshot, input_buf)
-                    bindings[input_idx] = snapshot
+                    bindings[input_idx] = Buffer(input_buf.device, input_buf.nbytes, input_buf.options).copy_from(input_buf)
 
             output_bufs = self.output_plan.acquire()
             bindings.extend(output_bufs)
@@ -396,7 +385,7 @@ class jit[**P, R]:
                 output_plan = _OutputPlan(specs=(), build=lambda _: ret)
                 output_bufs: list[Buffer] = []
             else:
-                written = {resolve_buffer(output, ()) for output in _bound_outputs(linear)}
+                written = set(_bound_outputs(linear))
                 output_plan, output_bufs = _OutputPlan.capture(output_spec, out_polys, written)
 
             for buf in output_bufs:
@@ -426,8 +415,7 @@ class jit[**P, R]:
 
         # TODO: Reject Polys hidden in subclasses of tree's opaque scalar types, or require explicit static opt-in.
         # TODO: Preserve positional/keyword argument bindings; matching Poly specs alone cannot detect swapped inputs.
-        polys = {id(poly): poly for poly in PolyContainer.polys(*args, *(kwargs[key] for key in sorted(kwargs)))}
-        arg_polys = list(polys.values())
+        arg_polys = PolyContainer.polys(*args, *(kwargs[key] for key in sorted(kwargs)))
         if not arg_polys:
             raise RuntimeError("ren.jit: function must receive at least one Poly argument")
         arg_specs, input_bufs = _specs_and_bufs(arg_polys)

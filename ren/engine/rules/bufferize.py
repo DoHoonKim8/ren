@@ -172,7 +172,7 @@ def _buffer_view(n: Node) -> Node | None:
     # NOTE: assumes storage-rows == len(moduli). Unreachable for FROM_RNS raw-limb buffers today
     # (nothing sub-views them), but would mis-size if narrowed-limb reads ever slice one -- such a
     # view's rows are limb_count, not len(moduli). See Node._storage_size for the analogous handling.
-    view = Node(Op.BUFFER_VIEW, n.dtype, src=(src,), arg=(dst_ring.nbytes, n.view_offset * n.dtype.itemsize))
+    view = src.view(dst_ring.storage_size, n.view_offset)
     return view.as_ring(dst_ring, dst_domain or Domain.COEFF)
 
 

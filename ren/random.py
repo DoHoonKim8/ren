@@ -2,8 +2,6 @@ from collections.abc import Sequence
 import hashlib
 import hmac
 
-from ren.allocator import BufferSpec
-from ren.buffer import Buffer
 from ren.device import Device
 from ren.dtype import dtypes
 
@@ -22,8 +20,8 @@ class ChaChaRng:
         from ren.ir.node import Node
 
         self._seed = bytes(seed)
-        spec = BufferSpec(dtype=dtypes.uint32, size=8, device=Device.canonicalize(device))
-        self._key_node = Node.from_buffer(Buffer(spec).allocate().copyin(memoryview(self._seed)))
+        self._key_node = Node.new_buffer(device, 8, dtypes.uint32)
+        self._key_node.buffer.copyin(memoryview(self._seed))
         self._next_stream_id = 0
 
     @property

@@ -1,7 +1,6 @@
 from collections.abc import Sequence
 from functools import partial
 
-from ren.buffer import Buffer
 from ren.dtype import DType, dtypes
 from ren.engine.pattern import Pat, RuleSet, pat, rules
 from ren.ir import Node, Op
@@ -40,7 +39,7 @@ def _validate_chacha_blocks(blocks: int) -> None:
 def program(
     filename: str,
     name: str,
-    args: Sequence[Node | Buffer],
+    inputs: Sequence[Node],
     *,
     outs: tuple[int, ...],
     threads: int = 0,
@@ -49,7 +48,6 @@ def program(
     shared_mem: int = 0,
 ) -> Node:
     """Bind each argument of a handwritten CUDA launch to a CALL slot."""
-    inputs = tuple(Node.from_buffer(arg) if isinstance(arg, Buffer) else arg for arg in args)
     params = tuple(Node.param(i, arg) for i, arg in enumerate(inputs))
     sink = Node.sink(*params).replace(arg=KernelInfo(inputs[outs[0]].device, name=name))
     info = ProgramInfo(params, outs, threads, global_size, local_size, shared_mem)
@@ -182,7 +180,7 @@ def _lower_rescale(kernel: Node, out: Node, node: Node) -> Node:
     mont = (src_rt.primes, dst_rt.primes, src_rt.mont_p_inv, dst_rt.mont_p_inv)
     indices = (rescale.removed_src_indices, rescale.dst_src_indices)
     factors = (rescale.inv_src, rescale.mi_r2_scaled, rescale.prod_r2_scaled, rescale.inv_prod_mont)
-    args: tuple[Node | Buffer, ...] = (node.src[0], out, _u64(src_ring.n), *mont, *indices, *factors)
+    args: tuple[Node, ...] = (node.src[0], out, _u64(src_ring.n), *mont, *indices, *factors)
     if dst_ring.is_quotient_of(src_ring):
         name = "ren_rescale_quotient"
     else:

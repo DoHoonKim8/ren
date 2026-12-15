@@ -18,8 +18,7 @@ def resolve_buffer(node: Node, bindings: Sequence[Buffer]) -> Buffer:
         if node.arg.slot >= len(bindings):
             raise RuntimeError(f"missing execution buffer for parameter {node.arg.slot}")
         source = bindings[node.arg.slot]
-        spec = source.spec
-        if node.dtype != spec.dtype or node.arg.size != spec.size or node.arg.device != spec.device:
+        if node.device != source.device or node.size * node.dtype.itemsize != source.nbytes:
             raise ValueError(f"execution buffer {node.arg.slot} does not match its parameter")
         return source
     if node.op in {Op.AS_RING, Op.AFTER}:
@@ -27,7 +26,7 @@ def resolve_buffer(node: Node, bindings: Sequence[Buffer]) -> Buffer:
     if node.op is Op.BUFFER_VIEW:
         if node.storage_base.op is Op.BUFFER:
             return node.buffer
-        return resolve_buffer(node.src[0], bindings).view(*node.arg, node.dtype)
+        return node.bind_view(resolve_buffer(node.src[0], bindings))
     if node.op is Op.BUFFER:
         return node.buffer
     if node.op is Op.ALLOC:
@@ -98,23 +97,12 @@ def link_linear(linear: Node) -> Node:
     return linear.map(lambda n: bind_alloc(n) if n.op is Op.ALLOC else None)
 
 
-def _copy(dst: Buffer, src: Buffer) -> None:
-    """Copy a buffer to another device."""
-    # Use transfer if: allocator supports it AND same device type
-    if dst._allocator.supports_transfer and dst.device.split(":")[0] == src.device.split(":")[0]:
-        dst._allocator.transfer(dst._buf, src._buf, dst.nbytes, Device[src.device], Device[dst.device])
-    else:
-        # Host-mediated fallback
-        host = memoryview(bytearray(src.nbytes))
-        src.copyout(host)
-        dst.copyin(host)
-
-
 def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:
     """Run a compiled CALL with its buffer arguments resolved against the current bindings."""
     body = call.body
     if body.op is Op.COPY:
-        _copy(*copy_buffers(call, bindings))
+        dst, src = call_buffers(call, bindings)
+        dst.copy_from(src)
     else:
         kernel = Device[call.device].make_kernel(body)
         kernel(call_args(call, lambda src: resolve_buffer(src, bindings)))

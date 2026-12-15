@@ -11,7 +11,7 @@ import operator
 
 from ren.context import DEBUG
 from ren.dtype import DType, dtypes
-from ren.buffer import Buffer, BufferSpec
+from ren.buffer import Buffer
 from ren.device import Device
 from ren.polydist import PolyDist
 from ren.random import ChaChaRng
@@ -196,7 +196,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
 
     @staticmethod
     def new_buffer(device: str, size: int, dtype: DType) -> Node:
-        return Node.from_buffer(Buffer(BufferSpec(dtype, size, device)))
+        return Node.from_buffer(Buffer(device, size * dtype.itemsize), dtype)
 
     @staticmethod
     def alloc(device: str, size: int, dtype: DType) -> Node:
@@ -235,9 +235,12 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         return Node(Op.CALL, src=(self, *inputs))
 
     @staticmethod
-    def from_buffer(buf: Buffer) -> Node:
-        """Create a fresh BUFFER node owning the supplied Buffer."""
-        return Node._uncached(Op.BUFFER, buf.dtype, (), ParamArg(next(Node.unique_num), buf.size, buf.device, buf))
+    def from_buffer(buf: Buffer, dtype: DType) -> Node:
+        """Interpret the buffer as a flat sequence of elements of the given dtype."""
+        size, remainder = divmod(buf.nbytes, dtype.itemsize)
+        if remainder:
+            raise ValueError(f"{buf.nbytes} bytes cannot hold a whole number of {dtype} elements")
+        return Node._uncached(Op.BUFFER, dtype, (), ParamArg(next(Node.unique_num), size, buf.device, buf))
 
     def const_like(self, val: int) -> Node:
         if (ring := self.ring) is not None:
@@ -285,15 +288,15 @@ class Node(ScalarMixin, metaclass=CacheMeta):
     def size(self) -> int:
         if self.op in GroupOp.Defines and not self.is_scalar_param:
             return self.arg.size
+        if self.op is Op.BUFFER_VIEW:
+            return self.arg[0]
 
         raise RuntimeError(f"size requires a storage reference, got {self.op}")
 
     def _storage_size(self, ring: RingSpec | None = None) -> int:
         """Element count for this node's materialized buffer."""
-        if self.op in GroupOp.Defines:
+        if self.op in GroupOp.Defines or self.op is Op.BUFFER_VIEW:
             return self.size
-        if self.op is Op.BUFFER_VIEW:
-            return self.arg[0] // self.dtype.itemsize
         if self.op in {Op.AS_RING, Op.COPY, Op.CONTIGUOUS, Op.AFTER, Op.BUFFERIZE} and self.src:
             return self.src[0]._storage_size(self.arg[0] if self.op is Op.AS_RING else ring)
         ring = self.ring or ring
@@ -454,15 +457,30 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         """Create STORE: store value at this location."""
         return Node(Op.STORE, value.dtype, src=(self, value))
 
+    def view(self, size: int, offset: int, dtype: DType | None = None) -> Node:
+        """Create a view. ``offset`` counts source elements and ``size`` counts result elements."""
+        return Node(Op.BUFFER_VIEW, dtype or self.dtype, (self,), (size, offset))
+
+    def bind_view(self, src: Buffer) -> Buffer:
+        size, offset = self.arg
+        return src.view(size * self.dtype.itemsize, offset * self.src[0].dtype.itemsize)
+
     @cached_property
     def buffer(self) -> Buffer:
         if self is not self.base:
             return self.src[0].buffer
         if self.op is Op.BUFFER_VIEW:
-            return self.src[0].buffer.view(*self.arg, self.dtype)
+            return self.bind_view(self.src[0].buffer)
         assert self.op is Op.BUFFER, f"buffer property only valid on BUFFER nodes, got {self.op}"
         assert self.arg.buffer is not None
         return self.arg.buffer
+
+    def as_typed_buffer(self) -> memoryview:
+        """Read the underlying bytes as elements of this node's dtype."""
+        fmt = self.dtype.fmt
+        if not DType.is_int_fmt(fmt):
+            raise TypeError(f"no integer buffer format for {self.dtype}")
+        return self.buffer.as_buffer().cast(fmt)
 
     @property
     def realized(self) -> Buffer | None:
@@ -750,8 +768,8 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         if self.op in {Op.GIDX, Op.DEVICE, Op.RANGE}:
             return str(self.arg)
         if self.op is Op.BUFFER_VIEW:
-            nbytes, offset = self.arg
-            return f"nbytes={nbytes}, byte_offset={offset}"
+            size, offset = self.arg
+            return f"size={size}, offset={offset}"
         if self.op is Op.AS_RING:
             ring, domain = self.arg
             domain_str = "ntt" if domain == Domain.NTT else "coeff"

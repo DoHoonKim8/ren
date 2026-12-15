@@ -13,6 +13,7 @@ from ren.allocator import Allocator
 from ren.backend import Backend
 from ren.backends.python import PythonAllocator, PythonBackend
 import ren.backends.cuda
+from ren.buffer import Buffer
 from ren.context import Context, DEV
 from ren.device import CUDADevice, Device, _DeviceRegistry
 
@@ -79,6 +80,12 @@ def test_cuda_initialization_errors_do_not_fall_back(monkeypatch, override):
     monkeypatch.setitem(sys.modules, "ren.backends.cuda.backend", backend)
     with Context(DEV=override), pytest.raises(RuntimeError, match="initialization failed"):
         _DeviceRegistry().default
+
+
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+def test_invalid_buffer_device_raises_only_the_device_error():
+    with pytest.raises(ValueError, match="Invalid device"):
+        Buffer("bogus", 4)
 
 
 @pytest.mark.parametrize("name", ["metal", "cudaa", "cuda:-1", "cuda:abc", "cuda:1:2", "python:0", "cuda: 1", " "])

@@ -61,7 +61,7 @@ class ContextVar[T]:
 
 DEBUG = ContextVar("DEBUG", 0)
 REWRITE_STACK_LIMIT = ContextVar("REWRITE_STACK_LIMIT", 250000)
-MAX_BUFFER_SIZE = ContextVar("MAX_BUFFER_SIZE", 0)
+MAX_BUFFER_SIZE = ContextVar("MAX_BUFFER_SIZE", 0)  # bytes
 DEV = ContextVar("DEV", "")
 # Profiling flag used by ren.prof to toggle tracing.
 PROFILE = ContextVar("PROFILE", 0)

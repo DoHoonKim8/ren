@@ -206,11 +206,11 @@ class Poly(OpMixin):
 
     @classmethod
     def _from_buffer(cls, buffer: Buffer, ring: RingSpec, domain: Domain) -> Poly:
-        if buffer.dtype is not ring.dtype or buffer.size != ring.storage_size:
-            raise ValueError(f"buffer {buffer.spec} does not match {ring}")
+        if buffer.nbytes != ring.nbytes:
+            raise ValueError(f"buffer of {buffer.nbytes} bytes does not match {ring}")
         if not buffer.is_allocated():
             raise ValueError("buffer must be allocated")
-        node = Node.from_buffer(buffer)
+        node = Node.from_buffer(buffer, ring.dtype)
         result = object.__new__(cls)
         result.node = Node._uncached(Op.AS_RING, node.dtype, (node,), (ring, domain))
         return result
@@ -544,7 +544,7 @@ class Poly(OpMixin):
         fr.realize()
 
         # uint32 limbs, [limb_count, n];
-        raw = np.array(fr.node.buffer.as_typed_buffer(), copy=False)
+        raw = np.asarray(fr.node.as_typed_buffer())
         limb_count = len(raw) // n
         # Column order groups each coefficient's little-endian two's-complement
         # bytes together. int.from_bytes decodes them at C speed

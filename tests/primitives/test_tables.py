@@ -6,18 +6,15 @@ import numpy as np
 import pytest
 
 import ren.montgomery as mont
-from ren.buffer import Buffer
+from ren.ir import Node
 from ren.dtype import dtypes, to_np_dtype
 from ren.ring import RingSpec
 from ren.tables import Tables
 from tests.utils import _ring
 
 
-def _read_buf(buf: Buffer) -> np.ndarray:
-    np_dtype = to_np_dtype(buf.dtype)
-    out = np.empty(buf.size, dtype=np_dtype)
-    buf.copyout(memoryview(out).cast("B"))
-    return out
+def _read_buf(table: Node) -> np.ndarray:
+    return np.asarray(table.as_typed_buffer())
 
 
 P0, P1, P2, P3, P4 = 17, 41, 73, 89, 97
@@ -44,14 +41,14 @@ def test_prefix_view_sharing(dtype):
         parent_buf = getattr(full_rt, attr)
         child_buf = getattr(prefix_rt, attr)
         assert child_buf.dtype is dtype
-        assert child_buf.base is parent_buf.base
+        assert child_buf.buffer.base is parent_buf.buffer.base
         np.testing.assert_array_equal(_read_buf(child_buf), _read_buf(parent_buf)[:3])
 
     for attr in ("ntt_psis", "ntt_psis_inv"):
         parent_buf = getattr(full_rt, attr)
         child_buf = getattr(prefix_rt, attr)
         assert child_buf.dtype is dtype
-        assert child_buf.base is parent_buf.base
+        assert child_buf.buffer.base is parent_buf.buffer.base
         np.testing.assert_array_equal(_read_buf(child_buf), _read_buf(parent_buf)[: N * 3])
 
 
@@ -113,7 +110,7 @@ def test_rotation_factors_reuse_equivalent_offsets():
     for offset in (-3, -1, 0, 1, 3):
         factors = interior_rt.get_rotation_factors(k + offset * 2 * N)
         assert factors is interior_rt.get_rotation_factors(k)
-        assert factors.base is full_rt.get_rotation_factors(k)
+        assert factors.buffer.base is full_rt.get_rotation_factors(k).buffer
 
     assert set(interior_rt._rot_cache) == set(full_rt._rot_cache) == {k}
 
@@ -129,7 +126,7 @@ def test_rotation_factors_view():
     full_rot = full_rt.get_rotation_factors(3)
     prefix_rot = prefix_rt.get_rotation_factors(3)
 
-    assert prefix_rot.base is full_rot.base
+    assert prefix_rot.buffer.base is full_rot.buffer.base
     np.testing.assert_array_equal(_read_buf(prefix_rot), _read_buf(full_rot)[: N * 3])
 
 
@@ -259,4 +256,4 @@ def test_conversion_table_view_with_63_bit_parent():
     actual = _read_buf(child.mont_radix32)
     np.testing.assert_array_equal(actual, [(1 << 96) % q for q in ring.moduli[1:]])
     np.testing.assert_array_equal(actual, _read_buf(parent.mont_radix32)[1:])
-    assert child.mont_radix32.base is parent.mont_radix32.base
+    assert child.mont_radix32.buffer.base is parent.mont_radix32.buffer.base

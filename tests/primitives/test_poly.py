@@ -8,7 +8,6 @@ import numpy as np
 
 import ren.poly as poly_module
 from ren import function, realize
-from ren.allocator import BufferSpec
 from ren.buffer import Buffer
 from ren.dtype import dtypes
 from ren.engine.schedule import schedule
@@ -26,7 +25,7 @@ DEGREE_DTYPE_CASES = [pytest.param(n, dtypes.uint64, id=f"{n}-uint64") for n in 
 
 def test_poly_from_buffer_validates_storage():
     ring = mixed_prime_ring(1024)
-    buffer = Buffer(BufferSpec(dtype=ring.dtype, size=1, device="python"))
+    buffer = Buffer("python", ring.dtype.itemsize)
 
     with pytest.raises(ValueError, match="does not match"):
         Poly._from_buffer(buffer, ring, Domain.COEFF)
@@ -34,7 +33,7 @@ def test_poly_from_buffer_validates_storage():
 
 def test_poly_from_buffer_requires_allocated_storage():
     ring = mixed_prime_ring(1024)
-    buffer = Buffer(BufferSpec(dtype=ring.dtype, size=ring.storage_size, device="python"))
+    buffer = Buffer("python", ring.nbytes)
 
     with pytest.raises(ValueError, match="must be allocated"):
         Poly._from_buffer(buffer, ring, Domain.COEFF)
@@ -107,7 +106,7 @@ def test_poly_rejects_ringless_buffer_with_mismatched_size(op, delta):
     node = Node.new_buffer("python", size=size, dtype=ring.dtype)
     if op is Op.BUFFER_VIEW:
         source = Node.new_buffer("python", size=ring.storage_size + 2, dtype=ring.dtype)
-        node = Node(Op.BUFFER_VIEW, ring.dtype, (source,), (size * ring.dtype.itemsize, ring.dtype.itemsize))
+        node = source.view(size, 1)
 
     with pytest.raises(ValueError, match="buffer size .* does not match ring storage size"):
         Poly(node, ring)
@@ -918,7 +917,7 @@ def test_from_rns_materializes_raw_signed_limbs(device):
     fr = Poly(frn).to("python").contiguous()
     fr.realize()
 
-    raw = np.array(fr.node.buffer.as_typed_buffer(), copy=False)
+    raw = np.array(fr.node.as_typed_buffer(), copy=False)
     assert raw.dtype == np.uint32
     raw = raw.reshape(limb_count, ring.n).astype(object)
 
@@ -1499,7 +1498,7 @@ def test_signed_rns_conversion_at_word_boundary(dtype, prime_sizes, input_bits):
         values = [-bound, -bound + 1, -1, 0, 1, bound - 1]
     values += [0] * (ring.n - len(values))
     p = Poly(values, ring).realize()
-    raw = np.array(p.node.buffer.as_typed_buffer()).reshape(len(ring.moduli), ring.n)
+    raw = np.array(p.node.as_typed_buffer()).reshape(len(ring.moduli), ring.n)
     radix = 1 << (8 * dtype.itemsize)
     np.testing.assert_array_equal(raw, [[value * radix % q for value in values] for q in ring.moduli])
     assert p.to_centered_list() == [(value + half) % ring.q - half for value in values]

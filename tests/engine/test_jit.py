@@ -8,7 +8,6 @@ from typing import Any, Literal, NamedTuple, assert_type
 import pytest
 
 import ren
-from ren.allocator import BufferSpec
 from ren.buffer import Buffer
 from ren.dtype import dtypes
 from ren.engine.realize import call_buffers
@@ -19,13 +18,25 @@ from ren.ring import Domain, RingSpec
 from ren.ckks import Ciphertext
 from ren.ckks.metadata import CKKSNoiseInfo
 from ren.utils import disable_gc
-from tests.utils import call_op, large_prime_ring, neg_convolve_naive
+from tests.utils import _ring, call_op, large_prime_ring, neg_convolve_naive
 
 
 @pytest.mark.parametrize("invalid", [None, 1])
 def test_jit_decorator_rejects_noncallables(invalid):
     with pytest.raises(TypeError, match="jit decorator expected a function"):
         ren.jit(prune=True)(invalid)
+
+
+@pytest.mark.parametrize("dtype,bits", [(dtypes.uint64, [60]), (dtypes.uint32, [14, 14])], ids=["same-bytes", "same-dtype"])
+def test_jit_rejects_output_storage_incompatible_with_its_ring(dtype, bits):
+    ring = _ring(4, bits, dtype=dtype)
+
+    @ren.jit
+    def unpack(x: Poly) -> Poly:
+        return Poly(x.node.from_rns())
+
+    with pytest.raises(ValueError, match="output storage does not match"):
+        unpack(Poly([1, 2, 3, 4], ring))
 
 
 def test_jit_add_polys():
@@ -533,7 +544,36 @@ def test_jit_distinct_output_polys_keep_shared_storage():
     assert out2[0].tolist() == out2[1].tolist() == [5, 6, 7, 8]
 
 
-def test_jit_plan_key_distinguishes_input_buffer_aliasing():
+def test_jit_preserves_repeated_argument_positions():
+    ring = large_prime_ring(4)
+
+    @ren.jit
+    def add(a: Poly, b: Poly, c: Poly) -> Poly:
+        return a + b + c
+
+    x, y = Poly([2] * ring.n, ring), Poly([5] * ring.n, ring)
+    assert add(x, x, y).tolist() == [9] * ring.n
+    assert add(x, y, y).tolist() == [12] * ring.n
+    assert add(x, y, x).tolist() == [9] * ring.n
+    assert add(y, x, x).tolist() == [9] * ring.n
+
+
+def test_jit_distinguishes_repeated_arguments_from_shared_storage():
+    ring = large_prime_ring(4)
+
+    @ren.jit
+    def pair(a: Poly, b: Poly) -> tuple[Poly, Poly]:
+        return a, b
+
+    x = Poly([1, 2, 3, 4], ring).realize()
+    a, b = pair(x, x)
+    assert a is b
+    a, b = pair(x, Poly(x.node))
+    assert a is not b
+    assert a.node.base.buffer is b.node.base.buffer
+
+
+def test_jit_distinguishes_shared_and_independent_input_buffers():
     ring = large_prime_ring(4)
     shared = Poly([3, 4, 5, 6], ring).realize().node.base.buffer
     x1 = Poly._from_buffer(shared, ring, Domain.COEFF)
@@ -545,7 +585,6 @@ def test_jit_plan_key_distinguishes_input_buffer_aliasing():
 
     assert add(x1, x2).tolist() == [6, 8, 10, 12]
     assert add(Poly([10, 20, 30, 40], ring), Poly([1, 2, 3, 4], ring)).tolist() == [11, 22, 33, 44]
-    assert len(add._plans) == 2
 
 
 @pytest.mark.parametrize("ir_view", [False, True])
@@ -554,14 +593,14 @@ def test_jit_tracks_input_views_by_ir_provenance(ir_view):
     ring2 = large_prime_ring(4)[:2]
 
     def inputs(seed: int) -> tuple[Poly, Poly]:
-        root = Buffer(BufferSpec(dtype=ring3.dtype, size=ring3.storage_size + ring3.n, device="python")).ensure_allocated()
+        limb_bytes = ring3.n * ring3.dtype.itemsize
+        root = Buffer("python", ring3.nbytes + limb_bytes).ensure_allocated()
         root.copyin(memoryview(bytes((i + seed) % 251 for i in range(root.nbytes))))
-        offsets = (0, ring3.n * root.dtype.itemsize)
         if ir_view:
-            source = Node.from_buffer(root)
-            views = [Poly(Node(Op.BUFFER_VIEW, root.dtype, (source,), (ring3.nbytes, offset)), ring3) for offset in offsets]
+            source = Node.from_buffer(root, ring3.dtype)
+            views = [Poly(source.view(ring3.storage_size, offset), ring3) for offset in (0, ring3.n)]
         else:
-            views = [Poly._from_buffer(root.view(ring3.nbytes, offset).ensure_allocated(), ring3, Domain.COEFF) for offset in offsets]
+            views = [Poly._from_buffer(root.view(ring3.nbytes, offset).ensure_allocated(), ring3, Domain.COEFF) for offset in (0, limb_bytes)]
         return views[0], views[1]
 
     @ren.jit
@@ -925,12 +964,11 @@ def test_jit_capture_rejects_random():
 
 def test_jit_replay_does_not_mutate_or_retain_inputs_after_exception(monkeypatch: pytest.MonkeyPatch):
     jit_module = importlib.import_module("ren.engine.jit")
-    spec = BufferSpec(dtype=dtypes.uint8, size=1, device="python")
-    output = Buffer(spec)
-    bound_input = Buffer(spec)
+    output = Buffer("python", 1)
+    bound_input = Buffer("python", 1)
     input_id = id(bound_input)
-    output_node = Node.from_buffer(output)
-    param = Node.param(0, Node.from_buffer(bound_input))
+    output_node = Node.from_buffer(output, dtypes.uint8)
+    param = Node.param(0, Node.from_buffer(bound_input, dtypes.uint8))
 
     def fail(bufs: list[Buffer]) -> None:
         assert id(bufs[1]) == input_id
@@ -960,19 +998,19 @@ def test_jit_replay_builds_fresh_output_after_execution():
 
     jit_module = importlib.import_module("ren.engine.jit")
     ring = large_prime_ring(4)
-    output = Buffer(BufferSpec(dtype=ring.dtype, size=ring.storage_size, device="python"))
-    param = Node.param(0, Node.from_buffer(output))
+    output = Buffer("python", ring.nbytes)
+    param = Node.param(0, Node.from_buffer(output, ring.dtype))
     body = Node.sink(param.index(Node(Op.GIDX, dtypes.index)).store(Node.const(7, ring.dtype))).replace(arg=KernelInfo("python", ring))
 
     def build(buffers):
         (result,) = buffers
-        assert result is not output and result.spec == output.spec and result.is_allocated()
-        return list(result.as_typed_buffer())
+        assert result is not output and result.device == output.device and result.nbytes == output.nbytes and result.is_allocated()
+        return list(Node.from_buffer(result, ring.dtype).as_typed_buffer())
 
     plan = jit_module.CapturedPlan(
         linear=compile_linear(Node(Op.LINEAR, src=(body.call(param),))),
         bindings=[output],
-        output_plan=jit_module._OutputPlan(specs=(output.spec,), build=build),
+        output_plan=jit_module._OutputPlan(specs=((output.device, output.nbytes, output.options),), build=build),
     )
 
     assert plan.replay([]) == [7] * ring.storage_size
@@ -1072,68 +1110,24 @@ def test_jit_replay_preserves_view_base_when_planned():
     Exercise repeated ring views while their backing storage is arena-planned.
     """
     ring = large_prime_ring(64)
-    ring3 = type(ring)(n=ring.n, moduli=ring.moduli[:3])
-    ring2 = type(ring)(n=ring.n, moduli=ring.moduli[:2])
-    ring1 = type(ring)(n=ring.n, moduli=ring.moduli[:1])
+    ring1, ring2, ring3 = ring[:1], ring[:2], ring[:3]
 
-    seq: list[tuple[str, int | None]] = [
-        ("to_r1", None),
-        ("to_r1", None),
-        ("rotate", 3),
-        ("to_r2", None),
-        ("to_r1", None),
-        ("to_r1", None),
-        ("addself", None),
-        ("to_r1", None),
-        ("addself", None),
-        ("to_r2", None),
-        ("contiguous", None),
-        ("to_r2", None),
-        ("contiguous", None),
-        ("addself", None),
-        ("contiguous", None),
-        ("rotate", 5),
-        ("addself", None),
-        ("to_r2", None),
-        ("to_r3", None),
-        ("to_r2", None),
-        ("contiguous", None),
-        ("addself", None),
-        ("rotate", 6),
-        ("rotate", 7),
-    ]
+    def transform(x: Poly) -> Poly:
+        y = x._to_ring(ring1)._to_ring(ring1).rotate(3)._to_ring(ring2)._to_ring(ring1)._to_ring(ring1)
+        y = (y + y)._to_ring(ring1)
+        y = (y + y)._to_ring(ring2).contiguous()._to_ring(ring2).contiguous()
+        y = (y + y).contiguous().rotate(5)
+        y = (y + y)._to_ring(ring2)._to_ring(ring3)._to_ring(ring2).contiguous()
+        return (y + y).rotate(6).rotate(7)
 
-    def apply_seq(x: Poly) -> Poly:
-        y = x
-        for op, arg in seq:
-            if op == "rotate":
-                assert arg is not None
-                y = y.rotate(arg)
-            elif op == "contiguous":
-                y = y.contiguous()
-            elif op == "addself":
-                y = y + y
-            elif op == "to_r1":
-                y = y._to_ring(ring1)
-            elif op == "to_r2":
-                y = y._to_ring(ring2)
-            elif op == "to_r3":
-                y = y._to_ring(ring3)
-            else:  # pragma: no cover
-                raise AssertionError(f"unexpected op {op}")
-        return y
-
-    @ren.jit
-    def f(x: Poly) -> Poly:
-        return apply_seq(x)
-
+    f = ren.jit(transform)
     x1 = Poly([1] * ring3.n, ring3)
-    expected1 = apply_seq(x1).tolist()
+    expected1 = transform(x1).tolist()
     y1 = f(x1)
     assert y1.tolist() == expected1
 
     x2 = Poly([2] * ring3.n, ring3)
-    expected2 = apply_seq(x2).tolist()
+    expected2 = transform(x2).tolist()
     y2 = f(x2)
     assert y2 is not y1  # default fresh-output
     assert y2.tolist() == expected2
@@ -1141,46 +1135,29 @@ def test_jit_replay_preserves_view_base_when_planned():
 
 def test_jit_fresh_feedback_skips_rebound_output_copy(monkeypatch: pytest.MonkeyPatch):
     ring = large_prime_ring(64)
-    jit_module = importlib.import_module("ren.engine.jit")
 
     @ren.jit
     def step(x: Poly) -> Poly:
         return (x + 1).contiguous()
 
-    x0 = Poly([i for i in range(ring.n)], ring)
-    y0 = step(x0)  # capture
+    y0 = step(Poly(list(range(ring.n)), ring))
+    copied_sources: list[Buffer] = []
+    copy_from = Buffer.copy_from
 
-    snapshot_count = 0
-    real_snapshot = jit_module._snapshot_into
+    def track(dst: Buffer, src: Buffer) -> Buffer:
+        copied_sources.append(src)
+        return copy_from(dst, src)
 
-    def tracking_snapshot(dst: Buffer, src: Buffer) -> None:
-        nonlocal snapshot_count
-        snapshot_count += 1
-        real_snapshot(dst, src)
-
-    monkeypatch.setattr(jit_module, "_snapshot_into", tracking_snapshot)
+    monkeypatch.setattr(Buffer, "copy_from", track)
 
     # The replay output is rebound to fresh storage, so it cannot overwrite y0.
     _ = step(y0)
-    assert snapshot_count == 0
+    assert y0.node.base.buffer not in copied_sources
 
     # New unrelated input should not trigger the alias guard.
     fresh = Poly([i + 3 for i in range(ring.n)], ring)
     _ = step(fresh)
-    assert snapshot_count == 0
-
-
-def test_snapshot_into_materializes_view_source(monkeypatch: pytest.MonkeyPatch):
-    jit_module = importlib.import_module("ren.engine.jit")
-    spec = BufferSpec(dtype=dtypes.uint8, size=4, device="python")
-    source = Buffer(spec).ensure_allocated().copyin(memoryview(bytearray([1, 2, 3, 4])))
-    view = source.view(2, 1)
-    snapshot = Buffer(view.spec)
-
-    monkeypatch.setattr(source._allocator, "supports_transfer", True)
-    jit_module._snapshot_into(snapshot, view)
-
-    assert list(snapshot.as_buffer()) == [2, 3]
+    assert fresh.node.base.buffer not in copied_sources
 
 
 @pytest.mark.parametrize("static_output", [False, True])
@@ -1198,59 +1175,24 @@ def test_jit_replay_reads_captured_intermediate_as_input(static_output: bool):
     assert step(intermediates[0]).tolist() == [6] * ring.n
 
 
-def test_jit_reused_output_feedback_snapshots_input(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("feedback", ["direct", "view"])
+def test_jit_reused_output_preserves_feedback_input(feedback):
     ring = large_prime_ring(64)
-    jit_module = importlib.import_module("ren.engine.jit")
-
-    @ren.jit(static_output=True)
-    def step(x: Poly) -> Poly:
-        return (x + 1).contiguous()
-
-    y = step(Poly([i for i in range(ring.n)], ring))
-    snapshot_count = 0
-    real_snapshot = jit_module._snapshot_into
-
-    def tracking_snapshot(dst: Buffer, src: Buffer) -> None:
-        nonlocal snapshot_count
-        snapshot_count += 1
-        real_snapshot(dst, src)
-
-    monkeypatch.setattr(jit_module, "_snapshot_into", tracking_snapshot)
-
-    assert step(y) is y
-    assert snapshot_count == 1
-    assert y.tolist()[:4] == [2, 1, 2, 3]
-
-
-def test_jit_reused_output_feedback_through_view_snapshots_input(monkeypatch: pytest.MonkeyPatch):
-    ring = large_prime_ring(64)
-    small_ring = ring[:2]
-    jit_module = importlib.import_module("ren.engine.jit")
 
     @ren.jit(static_output=True)
     def step(x: Poly) -> tuple[Poly, Poly]:
-        return (x + x).contiguous(), x._to_ring(small_ring).rotate(1).contiguous()
+        y = (x + x).realize()
+        return y, y + x
 
-    y, z = step(Poly([i for i in range(ring.n)], ring).ntt())
-    source = y.clone().realize()
-    expected_y = (source + source).contiguous().tolist()
-    expected_z = source._to_ring(small_ring).rotate(1).contiguous().tolist()
-    view = y.node.base.buffer.view(ring.nbytes, 0)
-    snapshot_count = 0
-    real_snapshot = jit_module._snapshot_into
+    y, z = step(Poly([1] * ring.n, ring))
+    source = y
+    if feedback == "view":
+        source = Poly._from_buffer(y.node.base.buffer.view(ring.nbytes, 0), ring, Domain.COEFF)
 
-    def tracking_snapshot(dst: Buffer, src: Buffer) -> None:
-        nonlocal snapshot_count
-        snapshot_count += 1
-        real_snapshot(dst, src)
-
-    monkeypatch.setattr(jit_module, "_snapshot_into", tracking_snapshot)
-
-    out_y, out_z = step(Poly._from_buffer(view, ring, Domain.NTT))
+    out_y, out_z = step(source)
     assert out_y is y and out_z is z
-    assert snapshot_count == 1
-    assert y.tolist() == expected_y
-    assert z.tolist() == expected_z
+    assert y.tolist() == [4] * ring.n
+    assert z.tolist() == [6] * ring.n
 
 
 def test_jit_prune_removes_input_independent_branch():

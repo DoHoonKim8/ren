@@ -91,7 +91,7 @@ def test_jit_plans_scratch_introduced_by_backend_calls(monkeypatch):
 
 def test_memory_planner_optimizes_buffer_view_storage():
     ring = large_prime_ring(64)
-    small_ring = ring[:2]
+    small_ring = ring[1:3]
     x = Poly([1] * ring.n, ring, device="python")
     viewed = (x + x).contiguous().to_quotient_ring(small_ring)
     linear, _ = schedule(Node.sink((viewed + viewed).node))
@@ -103,8 +103,8 @@ def test_memory_planner_optimizes_buffer_view_storage():
     nested = next(source for call in calls for source in call.inputs if source.op is Op.BUFFER_VIEW and source.src[0].op is Op.BUFFER_VIEW)
     parent, view = nested.src[0].buffer, nested.buffer
     assert view.base is parent.base
-    assert view.nbytes == binding.arg[0]
-    assert view.offset == parent.offset + binding.arg[1]
+    assert view.nbytes == small_ring.nbytes
+    assert view.offset == parent.offset + ring.n * ring.dtype.itemsize
 
 
 def test_memory_planner_does_not_capture_live_lazy_intermediates():
@@ -127,7 +127,7 @@ def test_memory_planner_excludes_unbound_parameters(kind):
     parameter = Node(Op.PARAM, output.dtype, arg=ParamArg(0, 16 if kind == "direct" else 32, "python"))
     source = parameter
     if kind == "view":
-        source = Node(Op.BUFFER_VIEW, output.dtype, src=(parameter,), arg=(16, 8))
+        source = parameter.view(16, 8)
     call = Node(Op.CALL, src=(Node(Op.SINK), output, source))
 
     (planned,) = plan(Node(Op.LINEAR, src=(call,))).src
@@ -193,11 +193,12 @@ def test_mixed_dtype_temporaries_share_symbolic_bytes_across_links():
     a, b = first.inputs
     c = second.inputs[1]
     assert a.storage_base is b.storage_base is c.storage_base
-    assert b.storage_base.op is Op.ALLOC and b.arg == c.arg == (8, 1)
+    assert b.storage_base.op is Op.ALLOC
 
     linked = [link_linear(layout).src for _ in range(2)]
     for first, second in linked:
-        assert first.inputs[1].buffer.size == 2 and second.inputs[1].buffer.size == 8
+        assert first.inputs[1].size == 2 and second.inputs[1].size == 8
+        assert first.inputs[1].buffer.offset == second.inputs[1].buffer.offset == 1
         first.inputs[1].buffer.copyin(memoryview(bytes(range(8))))
         assert bytes(second.inputs[1].buffer.as_buffer()) == bytes(range(8))
     assert linked[0][0].inputs[1].buffer.base is not linked[1][0].inputs[1].buffer.base

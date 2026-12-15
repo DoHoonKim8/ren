@@ -554,7 +554,7 @@ class TestRnsTransforms:
         assert output.ring == ring
         assert output.domain is Domain.COEFF
         result = Poly(output).to("python").realize()
-        words = result.node.buffer.as_typed_buffer()
+        words = result.node.as_typed_buffer()
         assert len(words) == ring.n * from_rns_limb_count(ring)
         decoded = [int.from_bytes(b"".join(int(w).to_bytes(4, "little") for w in words[i :: ring.n]), "little", signed=True) for i in range(ring.n)]
         assert decoded == [(value + ring.q // 2) % ring.q - ring.q // 2 for value in values]

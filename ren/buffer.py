@@ -4,25 +4,24 @@ import sys
 from ren.allocator import BufferSpec
 from ren.device import Device
 from ren.context import MAX_BUFFER_SIZE
-from ren.dtype import DType
 
 
 # Parts of Ren's buffer implementation are adapted from tinygrad's Buffer.
 class Buffer:
-    __slots__ = ("spec", "_buf", "_base", "offset", "__weakref__")
-
-    spec: BufferSpec
+    __slots__ = ("device", "nbytes", "options", "_buf", "_base", "offset", "__weakref__")
 
     _buf: Any
     _base: Buffer | None
     offset: int  # byte offset within base
 
-    def __init__(self, spec: BufferSpec, base: Buffer | None = None, offset: int = 0):
-        self.spec = spec
+    def __init__(self, device: str, nbytes: int, options: BufferSpec = BufferSpec(), *, base: Buffer | None = None, offset: int = 0):
         self._buf = None
+        self.device = Device.canonicalize(device)
+        self.nbytes = nbytes
+        self.options = options
         if base is not None:
             assert base._base is None, "base can't have a base"
-            assert spec.device == base.device, "base must have the same device"
+            assert self.device == base.device, "base must have the same device"
         self._base = base
         self.offset = offset
 
@@ -31,24 +30,8 @@ class Buffer:
         return Device[self.device].allocator
 
     @property
-    def dtype(self):
-        return self.spec.dtype
-
-    @property
-    def size(self) -> int:
-        return self.spec.size
-
-    @property
-    def device(self) -> str:
-        return self.spec.device
-
-    @property
     def base(self) -> Buffer:
         return self._base if self._base is not None else self
-
-    @property
-    def nbytes(self):
-        return self.size * self.dtype.itemsize
 
     def is_initialized(self) -> bool:
         if self._base is not None:
@@ -71,16 +54,16 @@ class Buffer:
     def allocate(self, opaque=None) -> Buffer:
         assert self._base is None, "can't allocate a view buffer"
         assert self._buf is None, "can't allocate already allocated buffer"
-        if MAX_BUFFER_SIZE > 0 and self.size > MAX_BUFFER_SIZE:
-            raise RuntimeError(f"buffer of size {self.size / 1e6:.2f}M is too large")
+        if MAX_BUFFER_SIZE > 0 and self.nbytes > MAX_BUFFER_SIZE:
+            raise RuntimeError(f"buffer of {self.nbytes} bytes is too large")
 
-        self._buf = opaque if opaque is not None else self._allocator.alloc(self.spec)
+        self._buf = opaque if opaque is not None else self._allocator.alloc(self.nbytes, self.options)
         return self
 
     def deallocate(self):
         assert self._buf is not None, "buffer must be allocated to deallocate"
         if self._base is None:
-            self._allocator.free(self._buf, self.spec)
+            self._allocator.free(self._buf, self.nbytes, self.options)
         del self._buf
 
     # Adapted from tinygrad's suppress_finalizing.
@@ -92,6 +75,16 @@ class Buffer:
         except RuntimeError, AttributeError, TypeError, ImportError:
             if not sys.is_finalizing():
                 raise
+
+    def copy_from(self, src: Buffer) -> Buffer:
+        """Transfer directly between devices of the same type when supported, otherwise copy through host memory."""
+        assert self.nbytes == src.nbytes, f"size mismatch, {self.nbytes=} != {src.nbytes=}"
+        if self._allocator.supports_transfer and self.device.partition(":")[0] == src.device.partition(":")[0]:
+            self.ensure_allocated()
+            src.ensure_allocated()
+            self._allocator.transfer(self._buf, src._buf, self.nbytes, Device[src.device], Device[self.device])
+            return self
+        return self.copyin(src.as_buffer())
 
     def copyin(self, mv: memoryview) -> Buffer:
         """
@@ -130,29 +123,7 @@ class Buffer:
         assert self._buf is not None, "buffer must be allocated to create a view"
         return self._allocator.as_buffer(self._buf, self.nbytes)
 
-    def as_typed_buffer(self) -> memoryview:
-        """
-        Return a memoryview cast to the scalar dtype format.
-        """
-        fmt = self.dtype.fmt
-        assert fmt is not None, f"{self.dtype} has no struct format for typed buffer view"
-        # Only integer formats are supported through memoryview cast in this path.
-        if fmt == "?" or DType.is_float_fmt(fmt):
-            raise TypeError(f"as_typed_buffer only supports integer dtypes, got fmt={fmt!r}")
-        assert DType.is_int_fmt(fmt)
-        mv = self.as_buffer()
-        # If the buffer view is already typed, return it directly.
-        if mv.format == fmt:
-            return mv
-        # memoryview.cast only permits casting from bytes; fall back to raw view when already typed.
-        if mv.format != "B":
-            return mv
-        return mv.cast(fmt)
-
-    def view(self, nbytes: int, offset: int, dtype: DType | None = None) -> Buffer:
+    def view(self, nbytes: int, offset: int) -> Buffer:
         """View nbytes starting at a byte offset relative to this buffer."""
-        dtype = dtype or self.dtype
         assert offset >= 0 and nbytes >= 0 and offset + nbytes <= self.nbytes, "invalid buffer view range"
-        assert nbytes % dtype.itemsize == 0, "buffer view must contain a whole number of elements"
-        spec = BufferSpec(dtype=dtype, size=nbytes // dtype.itemsize, device=self.device)
-        return Buffer(spec, base=self.base, offset=self.offset + offset)
+        return Buffer(self.device, nbytes, self.options, base=self.base, offset=self.offset + offset)

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from ren.buffer import Buffer, BufferSpec
+from ren.buffer import Buffer
 from ren.device import Device
 from ren.dtype import dtypes
 from ren.ir import Node, Op
@@ -34,7 +34,7 @@ def test_generated_kernel_indexing_and_conditionals(device, dtype, outputs):
     values = [value, (-value).mod_reduce(None)]
     ast = Node(Op.SINK, src=tuple(s.index(rotated).store(v) for s, v in zip(slots[:outputs], values)), arg=KernelInfo(device, ring, Domain.COEFF))
     backend = Device[device]
-    bufs = [Buffer(BufferSpec(dtype=dtype, size=size, device=device)) for size in sizes]
+    bufs = [Buffer(device, size * dtype.itemsize) for size in sizes]
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
     a = np.concatenate([np.arange(ring.n, dtype=np_dtype) + p - ring.n for p in ring.moduli])
     b = np.tile(np.arange(ring.n, dtype=np_dtype), len(ring.moduli))
@@ -70,7 +70,7 @@ def test_generic_multi_output_kernel_executes_load_and_add(device, dtype, materi
         ast = ast.replace(
             src=(slots[0].index(idx).store(defined), slots[3].index(idx).store((defined + b).mod_reduce(None).after(defined).mod_reduce(None)))
         )
-    bufs = [Buffer(BufferSpec(dtype=dtype, size=slot.arg.size, device=device)) for slot in slots]
+    bufs = [Buffer(device, slot.arg.size * dtype.itemsize) for slot in slots]
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
     left = np.arange(source_ring.storage_size, dtype=np_dtype)
     right = np.full(source_ring.storage_size, ring.moduli[0] - 1, dtype=np_dtype)
@@ -92,7 +92,7 @@ def test_generated_outputs_keep_their_own_dtype(device):
     stores = (slots[1].index(idx).store(value.cast(dtypes.uint32)), slots[2].index(idx).store(value >> 32))
     ast = Node(Op.SINK, src=stores, arg=KernelInfo(device, ring, Domain.NTT))
     source = np.arange(ring.storage_size, dtype=np.uint64) * (2**32 + 3) + (2**32 - 1)
-    buffers = [Buffer(BufferSpec(dtype=dtype, size=ring.storage_size, device=device)) for dtype in types]
+    buffers = [Buffer(device, ring.storage_size * dtype.itemsize) for dtype in types]
     buffers[0].copyin(memoryview(source).cast("B"))
     backend = Device[device]
     bindings = (buffers[0], buffers[0], *buffers[1:])
@@ -110,7 +110,7 @@ def test_packed_output_stores_share_one_parameter(device):
     value = idx.cast(ring.dtype)
     stores = (out.index(idx).store(value), out.index(idx + extent).store(value + 1))
     kernel = Node(Op.SINK, src=stores, arg=KernelInfo(device, ring, Domain.COEFF))
-    buffer = Buffer(BufferSpec(ring.dtype, 2 * extent, device))
+    buffer = Buffer(device, 2 * ring.nbytes)
     run_kernel(kernel, [buffer])
     Device[device].synchronize()
     expected = np.arange(extent, dtype=np.uint32)

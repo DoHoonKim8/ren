@@ -8,9 +8,8 @@ import numpy as np
 
 from ren.ir.node import python_alu
 import ren.montgomery as mont
-from ren.allocator import Allocator
+from ren.allocator import Allocator, BufferSpec
 from ren.backend import Backend
-from ren.buffer import BufferSpec
 from ren.dtype import DType, dtypes, to_np_dtype
 from ren.engine.pattern import pat, rules
 from ren.ir import Node, Op, ToRingArg
@@ -151,12 +150,9 @@ class PythonProgram:
             position += 1
 
 
-class PythonAllocator(Allocator):
-    def _alloc(self, spec: BufferSpec):
-        return memoryview(bytearray(spec.size * spec.dtype.itemsize))
-
-    def _free(self, buf: Any, spec: BufferSpec) -> None:
-        pass
+class PythonAllocator(Allocator[memoryview]):
+    def _alloc(self, nbytes: int, options: BufferSpec) -> memoryview:
+        return memoryview(bytearray(nbytes))
 
     def as_buffer(self, buf: Any, nbytes: int) -> memoryview:
         mv = buf if isinstance(buf, memoryview) else memoryview(buf)
@@ -164,16 +160,16 @@ class PythonAllocator(Allocator):
             mv = mv[:nbytes]
         return mv if mv.format == "B" else mv.cast("B")
 
-    def _copyin(self, buf, src: memoryview):
+    def _copyin(self, buf: memoryview, src: memoryview) -> None:
         buf[:] = src
 
-    def _copyout(self, dest: memoryview, buf):
+    def _copyout(self, dest: memoryview, buf: memoryview) -> None:
         dest[:] = buf
 
-    def _offset(self, buf, size: int, offset: int):
+    def _offset(self, buf: memoryview, size: int, offset: int) -> memoryview:
         return buf[offset : offset + size]
 
-    def transfer(self, dest, src, size: int, src_dev, dest_dev) -> None:
+    def transfer(self, dest: memoryview, src: memoryview, size: int, src_dev, dest_dev) -> None:
         dest[:size] = src[:size]
 
 

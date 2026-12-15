@@ -2,7 +2,7 @@ import random
 import numpy as np
 import pytest
 
-from ren.buffer import Buffer, BufferSpec
+from ren.buffer import Buffer
 from ren.backends.cuda.renderer import CUDARenderer
 from ren.backends.python import PythonRenderer
 from ren.device import Device
@@ -70,7 +70,7 @@ def test_modular_lowering_executes_mixed_prime_arithmetic(dtype):
     np_dtype = dtype.fmt
     xs = [v for p in ring.moduli for v in ([0, 1, p - 1, p - 2] * 32)]
     ys = [v for p in ring.moduli for v in ([p - 1, p - 2, p - 1, 2] * 32)]
-    buffers = [Buffer(BufferSpec(dtype, ring.storage_size, device)).ensure_allocated() for _ in slots]
+    buffers = [Buffer(device, ring.nbytes).ensure_allocated() for _ in slots]
     for buffer, data in zip(buffers[-2:], (xs, ys)):
         buffer.copyin(memoryview(np.array(data, dtype=np_dtype)).cast("B"))
     run_kernel(ast, buffers)

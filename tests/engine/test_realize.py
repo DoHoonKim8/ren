@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 
 from ren.backends.python import PythonBackend, PythonRenderer
-from ren.buffer import Buffer, BufferSpec
-from ren.dtype import DType, dtypes, to_np_dtype
+from ren.buffer import Buffer
+from ren.dtype import dtypes, to_np_dtype
 from ren.engine.codegen import to_program
 from ren.engine.realize import resolve_buffer
 from ren.ir import Node, Op
@@ -22,7 +22,6 @@ from tests.utils import large_prime_ring
 @disable_gc()
 def test_python_kernel_releases_input_storage(readonly):
     ring = RingSpec(n=8, moduli=(17,))
-    spec = BufferSpec(ring.dtype, ring.storage_size, "python")
     prototype = Node.new_buffer("python", ring.storage_size, ring.dtype)
     target, operand = (Node.param(i, prototype) for i in range(2))
     idx = Node(Op.GIDX, dtypes.index)
@@ -33,8 +32,8 @@ def test_python_kernel_releases_input_storage(readonly):
 
     def execute():
         data = np.arange(ring.n, dtype=to_np_dtype(ring.dtype))
-        source = Buffer(spec).allocate(opaque=data)
-        output = Buffer(spec).allocate(opaque=bytes(source.nbytes) if readonly else None)
+        source = Buffer("python", ring.nbytes).allocate(opaque=data)
+        output = Buffer("python", ring.nbytes).allocate(opaque=bytes(source.nbytes) if readonly else None)
         if readonly:
             with pytest.raises(ValueError, match="read-only"):
                 kernel([output._buf, source._buf])
@@ -44,12 +43,11 @@ def test_python_kernel_releases_input_storage(readonly):
 
     source_ref, output = execute()
     assert source_ref() is None
-    assert list(output.as_typed_buffer()) == ([0] * ring.n if readonly else [2 * i for i in range(ring.n)])
+    assert np.frombuffer(output.as_buffer(), dtype=to_np_dtype(ring.dtype)).tolist() == ([0] * ring.n if readonly else [2 * i for i in range(ring.n)])
 
 
 def test_python_kernel_bounds_temporary_memory():
     ring = RingSpec(n=4096, moduli=(65537,), dtype=dtypes.uint64)
-    spec = BufferSpec(ring.dtype, ring.storage_size, "python")
     prototype = Node.new_buffer("python", ring.storage_size, ring.dtype)
     target, operand = (Node.param(i, prototype) for i in range(2))
     idx = Node(Op.GIDX, dtypes.index)
@@ -59,8 +57,8 @@ def test_python_kernel_bounds_temporary_memory():
     body = Node.sink(target.index(idx).store(value)).replace(arg=KernelInfo("python", ring))
     program = to_program(body, PythonRenderer())
     kernel = PythonBackend().make_kernel(program)
-    source = Buffer(spec).allocate(opaque=np.arange(ring.n, dtype=to_np_dtype(ring.dtype)))
-    output = Buffer(spec).allocate()
+    source = Buffer("python", ring.nbytes).allocate(opaque=np.arange(ring.n, dtype=to_np_dtype(ring.dtype)))
+    output = Buffer("python", ring.nbytes).allocate()
 
     tracemalloc.start()
     try:
@@ -69,7 +67,7 @@ def test_python_kernel_bounds_temporary_memory():
     finally:
         tracemalloc.stop()
 
-    assert list(output.as_typed_buffer()) == [i * (1 << 32) for i in range(ring.n)]
+    assert np.frombuffer(output.as_buffer(), dtype=to_np_dtype(ring.dtype)).tolist() == [i * (1 << 32) for i in range(ring.n)]
     # Allow indexing and arithmetic temporaries without retaining the 32-step chain.
     assert peak < 8 * source.nbytes
 
@@ -77,7 +75,6 @@ def test_python_kernel_bounds_temporary_memory():
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 def test_python_kernel_preserves_modular_and_word_arithmetic(dtype):
     ring = large_prime_ring(4, dtype)[:2]
-    spec = BufferSpec(dtype, ring.storage_size, "python")
     prototype = Node.new_buffer("python", ring.storage_size, dtype)
     target, left, right = (Node.param(i, prototype) for i in range(3))
     idx = Node(Op.GIDX, dtypes.index)
@@ -90,8 +87,8 @@ def test_python_kernel_preserves_modular_and_word_arithmetic(dtype):
     kernel = PythonBackend().make_kernel(program)
     left_values = [a for q in ring.moduli for a in (q - 1, 0, 1, q - 2)]
     right_values = [b for q in ring.moduli for b in (q - 2, q - 1, 3, q - 1)]
-    inputs = [Buffer(spec).allocate(opaque=np.asarray(values, dtype=to_np_dtype(dtype))) for values in (left_values, right_values)]
-    output = Buffer(spec).allocate()
+    inputs = [Buffer("python", ring.nbytes).allocate(opaque=np.asarray(values, dtype=to_np_dtype(dtype))) for values in (left_values, right_values)]
+    output = Buffer("python", ring.nbytes).allocate()
 
     kernel([buf._buf for buf in (output, *inputs)])
 
@@ -100,7 +97,7 @@ def test_python_kernel_preserves_modular_and_word_arithmetic(dtype):
     for i, (a, b) in enumerate(zip(left_values, right_values)):
         q = ring.moduli[i // ring.n]
         expected.append((a * b + a * b * pow(radix, -1, q) % q + constant * radix % q) % radix)
-    assert list(output.as_typed_buffer()) == expected
+    assert np.frombuffer(output.as_buffer(), dtype=to_np_dtype(ring.dtype)).tolist() == expected
 
 
 def test_reusable_multi_output_call_allocates_each_output_per_invocation():
@@ -120,14 +117,9 @@ def test_reusable_multi_output_call_allocates_each_output_per_invocation():
     assert len({first.src[1], first.src[3], second.src[1], second.src[3]}) == 4
 
 
-def _view(source: Node, size: int, offset: int, dtype: DType | None = None) -> Node:
-    dtype = dtype or source.dtype
-    return Node(Op.BUFFER_VIEW, dtype, src=(source,), arg=(size * dtype.itemsize, offset * source.dtype.itemsize))
-
-
 def test_view_keeps_storage_alive_until_released():
     source = Node.new_buffer("python", 16, dtypes.uint32)
-    view = _view(source, 8, 3)
+    view = source.view(8, 3)
     storage = weakref.ref(source.buffer)
     assert not view.buffer.is_allocated()
     assert view.buffer.base is source.buffer
@@ -147,7 +139,7 @@ def test_view_binding_releases_producer_inputs():
     target, operand = Node.param(0, output), Node.param(1, source)
     producer = Node(Op.CALL, src=(Node.sink(target.store(operand)), output, source))
     wrapped = output.after(producer)
-    view = _view(wrapped, 8, 3)
+    view = wrapped.view(8, 3)
     binding = view.buffer_binding
     assert output.buffer_binding is wrapped.buffer_binding is output
     assert binding.op is Op.BUFFER_VIEW and binding.src[0] is output
@@ -156,22 +148,21 @@ def test_view_binding_releases_producer_inputs():
 
     assert source_ref() is None
     resolved = resolve_buffer(binding, [])
-    assert resolved.base is output.buffer and resolved.size == 8 and resolved.offset == 3 * output.dtype.itemsize
+    assert resolved.base is output.buffer and resolved.nbytes == 8 * output.dtype.itemsize and resolved.offset == 3 * output.dtype.itemsize
 
 
 def test_nested_parameter_views_rebind_to_current_storage():
     prototype = Node.new_buffer("python", 16, dtypes.uint32)
     param = Node.param(0, prototype)
-    inner = _view(param, 8, 3)
-    binding = _view(inner, 3, 2)
+    binding = param.view(8, 3).view(3, 2)
 
     for seed, input_offset in ((0, 0), (100, 4)):
-        source = Buffer(BufferSpec(dtype=dtypes.uint32, size=32, device="python"))
+        source = Buffer("python", 32 * dtypes.uint32.itemsize)
         source.copyin(memoryview(array("I", range(seed, seed + 32))).cast("B"))
-        bound = source.view(prototype.buffer.nbytes, input_offset * source.dtype.itemsize)
+        bound = source.view(prototype.buffer.nbytes, input_offset * dtypes.uint32.itemsize)
         result = resolve_buffer(binding, [bound])
         assert result.base is source
-        assert result.size == 3
+        assert result.nbytes == 3 * dtypes.uint32.itemsize
         assert result.offset == (input_offset + 5) * dtypes.uint32.itemsize
         assert result.as_buffer().cast("I").tolist() == list(range(seed + input_offset + 5, seed + input_offset + 8))
 
@@ -183,7 +174,7 @@ def test_bare_binding_preserves_identity_and_explicit_view_remains_a_view():
     assert resolve_buffer(param, [source]) is source
     call = Node(Op.CALL, src=(Node.param(1, node).copy_to_device("python"), node, node))
     assert resolve_buffer(node.after(call), []) is source
-    viewed = resolve_buffer(_view(param, 16, 0), [source])
+    viewed = resolve_buffer(param.view(16, 0), [source])
     assert viewed is not source
     assert viewed._base is source
 
@@ -191,34 +182,57 @@ def test_bare_binding_preserves_identity_and_explicit_view_remains_a_view():
 @pytest.mark.parametrize("size,offset", [(4, 2), (-1, 0), (1, -1)])
 def test_nested_view_must_fit_its_immediate_parent(size: int, offset: int):
     node = Node.new_buffer("python", 16, dtypes.uint32)
-    binding = _view(_view(Node.param(0, node), 4, 3), size, offset)
+    binding = Node.param(0, node).view(4, 3).view(size, offset)
     with pytest.raises(AssertionError, match="invalid buffer view range"):
         resolve_buffer(binding, [node.buffer])
 
 
 def test_nested_view_cannot_hide_invalid_inner_range():
     node = Node.new_buffer("python", 16, dtypes.uint32)
-    binding = _view(_view(Node.param(0, node), 16, 4), 1, 0)
+    binding = Node.param(0, node).view(16, 4).view(1, 0)
     with pytest.raises(AssertionError, match="invalid buffer view range"):
         resolve_buffer(binding, [node.buffer])
 
 
-def test_nested_parameter_views_can_reinterpret_storage():
-    node = Node.new_buffer("python", 16, dtypes.uint32)
-    binding = _view(_view(Node.param(0, node), 4, 2, dtypes.uint64), 1, 1, dtypes.uint32)
-    buf = resolve_buffer(binding, [node.buffer])
-    assert buf.base is node.buffer and buf.dtype is dtypes.uint32 and buf.offset == 16
+@pytest.mark.parametrize("transfer", [False, True])
+def test_copy_from_materializes_view_source(monkeypatch: pytest.MonkeyPatch, transfer: bool):
+    source = Buffer("python", 4).copyin(memoryview(bytes([1, 2, 3, 4])))
+    view = source.view(2, 1)
+    monkeypatch.setattr(source._allocator, "supports_transfer", transfer)
+    snapshot = Buffer(view.device, view.nbytes).copy_from(view)
+    assert list(snapshot.as_buffer()) == [2, 3]
 
 
-@pytest.mark.parametrize("size,dtype,device", [(15, dtypes.uint32, "python"), (16, dtypes.uint64, "python"), (16, dtypes.uint32, "cuda:0")])
-def test_view_parameter_still_validates_bound_storage(size: int, dtype: DType, device: str):
+def test_buffer_dtype_belongs_to_the_node():
+    buf = Buffer("python", 8).copyin(memoryview(array("I", [7, 11])).cast("B"))
+    words = Node.from_buffer(buf, dtypes.uint32)
+    wide = Node.from_buffer(buf, dtypes.uint64)
+    assert words.buffer is wide.buffer is buf
+    assert words.size == 2 and wide.size == 1
+    assert list(words.as_typed_buffer()) == [7, 11]
+    with pytest.raises(ValueError, match="whole number"):
+        Node.from_buffer(buf.view(6, 0), dtypes.uint32)
+
+
+def test_view_counts_offset_in_source_elements_and_size_in_result_elements():
     node = Node.new_buffer("python", 16, dtypes.uint32)
-    source = Buffer(BufferSpec(size=size, dtype=dtype, device=device))
+    for src in (node, Node.param(0, node)):
+        inner = src.view(size=4, offset=2, dtype=dtypes.uint64)
+        view = inner.view(size=3, offset=1, dtype=dtypes.uint32)
+        assert view.size == 3
+        buf = resolve_buffer(view, [node.buffer])
+        assert buf.base is node.buffer and buf.offset == 16 and buf.nbytes == 12
+
+
+@pytest.mark.parametrize("nbytes,device", [(60, "python"), (128, "python"), (64, "cuda:0")])
+def test_view_parameter_still_validates_bound_storage(nbytes: int, device: str):
+    node = Node.new_buffer("python", 16, dtypes.uint32)
+    source = Buffer(device, nbytes)
     with pytest.raises(ValueError, match="does not match its parameter"):
-        resolve_buffer(_view(Node.param(0, node), 1, 0), [source])
+        resolve_buffer(Node.param(0, node).view(1, 0), [source])
 
 
 def test_view_parameter_requires_a_binding():
     node = Node.new_buffer("python", 16, dtypes.uint32)
     with pytest.raises(RuntimeError, match="missing execution buffer"):
-        resolve_buffer(_view(Node.param(0, node), 1, 0), [])
+        resolve_buffer(Node.param(0, node).view(1, 0), [])

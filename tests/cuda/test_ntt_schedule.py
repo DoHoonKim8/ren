@@ -83,14 +83,14 @@ def test_ntt_calls_bind_each_phase(arch, inverse, monkeypatch):
     assert len(phases) > 1
     for device, rt in _device_tables(monkeypatch, ring).items():
         calls, rebound = (_ntt_calls(rules, ring, inverse, device=device, out_slot=slot) for slot in (1, 2))
-        tables = [rt.ntt_psis_inv, rt.primes, rt.mont_p_inv, rt.n_inv] if inverse else [rt.ntt_psis, rt.primes, rt.mont_p_inv]
+        tables = (rt.ntt_psis_inv, rt.primes, rt.mont_p_inv, rt.n_inv) if inverse else (rt.ntt_psis, rt.primes, rt.mont_p_inv)
         for i, (call, other_call, phase) in enumerate(zip(calls, rebound, phases, strict=True)):
             program = call.body
             assert_matches_signature(call)
             assert program is other_call.body and program.src[0].arg.name == phase.kernel_name
             assert [arg.arg.slot for arg in call.inputs[:2]] == [0 if i == 0 else 1, 1]
             assert [arg.arg.slot for arg in other_call.inputs[:2]] == [0 if i == 0 else 2, 2]
-            assert [arg.buffer for arg in call.inputs[2:-3]] == tables
+            assert call.inputs[2:-3] == tables
             assert [arg.const_val for arg in call.inputs[-3:]] == [16, phase.logm, phase.outer_count]
             assert (program.arg.global_size, program.arg.local_size, program.arg.shared_mem) == ((*phase.grid_xy, 5), phase.block, phase.shared_bytes)
             assert program.arg.threads == 0

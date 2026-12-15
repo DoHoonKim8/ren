@@ -29,12 +29,11 @@ from tests.utils import _ring, render_cuda
 
 
 def _buf(size: int, *, offset: int = 0, base: Buffer | None = None) -> Buffer:
-    spec = BufferSpec(dtype=dtypes.uint8, size=size, device="python")
-    return Buffer(spec, base=base, offset=offset) if base is not None else Buffer(spec)
+    return base.view(size, offset) if base is not None else Buffer("python", size)
 
 
 def _call(op: Op, bufs: list[Buffer], writes: tuple[int, ...] = (0,)) -> Node:
-    args = tuple(Node.from_buffer(buf) for buf in bufs)
+    args = tuple(Node.from_buffer(buf, dtypes.uint8) for buf in bufs)
     body = Node.sink(*(Node.param(i, args[i]).store(Node.const(0, args[i].dtype)) for i in writes)) if op is Op.SINK else Node(op)
     return Node(Op.CALL, src=(body, *args))
 
@@ -148,7 +147,7 @@ def test_jit_reuses_allocations_with_gpu_work_pending(monkeypatch, fallback):
         add_one(x)
     retained = add_one(x)
     # Reserve all storage before the delay: cudaMalloc can synchronize the device.
-    reserve = [Buffer(x.node.base.buffer.spec).ensure_allocated() for _ in range(40)]
+    reserve = [Buffer("cuda:0", ring.nbytes).ensure_allocated() for _ in range(40)]
     del reserve
     done = _delay(backend)
 
@@ -197,12 +196,13 @@ def test_jit_collection_preserves_active_cuda_context():
 
 @pytest.mark.requires_multi_gpu
 def test_graph_replays_peer_and_host_copies_with_unallocated_peer_source():
-    peer = Node.from_buffer(Buffer(BufferSpec(dtypes.uint8, 4, "cuda:0", nolru=True)))
-    host = Buffer(BufferSpec(dtypes.uint8, 4, "python"))
-    host_param = Node.param(0, Node.from_buffer(host))
-    outputs = [Buffer(BufferSpec(dtypes.uint8, 4, "cuda:1")).ensure_allocated() for _ in range(2)]
+    peer = Node.from_buffer(Buffer("cuda:0", 4, BufferSpec(nolru=True)), dtypes.uint8)
+    host = Buffer("python", 4)
+    host_param = Node.param(0, Node.from_buffer(host, dtypes.uint8))
+    outputs = [Buffer("cuda:1", 4).ensure_allocated() for _ in range(2)]
     calls = tuple(
-        Node.param(1, src).copy_to_device(dst.device).call(Node.from_buffer(dst), src) for dst, src in zip(outputs, (peer, host_param), strict=True)
+        Node.param(1, src).copy_to_device(dst.device).call(Node.from_buffer(dst, dtypes.uint8), src)
+        for dst, src in zip(outputs, (peer, host_param), strict=True)
     )
     runner = CUDAQueueGraphRunner(Node(Op.LINEAR, src=calls), [host])
     try:
@@ -232,18 +232,18 @@ def test_cross_device_copies_release_source_before_destination_compute(monkeypat
         }"""
     cuda_api.ctx_set_current(destination.context)
     done = Signal()
-    inputs = [Buffer(BufferSpec(dtypes.uint32, 8, source.device)).ensure_allocated() for _ in range(2)]
-    left, right, output = [Buffer(BufferSpec(dtypes.uint32, 4, destination.device)).ensure_allocated() for _ in range(3)]
-    input_node = Node.from_buffer(inputs[0])
+    inputs = [Buffer(source.device, 8 * dtypes.uint32.itemsize).ensure_allocated() for _ in range(2)]
+    left, right, output = [Buffer(destination.device, 4 * dtypes.uint32.itemsize).ensure_allocated() for _ in range(3)]
+    input_node = Node.from_buffer(inputs[0], dtypes.uint32)
     if dynamic:
         input_node = Node.param(0, input_node)
-    a, b = [Node(Op.BUFFER_VIEW, dtypes.uint32, src=(input_node,), arg=(16, offset)) for offset in (0, 16)]
+    a, b = input_node.view(4, 0), input_node.view(4, 4)
 
     def copy(dst, src):
-        return Node.param(1, src).copy_to_device(destination.device).call(Node.from_buffer(dst), src)
+        return Node.param(1, src).copy_to_device(destination.device).call(Node.from_buffer(dst, dtypes.uint32), src)
 
     def compute(dst, a, b, cycles):
-        args = (*map(Node.from_buffer, (dst, a, b)), Node.const(cycles, dtypes.uint64))
+        args = (*(Node.from_buffer(buf, dtypes.uint32) for buf in (dst, a, b)), Node.const(cycles, dtypes.uint64))
         params = tuple(Node.param(i, arg) for i, arg in enumerate(args))
         sink = Node.sink(*params).replace(arg=KernelInfo(destination.device, name="delayed_add"))
         info = ProgramInfo(params, outs=(0,), global_size=(1,), local_size=(1,))
@@ -265,7 +265,7 @@ def test_cross_device_copies_release_source_before_destination_compute(monkeypat
             src.copyin(memoryview(array("I", [99] * 8)))
             source.synchronize()
             assert cuda_api._drv.cuEventQuery(done._event)[0] == cuda_api._drv.CUresult.CUDA_ERROR_NOT_READY
-            assert list(output.as_typed_buffer()) == [values[i] + values[i + 4] for i in range(4)]
+            assert list(output.as_buffer().cast("I")) == [values[i] + values[i + 4] for i in range(4)]
     finally:
         source.synchronize()
         destination.synchronize()
@@ -295,8 +295,7 @@ def test_cross_device_copy_protects_reused_source(monkeypatch, mode):
         consume(produce(a)).realize()
     consume(produce(a)).realize()
     for backend in (source, destination):
-        spec = BufferSpec(ring.dtype, ring.storage_size, backend.device)
-        reserve = [Buffer(spec).ensure_allocated() for _ in range(8)]
+        reserve = [Buffer(backend.device, ring.nbytes).ensure_allocated() for _ in range(8)]
         del reserve
     source.synchronize()
     done = _delay(destination)
@@ -354,7 +353,7 @@ def test_bidirectional_replays_protect_reused_sources(monkeypatch, fallback):
     current = producers[0](seeds[0])
     for backend in backends:
         # Allocate before launch so the work stays pending during the reuse check.
-        reserve = [Buffer(BufferSpec(ring.dtype, ring.storage_size, backend.device)).ensure_allocated() for _ in range(16)]
+        reserve = [Buffer(backend.device, ring.nbytes).ensure_allocated() for _ in range(16)]
         del reserve
         backend.synchronize()
     signals = [_delay(backend) for backend in backends]
@@ -557,21 +556,16 @@ def test_graph_runner_resolves_shared_bindings_once_per_replay(monkeypatch: pyte
 @pytest.mark.requires_cuda
 @pytest.mark.parametrize("source_device", ["python", "cuda:0"])
 def test_graph_runner_rebinds_copy_views(source_device, cuda_device, monkeypatch: pytest.MonkeyPatch):
-    source_spec = BufferSpec(dtype=dtypes.uint8, size=16, device=source_device)
-    destination_spec = BufferSpec(dtype=dtypes.uint8, size=12, device=cuda_device.device)
-    source = Node.param(0, Node.from_buffer(Buffer(source_spec)))
-    destination = Node.param(1, Node.from_buffer(Buffer(destination_spec)))
+    source = Node.param(0, Node.new_buffer(source_device, 16, dtypes.uint8))
+    destination = Node.param(1, Node.new_buffer(cuda_device.device, 12, dtypes.uint8))
 
-    def view(node, nbytes, offset):
-        return Node(Op.BUFFER_VIEW, node.dtype, src=(node,), arg=(nbytes, offset))
-
-    inner = view(source, 12, 2)
-    left, right = view(inner, 4, 1), view(inner, 4, 5)
+    inner = source.view(12, 2)
+    left, right = inner.view(4, 1), inner.view(4, 5)
     calls = tuple(
-        Node(Op.CALL, src=(Node.param(1, src).copy_to_device(cuda_device.device), view(destination, 4, offset), src))
+        Node(Op.CALL, src=(Node.param(1, src).copy_to_device(cuda_device.device), destination.view(4, offset), src))
         for offset, src in ((0, left), (4, left), (8, right))
     )
-    runner = CUDAQueueGraphRunner(Node(Op.LINEAR, src=calls), [Buffer(source_spec), Buffer(destination_spec)])
+    runner = CUDAQueueGraphRunner(Node(Op.LINEAR, src=calls), [Buffer(source_device, 16), Buffer(cuda_device.device, 12)])
     assert runner._graph_exec is not None
     resolved = []
     resolve = cuda_graph.resolve_buffer
@@ -584,9 +578,9 @@ def test_graph_runner_rebinds_copy_views(source_device, cuda_device, monkeypatch
     outputs = []
     try:
         for seed, offset in ((0, 1), (100, 5)):
-            storage = Buffer(BufferSpec(dtype=dtypes.uint8, size=32, device=source_device))
+            storage = Buffer(source_device, 32)
             storage.copyin(memoryview(bytes(range(seed, seed + 32))))
-            output = Buffer(destination_spec)
+            output = Buffer(cuda_device.device, 12)
             resolved.clear()
             runner([storage.view(16, offset), output])
             cuda_device.synchronize()

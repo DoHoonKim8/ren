@@ -5,7 +5,6 @@ import pytest
 
 pytest.importorskip("cuda.bindings")
 
-from ren.allocator import BufferSpec
 from ren.backends.cuda.backend import CUDABackend, CUDAProgram
 from ren.backends.cuda.kernels import load_kernel
 from ren.backends.cuda.ntt import _build_merge_ntt_schedule
@@ -91,7 +90,7 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
         ref = replace(launch, func=merge, grid=(*phase.grid_xy, len(moduli)), block=phase.block, shared_mem=phase.shared_bytes)
         args = (*call.inputs[:-2], Node.const(phase.logm, dtypes.int32), Node.const(phase.outer_count, dtypes.int32))
         baseline.append((ref, call.body.call(*args)))
-    bufs = [Buffer(BufferSpec(dtype, ring.storage_size, backend.device)).allocate() for _ in range(4)]
+    bufs = [Buffer(backend.device, ring.nbytes).allocate() for _ in range(4)]
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
     q = np.array(moduli, dtype=np_dtype)[:, None]
     data = np.zeros((len(moduli), n), dtype=np_dtype)
@@ -152,7 +151,7 @@ def test_ntt_binds_current_tables_after_clear(cuda_device: CUDABackend):
     for _ in range(2):
         primes = Tables(device).ring(ring).primes
         (call,) = lower_calls(linear).src
-        assert any(arg.op is Op.BUFFER and arg.buffer is primes for arg in call.inputs)
+        assert primes in call.inputs
         Tables.clear(device)
 
 

@@ -9,7 +9,7 @@ import pytest
 
 import ren
 from ren.backends.cuda.renderer import CUDARenderer
-from ren.buffer import Buffer, BufferSpec
+from ren.buffer import Buffer
 from ren.context import Context
 from ren.dtype import dtypes
 from ren.device import Device
@@ -161,7 +161,7 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, axis, cuda_backen
     def addresses(base):
         buffers = [Mock(spec=Buffer, _buf=base + i) for i in range(len(bindings))]
         for buf in buffers:
-            buf.spec = BufferSpec(dtype, ring.storage_size, "cuda:0")
+            buf.device, buf.nbytes = "cuda:0", ring.nbytes
             buf.ensure_allocated.return_value = buf
         args = first.args(call_args(first_call, lambda src: resolve_buffer(src, buffers)))
         return [arg.value for arg in args]
@@ -232,7 +232,7 @@ def test_cuda_single_output_scalar_after_executes_in_dependency_order(cuda_devic
     if chained:
         assert source.count("__ldg(&buf1[idx])") == 1
     backend = Device[device]
-    bufs = [Buffer(BufferSpec(dtype=dtype, size=ring.storage_size, device=device)) for _ in slots]
+    bufs = [Buffer(device, ring.nbytes) for _ in slots]
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
     arrays = [np.full(ring.storage_size, x, dtype=np_dtype) for x in (3, 5, 7)]
     for buf, values in zip(bufs[1:], arrays):
@@ -275,7 +275,7 @@ def test_cuda_mod_reduce_consumes_after_value(cuda_device, dtype, case):
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
     left = np.concatenate([np.resize(np.array([0, 1, p - 1, p - 2], dtype=np_dtype), ring.n) for p in ring.moduli])
     right = np.concatenate([np.resize(np.array([0, p - 1, p - 1, 2], dtype=np_dtype), ring.n) for p in ring.moduli])
-    bufs = [Buffer(BufferSpec(dtype=dtype, size=ring.storage_size, device=device)) for _ in slots]
+    bufs = [Buffer(device, ring.nbytes) for _ in slots]
     for buf, data in zip(bufs[1:], (left, right, np.full(ring.storage_size, 7, dtype=np_dtype))):
         buf.copyin(memoryview(data).cast("B"))
     backend = Device[device]
@@ -332,7 +332,7 @@ def test_shared_lazy_prefix_can_feed_reduced_and_longer_outputs(dtype):
     # The reduced output and longer row must share the same addition.
     assert sum(n.op is Op.ADD for n in ast.toposort()) == 2
     render_cuda(ast)
-    bufs = [Buffer(BufferSpec(dtype=dtype, size=ring.storage_size, device=Device.DEFAULT)) for _ in slots]
+    bufs = [Buffer(Device.DEFAULT, ring.nbytes) for _ in slots]
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
     rng = np.random.default_rng(7654)
     arrays = [rng.integers(0, ring.moduli[0], ring.n, dtype=np_dtype) for _ in slots[2:]]

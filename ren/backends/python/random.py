@@ -1,7 +1,6 @@
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 import numpy as np
 
-from ren.buffer import Buffer
 from ren.dtype import to_np_dtype
 import ren.montgomery as mont
 from ren.polydist import DiscreteGaussian, PolyDist, SparseTernary, Ternary, UniformBounded, UniformModQ
@@ -59,18 +58,11 @@ def rand(dist: PolyDist, ring: RingSpec, *, key: bytes, stream_id: int, tables: 
         case DiscreteGaussian(n=_, stdev=stdev):
             plan = tables.discrete_gaussian(stdev)
             encoder = TreeNodeEncoder(plan.base_sample_dtype)
-            match plan.sample_combination_table:
-                case None:
-                    return _sample(ring, key, stream_id, plan.base_sampler_table, encoder)
-                case Buffer():
-                    return _large_discrete_gaussian(
-                        ring,
-                        key,
-                        stream_id,
-                        plan.base_sampler_table,
-                        plan.sample_combination_table,
-                        encoder,
-                    )
+            tree = plan.base_sampler_table.buffer.as_buffer()
+            if (combination := plan.sample_combination_table) is None:
+                return _sample(ring, key, stream_id, tree, encoder)
+            z_values = combination.as_typed_buffer()
+            return _large_discrete_gaussian(ring, key, stream_id, tree, z_values, encoder)
 
         case _:
             raise ValueError(f"Unsupported distribution: {dist!r}")
@@ -154,8 +146,7 @@ def _reduce_uniform_blocks(blocks: np.ndarray, modulus: int) -> tuple[np.ndarray
     return np.asarray(remainders, dtype=np.uint64), accepted
 
 
-def _sample(ring: RingSpec, key: bytes, stream_id: int, buf: Buffer, encoder: TreeNodeEncoder) -> np.ndarray:
-    tree = buf.as_buffer()
+def _sample(ring: RingSpec, key: bytes, stream_id: int, tree: memoryview, encoder: TreeNodeEncoder) -> np.ndarray:
     blocks = _chacha_blocks(key, stream_id, 0, ring.n)
     values = np.fromiter((_sample_one(tree, words, encoder) for words in blocks), dtype=np.int32, count=ring.n)
     min_value = values.min()
@@ -185,13 +176,11 @@ def _large_discrete_gaussian(
     ring: RingSpec,
     key: bytes,
     stream_id: int,
-    tree_buf: Buffer,
-    z_buf: Buffer,
+    tree: memoryview,
+    z_values: memoryview,
     encoder: TreeNodeEncoder,
 ) -> np.ndarray:
-    tree = tree_buf.as_buffer()
-    z_values = np.frombuffer(z_buf.as_buffer(), dtype=np.uint64)
-    num_lanes = 1 << (z_buf.size - 1)
+    num_lanes = 1 << (len(z_values) - 1)
     blocks = _chacha_blocks(key, stream_id, 0, ring.n * num_lanes)
     base_samples = np.empty((len(blocks), 2), dtype=np.int32)
     for block_idx, words in enumerate(blocks):
@@ -204,15 +193,15 @@ def _large_discrete_gaussian(
     lane_indices = np.arange(num_lanes)
     for ring_idx, modulus in enumerate(ring.moduli):
         ctx = mont.context(ring.dtype, modulus)
-        z = int(z_values[-1])
+        z = z_values[-1]
         folded = ctx.add(
             ctx.mul(ctx.encode(base_samples[:, 0::2]), ctx.encode(z)),
             ctx.mul(ctx.encode(base_samples[:, 1::2]), ctx.encode(z - 1)),
         )
-        for z_idx in range(z_buf.size - 2, -1, -1):
+        for z_idx in range(len(z_values) - 2, -1, -1):
             other = folded[:, lane_indices ^ (1 << z_idx)]
             sub = np.where((lane_indices >> z_idx) & 1, folded, other)
-            folded = ctx.sub(ctx.mul(ctx.add(folded, other), ctx.encode(int(z_values[z_idx]))), sub)
+            folded = ctx.sub(ctx.mul(ctx.add(folded, other), ctx.encode(z_values[z_idx])), sub)
         start = ring_idx * ring.n
         rns_coeffs[start : start + ring.n] = folded[:, 0]
     return rns_coeffs

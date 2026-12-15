@@ -10,9 +10,8 @@ def _lower_rotate(n: Node, x: Node, device: str) -> Node:
     """Expand ROTATE to multiply by rotation factors."""
     ring = n.ring
     assert ring is not None, "lower_rotate expects ring"
-    rf_buf = Tables(device).ring(ring).get_rotation_factors(n.arg)
-    rf = Node.from_buffer(rf_buf).as_ring(ring, Domain.NTT)
-    return x * rf
+    factors = Tables(device).ring(ring).get_rotation_factors(n.arg)
+    return x * factors.as_ring(ring, Domain.NTT)
 
 
 def _lower_automorphism_store(n: Node, target: Node, auto: Node, x: Node) -> Node | None:

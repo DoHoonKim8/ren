@@ -4,7 +4,7 @@ import pytest
 
 from ren import function, jit, realize
 from ren.backends.python import PythonRenderer
-from ren.buffer import Buffer, BufferSpec
+from ren.buffer import Buffer
 from ren.dtype import dtypes
 from ren.engine.codegen import lower_kernel
 from ren.engine.realize import call_buffers, compile_linear, run_call, run_linear
@@ -224,7 +224,7 @@ def test_constant_output_preserves_materialized_consumer(dtype, source):
 
     assert target.tolist() == ([1, 2, 3, 4] if source == "constant" else [9, 0, 0, 0])
     assert output.tolist() == [7, 0, 0, 0]
-    assert list(coefficients.node.base.buffer.as_typed_buffer()) == [7, 0, 0, 0]
+    assert list(coefficients.node.base.as_typed_buffer()) == [7, 0, 0, 0]
 
 
 def test_deferred_materialization_reuses_requested_output():
@@ -511,7 +511,7 @@ class TestToRingView:
         assert not linear.src
         view = outputs[p_small.node].base
         assert view.op is Op.BUFFER_VIEW
-        assert view.arg == (small_ring.nbytes, 0)
+        assert view.arg == (small_ring.storage_size, 0)
         assert view.is_realized()
         assert view.buffer.base is p.node.base.buffer.base
         assert Poly(outputs[p_small.node]).tolist() == p.tolist()
@@ -591,7 +591,6 @@ class TestToRingView:
         """
         large_ring = large_prime_ring(4)
         small_ring = large_ring[:2]
-        small_size = small_ring.n * len(small_ring.moduli)
 
         p_large = Poly([1, 2, 3, 4], large_ring, device="python")
         p_large.realize()
@@ -605,7 +604,7 @@ class TestToRingView:
         assert compute_kernels, "Expected at least one compute kernel"
         final_kernel = compute_kernels[-1]
 
-        assert all(buf.size == small_size for buf in call_buffers(final_kernel)), "expected fused kernel to consume sized view buffers"
+        assert all(buf.nbytes == small_ring.nbytes for buf in call_buffers(final_kernel)), "expected fused kernel to consume sized view buffers"
         assert all(n.op is not Op.TO_RING for n in final_kernel.src[0].toposort()), (
             "expected view to become an input subbuffer, not an in-kernel TO_RING"
         )
@@ -927,10 +926,9 @@ def test_compilation_rejects_invalid_copy_operands(devices):
 @pytest.mark.parametrize("op", [Op.SINK, Op.COPY])
 def test_execution_uses_bound_outputs_without_return_values(device, op):
     ring = large_prime_ring(128, dtypes.uint32)[:1]
-    buf_spec = BufferSpec(dtype=ring.dtype, size=ring.storage_size, device=device)
-    source = Buffer(buf_spec)
-    output = Buffer(buf_spec)
-    out, src = Node.from_buffer(output), Node.from_buffer(source)
+    source = Buffer(device, ring.nbytes)
+    output = Buffer(device, ring.nbytes)
+    out, src = Node.from_buffer(output, ring.dtype), Node.from_buffer(source, ring.dtype)
     if op is Op.SINK:
         # Slot 1 has no execution binding. Only slots 0 and 2 belong to this kernel.
         inputs = (src, Node.param(99, src), out)

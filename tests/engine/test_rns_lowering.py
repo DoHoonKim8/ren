@@ -44,7 +44,7 @@ def test_from_rns_lowers_indexed_store():
     dst = Node.new_buffer(Device.DEFAULT, ring.n, dtypes.uint32)
     run_kernel(body.replace(src=(indexed,)), [dst.buffer, poly.node.buffer])
     Device[Device.DEFAULT].synchronize()
-    assert list(dst.buffer.as_typed_buffer()) == [1, 0xFFFFFFFF, 0, 42]
+    assert list(dst.as_typed_buffer()) == [1, 0xFFFFFFFF, 0, 42]
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
@@ -88,7 +88,7 @@ def test_from_rns_reads_its_tables_from_buffers_so_rings_of_one_shape_share_a_ke
         poly = Poly([1, -1] * (ring.n // 2), ring, device="python")
         linear, _ = schedule(Node.sink(Poly(poly.node.from_rns()).node))
         call = lower_calls(linear).src[-1]
-        assert call.inputs[2].buffer is Tables("python").ring(ring).primes
+        assert call.inputs[2] is Tables("python").ring(ring).primes
         assert all(n.op is not Op.CONST_ARRAY for n in call.src[0].toposort())
         sources.append(render_cuda(call.src[0]))
     assert sources[0] == sources[1]

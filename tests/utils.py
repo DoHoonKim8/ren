@@ -128,10 +128,9 @@ def neg_convolve(arr1: list[int], arr2: list[int], *, n: int, q: int) -> list[in
 
 def stand_in_ring_tables(dtype: DType) -> SimpleNamespace:
     """One-element buffers for tests that inspect table bindings without reading their contents."""
-    from ren.buffer import BufferSpec
 
     names = ("ntt_psis", "ntt_psis_inv", "primes", "mont_p_inv", "n_inv")
-    return SimpleNamespace(**{name: Buffer(BufferSpec(dtype, 1, "python")) for name in names})
+    return SimpleNamespace(**{name: Node.new_buffer("python", 1, dtype) for name in names})
 
 
 def call_op(call: Node) -> Op:
@@ -146,7 +145,9 @@ def run_kernel(ast: Node, bufs: Sequence[Buffer]) -> None:
     """Compile and run a compute SINK with buffers in CALL slot order."""
     from ren.engine import compile_linear, link_linear, run_linear
 
-    linear = Node(Op.LINEAR, src=(ast.call(*(Node.from_buffer(buf) for buf in bufs)),))
+    types = {p.arg.slot: p.dtype for p in ast.toposort() if p.op is Op.PARAM}
+    inputs = tuple(Node.from_buffer(buf, types.get(i, dtypes.uint8)) for i, buf in enumerate(bufs))
+    linear = Node(Op.LINEAR, src=(ast.call(*inputs),))
     run_linear(link_linear(compile_linear(linear)))
 
 
@@ -165,7 +166,6 @@ def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dt
     """
     import numpy as np
 
-    from ren.buffer import BufferSpec
     from ren.device import Device
 
     count = len(columns[0])
@@ -177,7 +177,7 @@ def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dt
     ast = Node(Op.SINK, dtypes.void, (store,), KernelInfo(Device.DEFAULT, ring))
 
     def buffer(dt: DType, data: Sequence[int] | None = None) -> Buffer:
-        buf = Buffer(BufferSpec(dt, count, Device.DEFAULT)).ensure_allocated()
+        buf = Buffer(Device.DEFAULT, count * dt.itemsize).ensure_allocated()
         if data is not None:
             buf.copyin(memoryview(np.array(data, dtype=dt.fmt).tobytes()))
         return buf
