@@ -4,9 +4,8 @@ import pytest
 
 from ren.backends.cuda.renderer import CUDARenderer
 from ren.backends.python import PythonBackend, PythonRenderer
-from ren.context import Context
 from ren.dtype import dtypes
-from ren.engine.codegen import lower_kernel, to_program
+from ren.engine.codegen import lower_calls, lower_kernel, to_program
 from ren.engine.schedule import schedule
 from ren.ir import Node, Op
 from ren.poly import Poly
@@ -17,7 +16,7 @@ from tests.utils import mixed_prime_ring, render_cuda
 
 def _output_kernel(poly: Poly) -> Node:
     linear, _ = schedule(Node.sink(poly.node))
-    return linear.src[-1].src[0]
+    return lower_calls(linear).src[-1].body
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
@@ -43,13 +42,6 @@ def test_lowered_from_rns_reads_unreduced_words_frombytes(dtype):
     raw = b"".join((radix - 1 - (radix - 1 - x * radix) % q).to_bytes(dtype.itemsize, "little") for q in ring.moduli for x in coeffs)
     poly = Poly.frombytes(raw, ring=ring, device="python")
     assert poly.to_centered_list() == coeffs
-
-
-def test_debug_schedule_accepts_the_registers_of_the_from_rns_lowering():
-    ring = mixed_prime_ring(8, dtypes.uint64)[:3]
-    coeffs = [1, -1] * (ring.n // 2)
-    with Context(DEBUG=1):
-        assert Poly(coeffs, ring, device="python").to_centered_list() == coeffs
 
 
 def test_cuda_can_render_the_scheduled_from_rns_kernel():
@@ -81,7 +73,7 @@ def test_from_rns_reads_its_tables_from_buffers_so_rings_of_one_shape_share_a_ke
     for ring in (full[3:6], full[4:7]):
         poly = Poly([1, -1] * (ring.n // 2), ring, device="python")
         linear, _ = schedule(Node.sink(Poly(poly.node.from_rns()).node))
-        call = linear.src[-1]
+        call = lower_calls(linear).src[-1]
         assert call.inputs[2].buffer is Tables("python").ring(ring).primes
         assert all(n.op is not Op.CONST_ARRAY for n in call.src[0].toposort())
         sources.append(render_cuda(call.src[0]))

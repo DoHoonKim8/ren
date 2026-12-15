@@ -9,6 +9,7 @@ from .ring_lowering import RingLoweringAnalysis, analyze_ring_lowering, lower_ri
 from .kernelize import kernelize, prepare_kernel
 from .dot_fusion import fuse_dots
 from .callify import capture, number_allocs, instantiate, resolve_calls
+from .rns import rns_lowerings
 
 
 __all__ = [
@@ -36,5 +37,6 @@ __all__ = [
     "capture",
     "number_allocs",
     "instantiate",
+    "rns_lowerings",
     "RingLoweringAnalysis",
 ]

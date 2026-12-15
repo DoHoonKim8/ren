@@ -18,8 +18,12 @@ def lower_calls(linear: Node) -> Node:
     def expand_kernel(body: Node) -> Node | None:
         if body.op is not Op.SINK:
             return None
+        kernel = _prepare_kernel(body)[-1]
+        # FROM_RNS expands to a generated kernel on every device.
+        if (expanded := rules.rns_lowerings.match(kernel)) is not None:
+            return expanded
         lowering = Device[body.arg.device].call_lowering
-        return lowering.match(_prepare_kernel(body)[-1]) if lowering is not None else None
+        return lowering.match(kernel) if lowering is not None else None
 
     spec.validate(linear.src, spec.scheduled_call)
     calls = []

@@ -11,36 +11,19 @@ from ren.ring import Domain
 from ren.tables import Tables
 
 
-def bind_from_rns_tables(conversion: Node, x: Node, device: str) -> Node:
-    """Give FROM_RNS its table buffers as sources, in the order the lowering reads them.
+def _from_rns(kernel: Node, out: Node, conversion: Node) -> Node:
+    """Replace a FROM_RNS kernel by a call of the scalar kernel that reconstructs one coefficient per work item.
 
-    Kernelize binds them as arguments of the kernel, as it does for the rotation factors of ROTATE.
-    """
-    assert x.ring is not None, "FROM_RNS expects ring"
-    tables = Tables(device).ring(x.ring)
-    buffers = (
-        tables.primes,
-        tables.mont_p_inv,
-        tables.mont_r2,
-        tables.mont_radix32,
-        tables.crt_inverses,
-        tables.crt_partial_prods,
-        tables.crt_q_half,
-        tables.crt_q,
-    )
-    return conversion.replace(src=(x, *(Node.from_buffer(buffer) for buffer in buffers)))
-
-
-def _from_rns(kernel: Node, dst: Node, conversion: Node) -> Node:
-    """Reconstruct one coefficient per work item using Garner CRT on a register of u32 words.
-
-    The tables are arguments of the kernel, so rings of one shape share it.
+    Garner CRT runs on a register of u32 words. The tables are arguments of the call, so rings of one shape share the kernel.
     """
     ring, device = kernel.arg.ring, kernel.arg.device
     n, dtype, words = ring.n, ring.dtype, from_rns_limb_count(ring)
     u32, wide = dtypes.uint32, dtypes.uint64 if ring.dtype is dtypes.uint32 else dtypes.uint128
     coeff, first = Node(Op.GIDX, dtypes.index), Node.const(0, dtypes.index)
-    src, primes, pinvs, r2s, radixes, inverses, prefixes, half, q = conversion.src
+    rt = Tables(device).ring(ring)
+    tables = (rt.primes, rt.mont_p_inv, rt.mont_r2, rt.mont_radix32, rt.crt_inverses, rt.crt_partial_prods, rt.crt_q_half, rt.crt_q)
+    inputs = (out, conversion.src[0], *(Node.from_buffer(table) for table in tables))
+    dst, src, primes, pinvs, r2s, radixes, inverses, prefixes, half, q = (Node.param(slot, arg) for slot, arg in enumerate(inputs))
 
     # Registers keep one word type, so the uint128 products stay inside an iteration.
     acc = Node.register(0, words, u32, device)
@@ -98,9 +81,10 @@ def _from_rns(kernel: Node, dst: Node, conversion: Node) -> Node:
     next_borrow = word.eq(q_word).where(borrowed.load(), (word < q_word).cast(u32))
     centered = borrow.after(written).index(first).store(next_borrow).end(s)
     # A single-limb iteration space gives GIDX one work item per coefficient.
-    return kernel.replace(src=(centered,), arg=replace(kernel.arg, ring=ring[:1], domain=Domain.COEFF))
+    body = kernel.replace(src=(centered,), arg=replace(kernel.arg, ring=ring[:1], domain=Domain.COEFF))
+    return Node(Op.LINEAR, src=(body.call(*inputs),))
 
 
 rns_lowerings = rules([
-    (pat.kernel.sink(pat.dst(Op.PARAM).store(pat.conversion(Op.FROM_RNS))), _from_rns),
+    (pat.kernel.sink(pat.out(Op.PARAM).store(pat.conversion(Op.FROM_RNS))), _from_rns),
 ])

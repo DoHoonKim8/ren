@@ -7,7 +7,6 @@ from ren.dtype import dtypes
 from .indexing import indexify, is_conversion_store_value
 from .lowering import lower_ops, strip_ring
 from .ring_lowering import analyze_ring_lowering, lower_ring
-from .rns import rns_lowerings
 
 
 def add_buffer(bindings: dict[Node, tuple[Node, Node]], dep: Node) -> Node:
@@ -102,6 +101,4 @@ def prepare_kernel(body: Node) -> Node | None:
     body = rewrite(body, lower_ring(analysis), bottom_up=True, name="lower_ring")
     body = rewrite(body, indexify, name="indexify")
     # Quotient views need the ring to compute their offsets in indexify.
-    body = rewrite(body, strip_ring, name="strip_ring")
-    # FROM_RNS expands to machine-word arithmetic, which the ring lowering above must not reinterpret.
-    return expanded if (expanded := rns_lowerings.match(body)) is not None else body
+    return rewrite(body, strip_ring, name="strip_ring")
