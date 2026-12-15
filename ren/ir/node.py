@@ -553,6 +553,11 @@ class Node(ScalarMixin, metaclass=CacheMeta):
             return self
         return Node(op, dtype, src, arg)
 
+    @cached_property
+    def stores(self) -> tuple[Node, ...]:
+        """All stores in this kernel, including those inside loops."""
+        return tuple(n for n in self.toposort() if n.op is Op.STORE)
+
     @property
     def body(self) -> Node:
         """Return the node invoked by this CALL."""

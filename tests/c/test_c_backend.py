@@ -54,3 +54,12 @@ def test_poly_sum(dtype):
     a, b = rand_int_arr(size=16, bound=1 << 20), rand_int_arr(size=16, bound=1 << 20)
     total = Poly(a, ring, device="python").to("c") + Poly(b, ring, device="python").to("c")
     assert total.to("python").tolist() == [(x + y) % ring.q for x, y in zip(a, b)]
+
+
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+def test_from_rns(dtype):
+    ring = mixed_prime_ring(4, dtype)[:3]
+    half = ring.q // 2
+    coeffs = [-half, -1, 0, half]
+    poly = Poly(coeffs, ring, device="python").realize().to("c")
+    assert poly.to_centered_list() == coeffs

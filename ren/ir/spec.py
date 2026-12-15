@@ -219,7 +219,7 @@ def validate_kernel(nodes: Sequence[Node]) -> None:
     if len(set(slots)) != len(slots):
         raise ValueError("kernel requires one PARAM definition per slot")
     structured = any(n.op in {Op.RANGE, Op.END, Op.BUFFER} for n in nodes)
-    if not structured and {n for n in nodes if n.op is Op.STORE} != set(kernel.src):
+    if not structured and set(kernel.stores) != set(kernel.src):
         raise ValueError("kernel must contain only top-level STOREs")
 
     if is_specialized:

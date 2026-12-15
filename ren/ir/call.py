@@ -104,13 +104,7 @@ def get_output_slots(body: Node) -> tuple[int, ...]:
     if body.op is Op.PROGRAM:
         return body.arg.outs
     assert body.op is Op.SINK and body.src, "compute body must contain STOREs"
-    stores = tuple(node for node in body.toposort() if node.op is Op.STORE)
-    if set(stores) == set(body.src):
-        targets = tuple(store_target(store) for store in body.src)
-        assert all(target.op is Op.PARAM for target in targets)
-        return tuple(target.arg.slot for target in targets)
-    # Loops hold their STOREs in their bodies, next to STOREs to registers, also when a top-level STORE follows the loop.
-    targets = tuple(store_target(store) for store in stores)
+    targets = (store_target(store) for store in body.stores)
     return tuple(target.arg.slot for target in targets if target.op is Op.PARAM)
 
 

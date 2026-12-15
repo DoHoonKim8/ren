@@ -4,7 +4,6 @@ from functools import partial
 from ren.buffer import Buffer
 from ren.dtype import DType, dtypes
 from ren.engine.pattern import Pat, RuleSet, pat, rules
-from ren.engine.rules.rns import rns_lowerings
 from ren.ir import Node, Op
 from ren.ir.node import KernelInfo, ProgramInfo
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
@@ -208,4 +207,4 @@ _base_rules = rules([
 
 def call_lowering(arch: str) -> RuleSet:
     ntt = _specialized({Op.NTT, Op.INTT})
-    return rns_lowerings + _base_rules + rules([(ntt, partial(_lower_ntt, arch=arch))])
+    return _base_rules + rules([(ntt, partial(_lower_ntt, arch=arch))])

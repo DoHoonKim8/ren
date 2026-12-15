@@ -1,6 +1,9 @@
+import shutil
+
 import numpy as np
 import pytest
 
+from ren.backends.c.compiler import CCompiler
 from ren.buffer import Buffer, BufferSpec
 from ren.device import Device
 from ren.dtype import dtypes
@@ -12,7 +15,13 @@ from ren.ring import Domain
 from tests.utils import large_prime_ring, render_cuda, run_kernel
 
 
-@pytest.fixture(params=["python", pytest.param("cuda:0", marks=pytest.mark.requires_cuda)])
+@pytest.fixture(
+    params=[
+        "python",
+        pytest.param("c", marks=pytest.mark.skipif(shutil.which(CCompiler().args[0]) is None, reason="requires a C compiler")),
+        pytest.param("cuda:0", marks=pytest.mark.requires_cuda),
+    ]
+)
 def device(request):
     return request.param
 
@@ -104,6 +113,34 @@ def test_loop_store_behind_a_top_level_store_is_an_output(device):
     Device[device].synchronize()
     np.testing.assert_array_equal(np.frombuffer(buffers[0].as_buffer(), dtype=np.uint32), planes * source)
     np.testing.assert_array_equal(np.frombuffer(buffers[2].as_buffer(), dtype=np.uint32), np.tile(source, planes))
+
+
+def test_top_level_register_store_is_private():
+    ring = large_prime_ring(4, dtypes.uint32)[:1]
+    out = _param(0, ring.n, ring.dtype, "python")
+    reg = Node.register(1, 1, ring.dtype, "python")
+    idx = Node(Op.GIDX, dtypes.index)
+    value = idx.cast(ring.dtype)
+    kernel = _sink("python", ring, out.index(idx).store(value), reg.index(Node.const(0, dtypes.index)).store(value))
+    validate_kernel(tuple(kernel.toposort()))
+    assert get_output_slots(kernel) == (0,)
+
+
+@pytest.mark.parametrize("via_index", [False, True])
+def test_register_read_precedes_a_folded_store(device, via_index):
+    ring = large_prime_ring(4, dtypes.uint64)[:1]
+    out, src = (_param(i, ring.n, ring.dtype, device) for i in range(2))
+    idx, first = Node(Op.GIDX, dtypes.index), Node.const(0, dtypes.index)
+    reg = Node.register(0, 1, ring.dtype, device)
+    init = reg.index(first).store(src.index(idx).load())
+    slot = reg.after(init).index(first)
+    old = slot.load()
+    read = src.index((old - 1).cast(dtypes.index)).load() if via_index else old
+    cleared = slot.store((read.cast(dtypes.uint128) * 0).cast(ring.dtype))
+    value = reg.after(cleared).index(first).load() + old
+    kernel = _sink(device, ring, out.index(idx).store(value))
+    source = np.arange(1, ring.n + 1, dtype=np.uint64)
+    np.testing.assert_array_equal(_run(kernel, device, [ring.n, ring.n], ring.dtype, source), source)
 
 
 def test_linearize_nests_loop_bodies_and_hoists_outer_values():

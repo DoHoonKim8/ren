@@ -14,7 +14,7 @@ from ren.tables import Tables
 def _from_rns(kernel: Node, out: Node, conversion: Node) -> Node:
     """Replace a FROM_RNS kernel by a call of the scalar kernel that reconstructs one coefficient per work item.
 
-    Garner CRT runs on a register of u32 words. The tables are arguments of the call, so rings of one shape share the kernel.
+    Garner CRT runs on a register of u32 words. The tables are arguments of the call, so rings of the same shape share the generated source.
     """
     ring, device = kernel.arg.ring, kernel.arg.device
     n, dtype, words = ring.n, ring.dtype, from_rns_limb_count(ring)
