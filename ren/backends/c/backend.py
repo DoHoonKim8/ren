@@ -6,6 +6,7 @@ from typing import Any
 
 from ren.backend import Backend
 from ren.backends.python import PythonAllocator
+from ren.engine.rules.rns import rns_lowerings
 from ren.ir.node import Node
 from ren.random import ChaChaRng
 
@@ -25,6 +26,7 @@ class CProgram:
 
 class CBackend(Backend):
     renderer = CRenderer()
+    call_lowering = rns_lowerings
     device = "c"
 
     def __init__(self) -> None:

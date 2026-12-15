@@ -13,6 +13,7 @@ from ren.backend import Backend
 from ren.buffer import BufferSpec
 from ren.dtype import DType, dtypes, to_np_dtype
 from ren.engine.pattern import pat, rules
+from ren.engine.rules.rns import rns_lowerings
 from ren.ir import Node, Op, ToRingArg
 from ren.ir.call import linearize
 from ren.backends.python.random import rand
@@ -186,6 +187,7 @@ class PythonRenderer:
 
 class PythonBackend(Backend):
     renderer = PythonRenderer()
+    call_lowering = rns_lowerings
 
     def __init__(self) -> None:
         self._allocator = PythonAllocator()
