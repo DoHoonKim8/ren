@@ -113,8 +113,6 @@ def _evaluate(node: Node, env: dict[Node, int]) -> int:
         return env[node]
     if node.op is Op.CONST:
         return node.arg
-    if node.op is Op.CAST:
-        return node.dtype.const(_evaluate(node.src[0], env))
     if node.op is Op.LOAD and node.src[0].src[0].op is Op.CONST_ARRAY:
         table, index = node.src[0].src
         if not 0 <= (i := _evaluate(index, env)) < len(table.arg):
@@ -122,12 +120,19 @@ def _evaluate(node: Node, env: dict[Node, int]) -> int:
         return table.arg[i]
     if node.op is Op.WHERE:
         return _evaluate(node.src[1 if _evaluate(node.src[0], env) else 2], env)
-    if node.op in python_alu:
+    if node.op is Op.CAST:
+        value = _evaluate(node.src[0], env)
+    elif node.op in python_alu:
         try:
-            return node.dtype.const(python_alu[node.op](*(_evaluate(source, env) for source in node.src)))
+            value = python_alu[node.op](*(_evaluate(source, env) for source in node.src))
         except ZeroDivisionError:
             raise ValueError("division by zero in a loop bound or index") from None
-    raise ValueError(f"{node.op} differs between work items")
+    else:
+        raise ValueError(f"{node.op} differs between work items")
+    # Python uses signed int64 indices and C/CUDA use uint64. Intermediates must agree too.
+    if node.dtype is dtypes.index and not 0 <= value < 1 << 63:
+        raise ValueError("loop bound or index must be in [0, 2**63)")
+    return node.dtype.const(value)
 
 
 def _iterations(loops: Sequence[Node], env: dict[Node, int]) -> Iterator[dict[Node, int]]:

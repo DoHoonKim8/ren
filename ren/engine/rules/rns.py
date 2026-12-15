@@ -86,5 +86,5 @@ def _from_rns(kernel: Node, out: Node, conversion: Node) -> Node:
 
 
 rns_lowerings = rules([
-    (pat.kernel.sink(pat.out(Op.PARAM).store(pat.conversion(Op.FROM_RNS))), _from_rns),
+    (pat.kernel.sink(pat.out(Op.PARAM).unwrap(Op.INDEX).store(pat.conversion(Op.FROM_RNS))), _from_rns),
 ])

@@ -4,6 +4,7 @@ import pytest
 
 from ren.backends.cuda.renderer import CUDARenderer
 from ren.backends.python import PythonBackend, PythonRenderer
+from ren.device import Device
 from ren.dtype import dtypes
 from ren.engine.codegen import lower_calls, lower_kernel, to_program
 from ren.engine.schedule import schedule
@@ -11,7 +12,7 @@ from ren.ir import Node, Op
 from ren.poly import Poly
 from ren.ring import RingSpec
 from ren.tables import Tables
-from tests.utils import mixed_prime_ring, render_cuda
+from tests.utils import mixed_prime_ring, render_cuda, run_kernel
 
 
 def _output_kernel(poly: Poly) -> Node:
@@ -31,6 +32,19 @@ def test_from_rns_lowers_and_round_trips_wide_signed_coefficients(dtype):
     assert from_rns.ring.storage_size == ring.n
     assert all(node.op is not Op.FROM_RNS for node, *_ in from_rns.program)
     assert poly.to_centered_list() == [(x + half) % ring.q - half for x in coeffs]
+
+
+def test_from_rns_lowers_indexed_store():
+    ring = RingSpec(4, (17, 97), dtypes.uint64)
+    poly = Poly([1, -1, 0, 42], ring, device="python").realize().to(Device.DEFAULT).realize()
+    linear, _ = schedule(Node.sink(poly.node.from_rns()))
+    body = linear.src[-1].body
+    out, value = body.src[0].src
+    indexed = out.index(Node(Op.GIDX, dtypes.index)).store(value)
+    dst = Node.new_buffer(Device.DEFAULT, ring.n, dtypes.uint32)
+    run_kernel(body.replace(src=(indexed,)), [dst.buffer, poly.node.buffer])
+    Device[Device.DEFAULT].synchronize()
+    assert list(dst.buffer.as_typed_buffer()) == [1, 0xFFFFFFFF, 0, 42]
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
