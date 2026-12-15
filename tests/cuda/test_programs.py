@@ -100,12 +100,6 @@ CASES = {
         N,
         1,
     ),
-    "to_rns": (
-        _specialized(Op.TO_RNS, RING[:2], arg=ToRnsArg(RING[:2], 3), in_dtype=dtypes.uint32, in_size=N * 3),
-        "ren_to_rns_limbs",
-        N * 2,
-        1,
-    ),
     "random_ternary": (_random(Ternary(N)), "ren_random_ternary", N, 0),
     "random_sparse_ternary": (_random(SparseTernary(N, h=4)), "ren_random_sparse_ternary", None, 0),
     "random_uniform_bounded": (_random(UniformBounded(N, bound=100)), "ren_random_uniform_bounded", N, 0),
@@ -119,6 +113,20 @@ def _lower(body: Node) -> tuple[Node, ...]:
     """Return the CUDA calls for this scheduled kernel."""
     call = body.call(*kernel_params(body.toposort()))
     return compile_linear(Node(Op.LINEAR, src=(call,))).src
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_to_rns_generates_one_thread_per_residue(indexed, python_tables):
+    ring = RING[:2]
+    body = _specialized(Op.TO_RNS, ring, arg=ToRnsArg(ring, 3), in_dtype=dtypes.uint32, in_size=N * 3)
+    if indexed:
+        out, value = body.src[0].src
+        body = body.replace(src=(out.index(Node(Op.GIDX, dtypes.index)).store(value),))
+    (call,) = _lower(body)
+    assert call.body.arg.outs == (0,)
+    assert call.body.arg.threads == ring.storage_size
+    assert all(n.op is not Op.TO_RNS for n in call.body.src[0].toposort())
+    assert f"if (idx >= {ring.storage_size}ULL) return;" in call.body.src[1].arg
 
 
 @pytest.mark.parametrize("case", CASES)

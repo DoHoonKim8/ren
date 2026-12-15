@@ -1,4 +1,4 @@
-"""Build the scalar kernel that reconstructs signed coefficient words from Montgomery RNS residues."""
+"""Build scalar kernels that convert between signed coefficient words and Montgomery RNS residues."""
 
 from dataclasses import replace
 
@@ -9,6 +9,44 @@ from ren.ir import Node, Op
 from ren.ir.node import from_rns_limb_count
 from ren.ring import Domain
 from ren.tables import Tables
+
+
+def _horner_step(acc: Node, word: Node, prime: Node, pinv: Node, r2: Node, radix: Node) -> Node:
+    """Append one u32 word to a Montgomery-encoded residue."""
+    shifted = mont_mul(acc, radix, prime, pinv)
+    encoded = mont_mul(word.cast(prime.dtype), r2, prime, pinv)
+    return mod_add(shifted, encoded, prime)
+
+
+def _to_rns(kernel: Node, out: Node, conversion: Node) -> Node:
+    """Encode a signed coefficient modulo one prime per work item."""
+    ring, device, words = conversion.arg.ring, kernel.arg.device, conversion.arg.limb_count
+    n, dtype = ring.n, ring.dtype
+    rt = Tables(device).ring(ring)
+    tables = (rt.primes, rt.mont_p_inv, rt.mont_r2, rt.mont_radix32)
+    inputs = (out, conversion.src[0], *(Node.from_buffer(table) for table in tables))
+    dst, src, primes, pinvs, r2s, radixes = (Node.param(slot, arg) for slot, arg in enumerate(inputs))
+
+    idx = Node(Op.GIDX, dtypes.index)
+    i, coeff = idx >> (n.bit_length() - 1), idx & (n - 1)
+    prime, pinv = primes.index(i).load(), pinvs.index(i).load()
+    r2, radix = r2s.index(i).load(), radixes.index(i).load()
+
+    # Only the most significant word is signed. Subtract 2^32 in Montgomery form when its sign bit is set.
+    top = src.index(coeff + (words - 1) * n).load()
+    encoded = mont_mul(top.cast(dtype), r2, prime, pinv)
+    result = mod_sub(encoded, (top < 1 << 31).where(0, radix), prime)
+    if words > 1:
+        acc, first = Node.register(0, 1, dtype, device), Node.const(0, dtypes.index)
+        start = acc.index(first).store(result)
+        k = Node.range(words - 1, 0)
+        partial = acc.after(start, k).index(first)
+        word = src.index(coeff + (words - 2 - k) * n).load()
+        reduced = partial.store(_horner_step(partial.load(), word, prime, pinv, r2, radix)).end(k)
+        result = acc.after(reduced).index(first).load()
+
+    body = kernel.replace(src=(dst.index(idx).store(result),), arg=replace(kernel.arg, ring=ring, domain=Domain.COEFF))
+    return Node(Op.LINEAR, src=(body.call(*inputs),))
 
 
 def _from_rns(kernel: Node, out: Node, conversion: Node) -> Node:
@@ -46,8 +84,8 @@ def _from_rns(kernel: Node, out: Node, conversion: Node) -> Node:
     reset = residue.after(i).index(first).store(Node.const(0, dtype))
     k = Node.range(used, 2)
     partial = residue.after(reset, k).index(first)
-    encoded_word = mont_mul(acc_i.index(used - 1 - k).load().cast(dtype), r2, prime, pinv)
-    reduced = partial.store(mod_add(mont_mul(partial.load(), radix, prime, pinv), encoded_word, prime)).end(k)
+    word = acc_i.index(used - 1 - k).load()
+    reduced = partial.store(_horner_step(partial.load(), word, prime, pinv, r2, radix)).end(k)
     # A stored word may exceed the prime. The difference then stays congruent and below the word
     # radix, which the Montgomery product with a reduced inverse accepts.
     delta = mod_sub(src.index(coeff + i * n).load(), residue.after(reduced).index(first).load(), prime)
@@ -86,5 +124,6 @@ def _from_rns(kernel: Node, out: Node, conversion: Node) -> Node:
 
 
 rns_lowerings = rules([
+    (pat.kernel.sink(pat.out(Op.PARAM).unwrap(Op.INDEX).store(pat.conversion(Op.TO_RNS))), _to_rns),
     (pat.kernel.sink(pat.out(Op.PARAM).store(pat.conversion(Op.FROM_RNS))), _from_rns),
 ])

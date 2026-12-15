@@ -49,6 +49,13 @@ def test_scalar_kernel(dtype, build, expected):
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+def test_signed_rns_round_trip(dtype):
+    ring = mixed_prime_ring(4, dtype)
+    coeffs = [0, -1, 1 << 32, -(1 << 100)]
+    assert Poly(coeffs, ring, device="c").to_centered_list() == coeffs
+
+
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 def test_poly_sum(dtype):
     ring = mixed_prime_ring(16, dtype)
     a, b = rand_int_arr(size=16, bound=1 << 20), rand_int_arr(size=16, bound=1 << 20)

@@ -166,15 +166,6 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
             raise NotImplementedError(f"Unsupported distribution: {node.arg}")
 
 
-def _lower_to_rns(kernel: Node, out: Node, node: Node) -> Node:
-    ring = kernel.arg.ring
-    rt = Tables(kernel.arg.device).ring(ring)
-    n, num_primes = ring.n, len(ring.moduli)
-    name = _tpl("ren_to_rns_limbs", ring.dtype.name, f"{node.arg.limb_count}U")
-    args = (node.src[0], out, _u64(n), _u64(num_primes), rt.primes, rt.mont_p_inv, rt.mont_r2, rt.mont_radix32)
-    return _linear(program("rns_ops.cu", name, args, outs=(1,), threads=n * num_primes))
-
-
 def _lower_rescale(kernel: Node, out: Node, node: Node) -> Node:
     tables = Tables(kernel.arg.device)
     src_ring, dst_ring = kernel.arg.ring, node.arg
@@ -202,7 +193,6 @@ _base_rules = rules([
     (_specialized(Op.RESCALE), _lower_rescale),
     (_specialized(Op.TO_RING), _lower_to_ring),
     (_specialized(Op.RANDOM), _lower_random),
-    (_specialized(Op.TO_RNS), _lower_to_rns),
 ])
 
 
