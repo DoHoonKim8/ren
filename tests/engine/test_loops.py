@@ -170,6 +170,20 @@ def _invalid_kernels():
     per_item = Node.range(value.cast(dtypes.index), 1)
     yield "bound_per_work_item", sink(out.index(idx + per_item * extent).store(value).end(per_item)), "differs between work items"
 
+    negative = Node.range(-1, 0)
+    yield "negative_bound", sink(out.index(idx + negative * extent).store(value).end(negative)), "loop bound or index"
+
+    inner = Node.range(1 - r, 1)
+    yield "negative_inner_bound", sink(reg.after(inner).index(first).store(value).end(inner).end(r)), "loop bound or index"
+
+    oversized = Node.range(1 << 63, 0)
+    yield "oversized_bound", sink(reg.after(oversized).index(first).store(value).end(oversized)), "loop bound or index"
+
+    # At i == 0, unsigned index arithmetic would select the second plane twice.
+    i = Node.range(2, 0)
+    offset = (i - 1 < 0).where(first, extent)
+    yield "negative_intermediate", sink(out.index(idx + offset).store(value).end(i)), "disjoint in-bounds stores"
+
 
 @pytest.mark.parametrize(("kernel", "message"), [pytest.param(kernel, message, id=name) for name, kernel, message in _invalid_kernels()])
 def test_loops_and_registers_are_validated(kernel, message):
