@@ -393,14 +393,12 @@ def test_jit_retained_buffer_survives_clear():
     assert storage_ref() is None
 
 
-@pytest.mark.parametrize("failure", ["allocation", "borrower"])
-def test_jit_retries_failed_output_preparation(monkeypatch: pytest.MonkeyPatch, failure: str):
+def test_jit_retries_failed_output_allocation(monkeypatch: pytest.MonkeyPatch):
     ring = large_prime_ring(4)
     step = ren.jit(lambda x: (x + 1, x + 2))
     source = Poly([1, 2, 3, 4], ring).realize()
     step(source)
-    target, method = (Buffer, "allocate") if failure == "allocation" else (importlib.import_module("ren.engine.jit"), "_OutputBuffer")
-    original = getattr(target, method)
+    original = Buffer.allocate
     calls = 0
 
     def fail_second(*args, **kwargs):
@@ -411,7 +409,7 @@ def test_jit_retries_failed_output_preparation(monkeypatch: pytest.MonkeyPatch, 
         return original(*args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(target, method, fail_second)
+        patch.setattr(Buffer, "allocate", fail_second)
         with pytest.raises(MemoryError, match="output preparation failed"):
             step(source)
 
@@ -952,7 +950,7 @@ def test_jit_replay_does_not_mutate_or_retain_inputs_after_exception(monkeypatch
     plan = jit_module.CapturedPlan(
         linear=Node(Op.LINEAR, src=(Node(Op.CALL, src=(body, output_node, param)),)),
         bindings=[bound_input],
-        output_plan=jit_module._OutputPlan(pool={}, build=lambda _: None),
+        output_plan=jit_module._OutputPlan(specs=(), build=lambda _: None),
     )
 
     with pytest.raises(RuntimeError, match="boom"):
@@ -983,7 +981,7 @@ def test_jit_replay_builds_fresh_output_after_execution():
     plan = jit_module.CapturedPlan(
         linear=compile_linear(Node(Op.LINEAR, src=(body.call(param),))),
         bindings=[output],
-        output_plan=jit_module._OutputPlan(pool={Buffer(output.spec): None}, build=build),
+        output_plan=jit_module._OutputPlan(specs=(output.spec,), build=build),
     )
 
     assert plan.replay([]) == [7] * ring.storage_size

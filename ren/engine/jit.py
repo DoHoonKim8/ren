@@ -10,6 +10,7 @@ from types import MethodType
 
 from ren.container import PolyContainer
 from ren.tree import Spec
+from ren.allocator import BufferSpec
 from ren.backend import GraphRunner
 from ren.buffer import Buffer
 from ren.context import DEBUG, GRAPH
@@ -135,24 +136,13 @@ def _prepare_prune(linear: Node, bindings: list[Buffer]) -> Node:
 
 @dataclass(slots=True)
 class _OutputPlan:
-    """Replay output construction and reserved storage with weakly tracked borrowers."""
+    """Record which buffers to allocate on replay and how to rebuild the return value."""
 
-    pool: dict[Buffer, weakref.ReferenceType[Buffer] | None]
+    specs: tuple[BufferSpec, ...]
     build: Callable[[list[Buffer]], Any]
 
     def acquire(self) -> list[Buffer]:
-        outputs = []
-        for storage, borrower in self.pool.items():
-            if borrower is None:
-                storage.ensure_allocated()
-            elif borrower() is not None:
-                outputs.append(Buffer(storage.spec).allocate())
-                continue
-
-            output = _OutputBuffer(storage)
-            self.pool[storage] = weakref.ref(output)
-            outputs.append(output)
-        return outputs
+        return [Buffer(spec).allocate() for spec in self.specs]
 
     @staticmethod
     def normalize(out_polys: list[Poly], input_bufs: list[Buffer], capture_calls: list[Node]) -> list[Poly]:
@@ -213,20 +203,7 @@ class _OutputPlan:
                 values[destination] = values[source]
             return spec.unflatten(values)
 
-        return cls({Buffer(buf.spec): None for buf in slots}, build), list(slots)
-
-
-class _OutputBuffer(Buffer):
-    __slots__ = ("_storage",)
-
-    def __init__(self, storage: Buffer):
-        super().__init__(storage.spec)
-        self._storage = storage
-        self._buf = storage._buf
-
-    def deallocate(self):
-        assert self._buf is not None, "buffer must be allocated to deallocate"
-        del self._buf, self._storage
+        return cls(tuple(buf.spec for buf in slots), build), list(slots)
 
 
 @dataclass(slots=True, eq=False, weakref_slot=True)
@@ -285,7 +262,6 @@ class CapturedPlan:
         if self.runner is not None:
             self.runner.close()
             self.runner = None
-        self.output_plan.pool.clear()
 
 
 _CAPTURED_PLANS: weakref.WeakSet[CapturedPlan] = weakref.WeakSet()
@@ -418,7 +394,7 @@ class jit[**P, R]:
                 linear = _prepare_prune(linear, input_bufs)
 
             if self.static_output:
-                output_plan = _OutputPlan(pool={}, build=lambda _: ret)
+                output_plan = _OutputPlan(specs=(), build=lambda _: ret)
                 output_bufs: list[Buffer] = []
             else:
                 written = {resolve_buffer(output, ()) for output in _bound_outputs(linear)}
