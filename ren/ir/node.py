@@ -293,7 +293,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         if self.op in GroupOp.Defines:
             return self.size
         if self.op is Op.BUFFER_VIEW:
-            return self.arg[0]
+            return self.arg[0] // self.dtype.itemsize
         if self.op in {Op.AS_RING, Op.COPY, Op.CONTIGUOUS, Op.AFTER, Op.BUFFERIZE} and self.src:
             return self.src[0]._storage_size(self.arg[0] if self.op is Op.AS_RING else ring)
         ring = self.ring or ring
@@ -459,7 +459,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         if self is not self.base:
             return self.src[0].buffer
         if self.op is Op.BUFFER_VIEW:
-            return self.src[0].buffer.view(*self.arg)
+            return self.src[0].buffer.view(*self.arg, self.dtype)
         assert self.op is Op.BUFFER, f"buffer property only valid on BUFFER nodes, got {self.op}"
         assert self.arg.buffer is not None
         return self.arg.buffer
@@ -750,8 +750,8 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         if self.op in {Op.GIDX, Op.DEVICE, Op.RANGE}:
             return str(self.arg)
         if self.op is Op.BUFFER_VIEW:
-            size, offset = self.arg
-            return f"size={size}, offset={offset}"
+            nbytes, offset = self.arg
+            return f"nbytes={nbytes}, byte_offset={offset}"
         if self.op is Op.AS_RING:
             ring, domain = self.arg
             domain_str = "ntt" if domain == Domain.NTT else "coeff"

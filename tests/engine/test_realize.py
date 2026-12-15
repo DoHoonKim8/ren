@@ -121,7 +121,8 @@ def test_reusable_multi_output_call_allocates_each_output_per_invocation():
 
 
 def _view(source: Node, size: int, offset: int, dtype: DType | None = None) -> Node:
-    return Node(Op.BUFFER_VIEW, dtype or source.dtype, src=(source,), arg=(size, offset))
+    dtype = dtype or source.dtype
+    return Node(Op.BUFFER_VIEW, dtype, src=(source,), arg=(size * dtype.itemsize, offset * source.dtype.itemsize))
 
 
 def test_view_keeps_storage_alive_until_released():
@@ -155,7 +156,7 @@ def test_view_binding_releases_producer_inputs():
 
     assert source_ref() is None
     resolved = resolve_buffer(binding, [])
-    assert resolved.base is output.buffer and resolved.size == 8 and resolved.offset == 3
+    assert resolved.base is output.buffer and resolved.size == 8 and resolved.offset == 3 * output.dtype.itemsize
 
 
 def test_nested_parameter_views_rebind_to_current_storage():
@@ -167,11 +168,11 @@ def test_nested_parameter_views_rebind_to_current_storage():
     for seed, input_offset in ((0, 0), (100, 4)):
         source = Buffer(BufferSpec(dtype=dtypes.uint32, size=32, device="python"))
         source.copyin(memoryview(array("I", range(seed, seed + 32))).cast("B"))
-        bound = source.view(16, input_offset)
+        bound = source.view(prototype.buffer.nbytes, input_offset * source.dtype.itemsize)
         result = resolve_buffer(binding, [bound])
         assert result.base is source
         assert result.size == 3
-        assert result._offset == (input_offset + 5) * dtypes.uint32.itemsize
+        assert result.offset == (input_offset + 5) * dtypes.uint32.itemsize
         assert result.as_buffer().cast("I").tolist() == list(range(seed + input_offset + 5, seed + input_offset + 8))
 
 
@@ -202,11 +203,11 @@ def test_nested_view_cannot_hide_invalid_inner_range():
         resolve_buffer(binding, [node.buffer])
 
 
-def test_nested_view_cannot_hide_inner_dtype_change():
+def test_nested_parameter_views_can_reinterpret_storage():
     node = Node.new_buffer("python", 16, dtypes.uint32)
-    binding = _view(_view(Node.param(0, node), 8, 0, dtypes.uint64), 1, 0, dtypes.uint32)
-    with pytest.raises(ValueError, match="buffer view dtype"):
-        resolve_buffer(binding, [node.buffer])
+    binding = _view(_view(Node.param(0, node), 4, 2, dtypes.uint64), 1, 1, dtypes.uint32)
+    buf = resolve_buffer(binding, [node.buffer])
+    assert buf.base is node.buffer and buf.dtype is dtypes.uint32 and buf.offset == 16
 
 
 @pytest.mark.parametrize("size,dtype,device", [(15, dtypes.uint32, "python"), (16, dtypes.uint64, "python"), (16, dtypes.uint32, "cuda:0")])

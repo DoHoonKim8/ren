@@ -12,21 +12,6 @@ from ren.ir.node import Node
 from ren.prof import trace
 
 
-def unwrap_view(node: Node) -> tuple[Node, int, int]:
-    """Return base storage, size, and element offset, validating each view."""
-    node = node.base
-    if node.op is Op.BUFFER_VIEW:
-        base, parent_size, parent_offset = unwrap_view(node.src[0])
-        size, offset = node.arg
-        if node.dtype != base.dtype:
-            raise ValueError(f"buffer view dtype {node.dtype} != source dtype {base.dtype}")
-        assert offset >= 0 and size >= 0 and offset + size <= parent_size, "invalid buffer view range"
-        return base, size, parent_offset + offset
-    if node.op not in {Op.BUFFER, Op.PARAM}:
-        raise TypeError(f"expected buffer binding, got {node.op}")
-    return node, node.size, 0
-
-
 def resolve_buffer(node: Node, bindings: Sequence[Buffer]) -> Buffer:
     """Resolve a concrete or positional buffer expression."""
     if node.op is Op.PARAM:
@@ -40,14 +25,13 @@ def resolve_buffer(node: Node, bindings: Sequence[Buffer]) -> Buffer:
     if node.op in {Op.AS_RING, Op.AFTER}:
         return resolve_buffer(node.src[0], bindings)
     if node.op is Op.BUFFER_VIEW:
-        source = resolve_buffer(node.src[0], bindings)
-        if node.dtype != source.dtype:
-            raise ValueError(f"buffer view dtype {node.dtype} != source dtype {source.dtype}")
-        return source.view(*node.arg)
+        if node.storage_base.op is Op.BUFFER:
+            return node.buffer
+        return resolve_buffer(node.src[0], bindings).view(*node.arg, node.dtype)
     if node.op is Op.BUFFER:
         return node.buffer
     if node.op is Op.ALLOC:
-        raise RuntimeError("allocation has no storage yet; plan_memory binds the allocations of a LINEAR")
+        raise RuntimeError("allocation has no storage yet; link the LINEAR before execution")
     raise TypeError(f"expected buffer binding, got {node.op}")
 
 
@@ -77,14 +61,14 @@ capturing: dict[object, list[Node]] = {}
 
 
 def compile_linear(linear: Node) -> Node:
-    """Lower scheduled calls, record them for JIT replay, and bind temporary storage."""
+    """Lower scheduled calls, record them for JIT replay, and plan temporary storage."""
     assert linear.op is Op.LINEAR
     if not linear.src:
         return linear
     linear = lower_calls(linear)
     for calls in capturing.values():
         calls.extend(linear.src)
-    return compile_programs(linear.substitute(plan_memory(linear)))
+    return compile_programs(plan_memory(linear))
 
 
 def _compile_call(call: Node) -> Node:
@@ -98,10 +82,20 @@ def _compile_call(call: Node) -> Node:
 
 
 def compile_programs(linear: Node) -> Node:
-    """Build programs for lowered calls after storage has been bound."""
+    """Build programs for lowered calls after storage has been planned."""
     with trace("compile_programs"):
         spec.validate(linear.src, spec.scheduled_call)
         return linear.replace(src=tuple(_compile_call(call) for call in linear.src))
+
+
+def bind_alloc(alloc: Node) -> Node:
+    """Give this allocation its own buffer."""
+    return Node.new_buffer(alloc.device, alloc.size, alloc.dtype)
+
+
+def link_linear(linear: Node) -> Node:
+    """Give each arena its own buffer for this execution plan."""
+    return linear.map(lambda n: bind_alloc(n) if n.op is Op.ALLOC else None)
 
 
 def _copy(dst: Buffer, src: Buffer) -> None:

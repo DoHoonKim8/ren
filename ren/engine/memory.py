@@ -1,21 +1,15 @@
 from collections import defaultdict
 
 from ren.dtype import dtypes
-from ren.buffer import Buffer, BufferSpec
 from ren.ir import Op
 from ren.ir.node import Node
 from ren.engine.tlsf import TLSFAllocator, round_up
 from ren.context import DEBUG
 
 
-def bind_alloc(alloc: Node) -> Node:
-    """Give this allocation its own buffer."""
-    return Node.new_buffer(alloc.device, alloc.size, alloc.dtype)
-
-
 # Ren's memory planner adapts code from tinygrad.
-def plan_memory(linear: Node) -> dict[Node, Node]:
-    """Return a buffer for each ALLOC in the schedule.
+def plan_memory(linear: Node) -> Node:
+    """Replace temporary allocations with typed views into arena ALLOCs.
 
     Existing buffers and PARAMs keep their bindings.
     """
@@ -34,7 +28,7 @@ def plan_memory(linear: Node) -> dict[Node, Node]:
             last_use[alloc] = ki
 
     if not first_use:
-        return {}
+        return linear
 
     # A kernel may use a temporary before its first COPY.
     lanes: dict[tuple[str, bool], list[Node]] = defaultdict(list)
@@ -77,18 +71,17 @@ def plan_memory(linear: Node) -> dict[Node, Node]:
             else:
                 allocator.free(offsets[alloc])
 
-        # Allocate arena at peak usage (not full virtual space)
+        # Size the arena for peak usage.
         arena_size = round_up(peak, min_block) if peak > 0 else min_block
-        arena = Buffer(BufferSpec(dtype=dtypes.uint8, size=arena_size, device=device))
+        arena = Node.alloc(device, arena_size, dtypes.uint8)
 
         if DEBUG >= 2:
             print(f"memory arena device={device} bytes={arena_size}")
 
-        # Arena offsets are in bytes, even for buffers with wider element types.
+        # All views use byte ranges, even when two temporaries sharing storage have different dtypes.
         for alloc in allocs:
-            spec = BufferSpec(dtype=alloc.dtype, size=alloc.size, device=device)
-            bound[alloc] = Node.from_buffer(Buffer(spec, base=arena, offset=offsets[alloc]))
+            bound[alloc] = Node(Op.BUFFER_VIEW, alloc.dtype, (arena,), (nbytes[alloc], offsets[alloc]))
 
     if DEBUG >= 2:
         print(f"memory plan: packed {len(first_use)} buffers into {len(lanes)} arenas")
-    return bound
+    return linear.substitute(bound)

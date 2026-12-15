@@ -13,6 +13,7 @@ from ren.buffer import Buffer
 from ren.dtype import dtypes
 from ren.engine.realize import call_buffers
 from ren.ir import Node, Op
+from ren.ir.call import get_output_slots
 from ren.poly import Poly
 from ren.ring import Domain, RingSpec
 from ren.ckks import Ciphertext
@@ -345,7 +346,7 @@ def test_jit_retained_output_view(view_kind):
     if view_kind == "polynomial":
         view = out.to_quotient_ring(small)
     else:
-        storage = out.node.base.buffer.view(small.storage_size, 0).ensure_allocated()
+        storage = out.node.base.buffer.view(small.nbytes, 0).ensure_allocated()
         view = Poly._from_buffer(storage, small, Domain.COEFF)
         del storage
     del out
@@ -498,7 +499,7 @@ def test_jit_identity_output_gets_fresh_storage():
 def test_jit_identity_output_from_full_buffer_view_gets_fresh_storage():
     ring = large_prime_ring(4)
     source = Poly([1, 2, 3, 4], ring).realize()
-    view = source.node.base.buffer.view(ring.storage_size, 0).ensure_allocated()
+    view = source.node.base.buffer.view(ring.nbytes, 0).ensure_allocated()
     x = Poly._from_buffer(view, ring, Domain.COEFF)
 
     @ren.jit
@@ -555,11 +556,12 @@ def test_jit_tracks_input_views_by_ir_provenance(ir_view):
     def inputs(seed: int) -> tuple[Poly, Poly]:
         root = Buffer(BufferSpec(dtype=ring3.dtype, size=ring3.storage_size + ring3.n, device="python")).ensure_allocated()
         root.copyin(memoryview(bytes((i + seed) % 251 for i in range(root.nbytes))))
+        offsets = (0, ring3.n * root.dtype.itemsize)
         if ir_view:
             source = Node.from_buffer(root)
-            views = [Poly(Node(Op.BUFFER_VIEW, root.dtype, (source,), (ring3.storage_size, offset)), ring3) for offset in (0, ring3.n)]
+            views = [Poly(Node(Op.BUFFER_VIEW, root.dtype, (source,), (ring3.nbytes, offset)), ring3) for offset in offsets]
         else:
-            views = [Poly._from_buffer(root.view(ring3.storage_size, offset).ensure_allocated(), ring3, Domain.COEFF) for offset in (0, ring3.n)]
+            views = [Poly._from_buffer(root.view(ring3.nbytes, offset).ensure_allocated(), ring3, Domain.COEFF) for offset in offsets]
         return views[0], views[1]
 
     @ren.jit
@@ -837,19 +839,8 @@ def test_jit_constant_input_poly_value_change_recaptures():
     assert len(add._plans) == 2
 
 
-def test_jit_capture_replans_intermediate_buffers(monkeypatch: pytest.MonkeyPatch):
-    """Capture must bind its planned arena buffers to the calls saved for replay."""
+def test_jit_capture_replans_intermediate_buffers():
     ring = large_prime_ring(256)
-    jit_module = importlib.import_module("ren.engine.jit")
-    plan_memory = jit_module.plan_memory
-    planned: set[Buffer] = set()
-
-    def track_plan(linear):
-        assigned = plan_memory(linear)
-        planned.update(node.buffer for node in assigned.values() if node.buffer.base is not node.buffer)
-        return assigned
-
-    monkeypatch.setattr(jit_module, "plan_memory", track_plan)
 
     @ren.jit
     def chained_views(x: Poly) -> Poly:
@@ -862,8 +853,8 @@ def test_jit_capture_replans_intermediate_buffers(monkeypatch: pytest.MonkeyPatc
     chained_views(x)
 
     (plan,) = chained_views._plans.values()
-    bound = {arg.buffer for call in plan.linear.src for arg in call.inputs if arg.op is Op.BUFFER}
-    assert planned and planned <= bound
+    scratch = [call.inputs[i] for call in plan.linear.src for i in get_output_slots(call.body) if call.inputs[i].storage_base.op is Op.BUFFER]
+    assert scratch and all(arg.op is Op.BUFFER_VIEW and arg.storage_base.dtype is dtypes.uint8 for arg in scratch)
 
 
 @pytest.mark.parametrize("realize", [ren.realize, Poly.realize], ids=["function", "method"])
@@ -1244,7 +1235,7 @@ def test_jit_reused_output_feedback_through_view_snapshots_input(monkeypatch: py
     source = y.clone().realize()
     expected_y = (source + source).contiguous().tolist()
     expected_z = source._to_ring(small_ring).rotate(1).contiguous().tolist()
-    view = y.node.base.buffer.view(ring.storage_size, 0)
+    view = y.node.base.buffer.view(ring.nbytes, 0)
     snapshot_count = 0
     real_snapshot = jit_module._snapshot_into
 
@@ -1575,7 +1566,7 @@ def test_prune_preserves_nonfirst_constant_output(monkeypatch):
     assert bytes(kept.buffer.as_buffer()) == bytes([2]) * kept.buffer.nbytes
     # Pruning binds constant outputs before memory planning. Replay reads the same buffers
     # without a snapshot.
-    assert plan_memory(replay) == {}
+    assert plan_memory(replay) is replay
 
 
 def test_jit_bound_method_keeps_owner_alive():

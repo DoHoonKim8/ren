@@ -64,7 +64,7 @@ def test_uncached_node_does_not_evict_cached_twin():
 def test_substitute_keeps_shared_call_body_opaque():
     source = Node.new_buffer("python", size=4, dtype=dtypes.uint64)
     param = Node.param(0, source)
-    body = Node(Op.BUFFER_VIEW, source.dtype, src=(param,), arg=(2, 0))
+    body = Node(Op.BUFFER_VIEW, source.dtype, src=(param,), arg=(2 * source.dtype.itemsize, 0))
     output = Node.new_buffer("python", size=2, dtype=source.dtype)
     call = Node(Op.CALL, src=(body, output, source))
 

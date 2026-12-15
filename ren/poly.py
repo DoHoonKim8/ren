@@ -13,7 +13,7 @@ from ren.prof import trace
 from ren.random import ChaChaRng, global_rng
 from ren.utils import disable_gc
 from ren.engine.schedule import schedule
-from ren.engine.realize import capturing, compile_linear, run_linear
+from ren.engine.realize import capturing, compile_linear, link_linear, run_linear
 from ren.ir.node import Node, Op
 from ren.mixin import OpMixin
 from ren.polydist import PolyDist, SparseTernary, Ternary, UniformBounded, UniformModQ
@@ -125,7 +125,7 @@ def _schedule_and_lower(polys: list[Poly]) -> Node:
 
     # Drop the rewrite map before memory planning.
     del becomes_map
-    return compile_linear(linear)
+    return link_linear(compile_linear(linear))
 
 
 def realize(*values: object) -> None:

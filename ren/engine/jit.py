@@ -16,8 +16,8 @@ from ren.buffer import Buffer
 from ren.context import DEBUG, GRAPH
 from ren.device import Device
 from ren.dtype import DType
-from ren.engine.memory import bind_alloc, plan_memory
-from ren.engine.realize import capturing, compile_programs, resolve_buffer, run_linear
+from ren.engine.memory import plan_memory
+from ren.engine.realize import bind_alloc, capturing, compile_programs, link_linear, resolve_buffer, run_linear
 from ren.ir import Node, Op
 from ren.ir.call import get_output_slots
 from ren.poly import Poly, realize
@@ -102,12 +102,11 @@ def _bound_outputs(linear: Node) -> Generator[Node]:
                 yield output
 
 
-def _bind_capture(linear: Node, storage: dict[Node, Node], slots: dict[Buffer, int]) -> Node:
-    """Replace allocation requests with planned storage and captured inputs and outputs with PARAMs."""
+def _parameterize(linear: Node, bindings: list[Buffer]) -> Node:
+    """Replace captured inputs and dynamic outputs with replay parameters."""
+    slots = {buf: slot for slot, buf in enumerate(bindings)}
 
     def bind(node: Node) -> Node | None:
-        if node.op is Op.ALLOC:
-            return storage[node]
         if node.op is Op.BUFFER or (node.op is Op.BUFFER_VIEW and node.storage_base.op is Op.BUFFER):
             if (slot := slots.get(node.buffer)) is not None:
                 return Node.param(slot, node)
@@ -404,8 +403,9 @@ class jit[**P, R]:
                 if buf in input_bufs:
                     raise RuntimeError("ren.jit: output buffer still doubles as an input")
             capture_bindings = input_bufs + output_bufs
-            binding_slots = {buf: slot for slot, buf in enumerate(capture_bindings)}
-            linear = compile_programs(_bind_capture(linear, plan_memory(linear), binding_slots))
+            linear = _parameterize(linear, capture_bindings)
+            linear = compile_programs(plan_memory(linear))
+            linear = link_linear(linear)
 
             plan = CapturedPlan(linear, capture_bindings, output_plan, frozen_scalars, owner)
 

@@ -144,10 +144,10 @@ def call_op(call: Node) -> Op:
 
 def run_kernel(ast: Node, bufs: Sequence[Buffer]) -> None:
     """Compile and run a compute SINK with buffers in CALL slot order."""
-    from ren.engine.realize import compile_linear, run_linear
+    from ren.engine import compile_linear, link_linear, run_linear
 
     linear = Node(Op.LINEAR, src=(ast.call(*(Node.from_buffer(buf) for buf in bufs)),))
-    run_linear(compile_linear(linear))
+    run_linear(link_linear(compile_linear(linear)))
 
 
 def render_cuda(body: Node) -> str:

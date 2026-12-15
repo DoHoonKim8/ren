@@ -511,7 +511,7 @@ class TestToRingView:
         assert not linear.src
         view = outputs[p_small.node].base
         assert view.op is Op.BUFFER_VIEW
-        assert view.arg == (small_ring.storage_size, 0)
+        assert view.arg == (small_ring.nbytes, 0)
         assert view.is_realized()
         assert view.buffer.base is p.node.base.buffer.base
         assert Poly(outputs[p_small.node]).tolist() == p.tolist()
@@ -953,8 +953,7 @@ def test_execution_uses_bound_outputs_without_return_values(device, op):
         payload = bytes((i + iteration) % 256 for i in range(source.nbytes))
         source.copyin(memoryview(payload))
         assert execute() is None
-        offset = output.offset * ring.dtype.itemsize
-        assert bytes(output.as_buffer()) == payload[offset : offset + output.nbytes]
+        assert bytes(output.as_buffer()) == payload[output.offset : output.offset + output.nbytes]
 
     assert run_linear(Node(Op.LINEAR)) is None
 

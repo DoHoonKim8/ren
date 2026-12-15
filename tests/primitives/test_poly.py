@@ -107,7 +107,7 @@ def test_poly_rejects_ringless_buffer_with_mismatched_size(op, delta):
     node = Node.new_buffer("python", size=size, dtype=ring.dtype)
     if op is Op.BUFFER_VIEW:
         source = Node.new_buffer("python", size=ring.storage_size + 2, dtype=ring.dtype)
-        node = Node(Op.BUFFER_VIEW, ring.dtype, (source,), (size, 1))
+        node = Node(Op.BUFFER_VIEW, ring.dtype, (source,), (size * ring.dtype.itemsize, ring.dtype.itemsize))
 
     with pytest.raises(ValueError, match="buffer size .* does not match ring storage size"):
         Poly(node, ring)

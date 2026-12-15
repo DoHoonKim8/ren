@@ -9,13 +9,13 @@ from ren.dtype import DType
 
 # Parts of Ren's buffer implementation are adapted from tinygrad's Buffer.
 class Buffer:
-    __slots__ = ("spec", "_buf", "_base", "_offset", "__weakref__")
+    __slots__ = ("spec", "_buf", "_base", "offset", "__weakref__")
 
     spec: BufferSpec
 
     _buf: Any
     _base: Buffer | None
-    _offset: int  # byte offset within base
+    offset: int  # byte offset within base
 
     def __init__(self, spec: BufferSpec, base: Buffer | None = None, offset: int = 0):
         self.spec = spec
@@ -24,7 +24,7 @@ class Buffer:
             assert base._base is None, "base can't have a base"
             assert spec.device == base.device, "base must have the same device"
         self._base = base
-        self._offset = offset
+        self.offset = offset
 
     @property
     def _allocator(self):
@@ -47,11 +47,6 @@ class Buffer:
         return self._base if self._base is not None else self
 
     @property
-    def offset(self) -> int:
-        # public offset is expressed in elements
-        return self._offset // self.dtype.itemsize
-
-    @property
     def nbytes(self):
         return self.size * self.dtype.itemsize
 
@@ -69,7 +64,7 @@ class Buffer:
         if self._base is not None:
             self._base.ensure_allocated()
             if self._buf is None:
-                self._buf = self._allocator.offset(self._base._buf, self.nbytes, self._offset)
+                self._buf = self._allocator.offset(self._base._buf, self.nbytes, self.offset)
             return self
         return self.allocate() if not self.is_initialized() else self
 
@@ -106,8 +101,7 @@ class Buffer:
         if self._base is not None and self.device == "python":
             self._base.ensure_allocated()
             base_mv = self._base.as_buffer()
-            offset_bytes = self._offset
-            base_mv[offset_bytes : offset_bytes + self.nbytes] = mv
+            base_mv[self.offset : self.offset + self.nbytes] = mv
         else:
             self.ensure_allocated()
             self._allocator.copyin(self._buf, mv)
@@ -121,8 +115,7 @@ class Buffer:
         if self._base is not None and self.device == "python":
             self._base.ensure_allocated()
             base_mv = self._base.as_buffer()
-            offset_bytes = self._offset
-            mv[:] = base_mv[offset_bytes : offset_bytes + self.nbytes]
+            mv[:] = base_mv[self.offset : self.offset + self.nbytes]
         else:
             self.ensure_allocated()
             self._allocator.copyout(mv, self._buf)
@@ -156,10 +149,10 @@ class Buffer:
             return mv
         return mv.cast(fmt)
 
-    def view(self, size: int, offset: int) -> Buffer:
-        assert offset >= 0 and size >= 0 and offset + size <= self.size, "invalid buffer view range"
-        base = self._base or self
-        parent_off = self._offset if self._base is not None else 0
-        base_offset = parent_off + offset * self.dtype.itemsize
-        spec = BufferSpec(dtype=self.dtype, size=size, device=self.device)
-        return Buffer(spec, base=base, offset=base_offset)
+    def view(self, nbytes: int, offset: int, dtype: DType | None = None) -> Buffer:
+        """View nbytes starting at a byte offset relative to this buffer."""
+        dtype = dtype or self.dtype
+        assert offset >= 0 and nbytes >= 0 and offset + nbytes <= self.nbytes, "invalid buffer view range"
+        assert nbytes % dtype.itemsize == 0, "buffer view must contain a whole number of elements"
+        spec = BufferSpec(dtype=dtype, size=nbytes // dtype.itemsize, device=self.device)
+        return Buffer(spec, base=self.base, offset=self.offset + offset)

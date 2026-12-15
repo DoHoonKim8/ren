@@ -381,7 +381,8 @@ class RingTables:
         return self._ring.dtype
 
     def _view(self, parent_buf: Buffer, size: int, offset: int) -> Buffer:
-        return parent_buf.view(size, offset).ensure_allocated()
+        itemsize = parent_buf.dtype.itemsize
+        return parent_buf.view(size * itemsize, offset * itemsize).ensure_allocated()
 
     @cached_property
     def primes(self) -> Buffer:

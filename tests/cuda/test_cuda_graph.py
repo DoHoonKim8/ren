@@ -237,7 +237,7 @@ def test_cross_device_copies_release_source_before_destination_compute(monkeypat
     input_node = Node.from_buffer(inputs[0])
     if dynamic:
         input_node = Node.param(0, input_node)
-    a, b = [Node(Op.BUFFER_VIEW, dtypes.uint32, src=(input_node,), arg=(4, offset)) for offset in (0, 4)]
+    a, b = [Node(Op.BUFFER_VIEW, dtypes.uint32, src=(input_node,), arg=(16, offset)) for offset in (0, 16)]
 
     def copy(dst, src):
         return Node.param(1, src).copy_to_device(destination.device).call(Node.from_buffer(dst), src)
@@ -562,8 +562,8 @@ def test_graph_runner_rebinds_copy_views(source_device, cuda_device, monkeypatch
     source = Node.param(0, Node.from_buffer(Buffer(source_spec)))
     destination = Node.param(1, Node.from_buffer(Buffer(destination_spec)))
 
-    def view(node, size, offset):
-        return Node(Op.BUFFER_VIEW, node.dtype, src=(node,), arg=(size, offset))
+    def view(node, nbytes, offset):
+        return Node(Op.BUFFER_VIEW, node.dtype, src=(node,), arg=(nbytes, offset))
 
     inner = view(source, 12, 2)
     left, right = view(inner, 4, 1), view(inner, 4, 5)

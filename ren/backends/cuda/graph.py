@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from ren.buffer import Buffer
 from ren.context import DEBUG
 from ren.device import Device
-from ren.engine.realize import call_args, copy_buffers, resolve_buffer, run_call, unwrap_view
+from ren.engine.realize import call_args, copy_buffers, resolve_buffer, run_call
 from ren.ir import Node, Op
 from ren.ir.call import buffer_bindings, get_output_slots, program_bindings
 
@@ -116,7 +116,7 @@ def _compute_deps(calls: Sequence[Node], buffers: dict[Node, Buffer]) -> list[li
     """
     # A read can only conflict with a write to the same base, possibly through a different view.
     written_bases = {buffers[call.inputs[slot]].base for call in calls for slot in get_output_slots(call.body)}
-    ranges = {src: (buf.base, buf._offset, buf._offset + buf.nbytes) for src, buf in buffers.items() if buf.base in written_bases}
+    ranges = {src: (buf.base, buf.offset, buf.offset + buf.nbytes) for src, buf in buffers.items() if buf.base in written_bases}
     writers: dict[Buffer, _IntervalPartition] = defaultdict(_IntervalPartition)
     readers: dict[Buffer, _IntervalPartition] = defaultdict(_IntervalPartition)
     deps: list[list[int]] = []
@@ -239,7 +239,7 @@ class CUDAQueueGraphRunner:
         self._device_bindings = tuple(idx for node, idx in self._binding_indices.items() if node.device.startswith("cuda:"))
 
     def _binding_index(self, binding: Node) -> int | None:
-        if unwrap_view(binding)[0].op is not Op.PARAM:
+        if binding.storage_base.op is not Op.PARAM:
             return None
         return self._binding_indices.setdefault(binding, len(self._binding_indices))
 

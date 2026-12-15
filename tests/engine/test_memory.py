@@ -9,7 +9,7 @@ from ren.engine.pattern import pat, rules
 from ren.ir.node import KernelInfo, Node, ParamArg
 from ren.ring import Domain
 from ren.engine.schedule import schedule
-from ren.engine.realize import call_buffers, compile_linear
+from ren.engine.realize import call_buffers, compile_linear, link_linear
 from ren.ir import Op
 from ren.poly import Poly, realize
 from tests.utils import large_prime_ring
@@ -17,7 +17,7 @@ from tests.utils import large_prime_ring
 
 def plan(linear: Node) -> Node:
     """Substitute the planned buffers for their ALLOCs."""
-    return linear.substitute(plan_memory(linear))
+    return link_linear(plan_memory(linear))
 
 
 def plan_allocs(calls):
@@ -36,7 +36,7 @@ def test_memory_planner_reuses_ranges_and_sizes_arena_at_peak():
     assert first.nbytes == live.nbytes == reused.nbytes == last.nbytes == 16
     assert first.base.nbytes == 2 * first.nbytes
     assert first.offset == reused.offset
-    assert first.offset + first.size <= live.offset or live.offset + live.size <= first.offset
+    assert first.offset + first.nbytes <= live.offset or live.offset + live.nbytes <= first.offset
 
 
 def test_memory_planning_preserves_after_ast():
@@ -86,7 +86,7 @@ def test_jit_plans_scratch_introduced_by_backend_calls(monkeypatch):
         assert result.tolist() == values
     transform, copy = next(iter(step._plans.values())).linear.src
     assert copy.body.op is Op.COPY and transform.inputs[0] is copy.inputs[1]
-    assert copy.inputs[1].op is Op.BUFFER
+    assert copy.inputs[1].storage_base.op is Op.BUFFER
 
 
 def test_memory_planner_optimizes_buffer_view_storage():
@@ -98,15 +98,13 @@ def test_memory_planner_optimizes_buffer_view_storage():
     binding = next(source for call in linear.src for source in call.inputs if source.op is Op.BUFFER_VIEW)
     assert binding.storage_base.op is Op.ALLOC
 
-    calls = compile_linear(linear).src
+    calls = link_linear(compile_linear(linear)).src
 
-    call, slot = next((call, slot) for call in calls for slot, source in enumerate(call.inputs) if source.op is Op.BUFFER_VIEW)
-    source = call.inputs[slot].storage_base.buffer
-    assert source.base is not source
-    view = call_buffers(call)[slot]
-    assert view.base is source.base
-    assert view.size == binding.arg[0]
-    assert view.offset == source.offset + binding.arg[1]
+    nested = next(source for call in calls for source in call.inputs if source.op is Op.BUFFER_VIEW and source.src[0].op is Op.BUFFER_VIEW)
+    parent, view = nested.src[0].buffer, nested.buffer
+    assert view.base is parent.base
+    assert view.nbytes == binding.arg[0]
+    assert view.offset == parent.offset + binding.arg[1]
 
 
 def test_memory_planner_does_not_capture_live_lazy_intermediates():
@@ -135,7 +133,7 @@ def test_memory_planner_excludes_unbound_parameters(kind):
     (planned,) = plan(Node(Op.LINEAR, src=(call,))).src
 
     assert planned.inputs[1] is source
-    assert planned.inputs[0].op is Op.BUFFER and planned.inputs[0].buffer.base is not planned.inputs[0].buffer
+    assert planned.inputs[0].storage_base.op is Op.BUFFER and planned.inputs[0].buffer.base is not planned.inputs[0].buffer
 
 
 def test_memory_planner_leaves_bound_storage():
@@ -143,7 +141,7 @@ def test_memory_planner_leaves_bound_storage():
     held = Node.new_buffer("python", 16, dtypes.uint8)
     temporary = Node.alloc("python", 16, dtypes.uint8)
     bound_only = Node(Op.LINEAR, src=(Node(Op.CALL, src=(Node(Op.SINK), held)),))
-    assert plan_memory(bound_only) == {}
+    assert plan_memory(bound_only) is bound_only
 
     (planned,) = plan(Node(Op.LINEAR, src=(Node(Op.CALL, src=(Node(Op.SINK), held, temporary)),))).src
     assert planned.inputs[0] is held
@@ -178,8 +176,28 @@ def test_memory_planner_delays_reuse_of_copy_storage():
         Node(Op.SINK).call(output, second),
         copy.call(third, source),
     )
-    storage = plan_memory(Node(Op.LINEAR, src=calls))
-    a, b, c = (storage[alloc].buffer for alloc in (first, second, third))
+    first_copy, _, second_copy, _, third_copy = plan(Node(Op.LINEAR, src=calls)).src
+    a, b, c = (call.inputs[0].buffer for call in (first_copy, second_copy, third_copy))
     assert a.base is b.base is c.base
-    assert a.offset + a.size <= b.offset or b.offset + b.size <= a.offset
+    assert a.offset + a.nbytes <= b.offset or b.offset + b.nbytes <= a.offset
     assert c.offset == a.offset
+
+
+def test_mixed_dtype_temporaries_share_symbolic_bytes_across_links():
+    small = Node.alloc("python", 1, dtypes.uint8)
+    wide = Node.alloc("python", 2, dtypes.uint32)
+    other = Node.alloc("python", 8, dtypes.uint8)
+    body = Node.sink()
+    layout = plan_memory(Node(Op.LINEAR, src=(body.call(small, wide), body.call(small, other))))
+    first, second = layout.src
+    a, b = first.inputs
+    c = second.inputs[1]
+    assert a.storage_base is b.storage_base is c.storage_base
+    assert b.storage_base.op is Op.ALLOC and b.arg == c.arg == (8, 1)
+
+    linked = [link_linear(layout).src for _ in range(2)]
+    for first, second in linked:
+        assert first.inputs[1].buffer.size == 2 and second.inputs[1].buffer.size == 8
+        first.inputs[1].buffer.copyin(memoryview(bytes(range(8))))
+        assert bytes(second.inputs[1].buffer.as_buffer()) == bytes(range(8))
+    assert linked[0][0].inputs[1].buffer.base is not linked[1][0].inputs[1].buffer.base
