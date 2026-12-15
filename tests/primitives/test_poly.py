@@ -902,8 +902,7 @@ def test_poly_coefficients_schedule_from_rns():
 def test_from_rns_materializes_raw_signed_limbs(device):
     """FROM_RNS on `device` produces little-endian signed two's-complement uint32 limbs.
 
-    Exercises the per-device kernel (the python handler and the CUDA
-    ren_from_rns_limbs kernel) over a computed poly in a single realize, then
+    Exercises the generated kernel of each device over a computed poly in a single realize, then
     decodes the limbs back to the balanced [-Q/2, Q/2) representative -- the
     same signed encoding TO_RNS consumes.
     """

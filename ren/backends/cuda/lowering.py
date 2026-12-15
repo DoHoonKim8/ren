@@ -5,7 +5,7 @@ from ren.buffer import Buffer
 from ren.dtype import DType, dtypes
 from ren.engine.pattern import Pat, RuleSet, pat, rules
 from ren.ir import Node, Op
-from ren.ir.node import KernelInfo, ProgramInfo, from_rns_limb_count
+from ren.ir.node import KernelInfo, ProgramInfo
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.ring import Residue
 from ren.tables import Tables
@@ -174,17 +174,6 @@ def _lower_to_rns(kernel: Node, out: Node, node: Node) -> Node:
     return _linear(program("rns_ops.cu", name, args, outs=(1,), threads=n * num_primes))
 
 
-def _lower_from_rns(kernel: Node, out: Node, node: Node) -> Node:
-    ring = kernel.arg.ring
-    rt = Tables(kernel.arg.device).ring(ring)
-    name = _tpl("ren_from_rns_limbs", ring.dtype.name, f"{len(ring.moduli)}U", f"{from_rns_limb_count(ring)}U")
-    # src holds RNS Montgomery limbs, dst receives signed u32 limbs, one thread per coefficient.
-    mont = (rt.primes, rt.mont_p_inv, rt.mont_r2, rt.mont_radix32)
-    crt = (rt.crt_inverses, rt.crt_partial_prods, rt.crt_q, rt.crt_q_half)
-    args = (node.src[0], out, _u64(ring.n), *mont, *crt)
-    return _linear(program("rns_ops.cu", name, args, outs=(1,), threads=ring.n))
-
-
 def _lower_rescale(kernel: Node, out: Node, node: Node) -> Node:
     tables = Tables(kernel.arg.device)
     src_ring, dst_ring = kernel.arg.ring, node.arg
@@ -213,7 +202,6 @@ _base_rules = rules([
     (_specialized(Op.TO_RING), _lower_to_ring),
     (_specialized(Op.RANDOM), _lower_random),
     (_specialized(Op.TO_RNS), _lower_to_rns),
-    (_specialized(Op.FROM_RNS), _lower_from_rns),
 ])
 
 

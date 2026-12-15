@@ -15,7 +15,7 @@ from ren.engine.codegen import to_program
 from ren.engine.realize import compile_linear
 from ren.engine.schedule import schedule
 from ren.ir import Node, Op
-from ren.ir.node import KernelInfo, ParamArg, ToRingArg, ToRnsArg, from_rns_limb_count
+from ren.ir.node import KernelInfo, ParamArg, ToRingArg, ToRnsArg
 from ren.ir.call import kernel_params
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.ring import Domain, Residue, RingSpec
@@ -83,7 +83,6 @@ def test_ntt_rotation_and_multiplication_share_cuda_source():
 
 
 _mixed = RingSpec(N, (RING.moduli[0], RING.moduli[3]), dtype=RING.dtype)
-_limbs = from_rns_limb_count(RING[:2])
 
 # Kernel body, expected entry point, thread count (None for explicit dimensions), output slot.
 CASES = {
@@ -107,7 +106,6 @@ CASES = {
         N * 2,
         1,
     ),
-    "from_rns": (_specialized(Op.FROM_RNS, RING[:2], out_dtype=dtypes.uint32, out_size=N * _limbs), "ren_from_rns_limbs", N, 1),
     "random_ternary": (_random(Ternary(N)), "ren_random_ternary", N, 0),
     "random_sparse_ternary": (_random(SparseTernary(N, h=4)), "ren_random_sparse_ternary", None, 0),
     "random_uniform_bounded": (_random(UniformBounded(N, bound=100)), "ren_random_uniform_bounded", N, 0),

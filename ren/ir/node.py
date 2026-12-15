@@ -1,6 +1,7 @@
 # Parts of Ren's IR node implementation are adapted from tinygrad's UOp.
 from dataclasses import dataclass
 from typing import Any, Callable, cast
+from enum import IntEnum, auto
 from functools import cached_property, total_ordering
 from math import prod
 from collections import Counter
@@ -70,7 +71,7 @@ class KernelInfo:
     """Kernel metadata attached to compute SINK roots."""
 
     device: str
-    ring: RingSpec | None = None  # Ring for inputs
+    ring: RingSpec | None = None  # Input ring for specialized ops, GIDX iteration space for generated kernels
     domain: Domain | None = None  # Domain for CONST expansion (NTT=broadcast, COEFF=sparse)
     name: str = "ren_kernel"
 
@@ -91,6 +92,13 @@ class ProgramInfo:
     shared_mem: int = 0
 
 
+class AddrSpace(IntEnum):
+    """Where storage lives, following tinygrad's address spaces."""
+
+    GLOBAL = auto()  # Device memory shared by every work item
+    REG = auto()  # Private to one work item of a kernel
+
+
 @dataclass(frozen=True, slots=True, order=True)
 class ParamArg:
     """Slot with an extent and device for storage, or just a slot for a by-value parameter."""
@@ -99,6 +107,7 @@ class ParamArg:
     size: int | None = None
     device: str | None = None
     buffer: Buffer | None = None
+    addrspace: AddrSpace = AddrSpace.GLOBAL
 
     def __post_init__(self) -> None:
         if (self.size is None) != (self.device is None):
@@ -204,6 +213,22 @@ class Node(ScalarMixin, metaclass=CacheMeta):
     @property
     def is_scalar_param(self) -> bool:
         return self.op is Op.PARAM and isinstance(self.arg, ParamArg) and self.arg.size is None
+
+    @staticmethod
+    def register(slot: int, size: int, dtype: DType, device: str) -> Node:
+        """Storage private to each work item of a kernel, addressed like a buffer."""
+        return Node(Op.BUFFER, dtype, arg=ParamArg(slot, size, device, addrspace=AddrSpace.REG))
+
+    @staticmethod
+    def range(bound: Node | int, axis: int) -> Node:
+        """Loop variable counting from 0 below bound. `axis` identifies the loop within its kernel."""
+        if not isinstance(bound, Node):
+            bound = Node.const(bound, dtypes.index)
+        return Node(Op.RANGE, dtypes.index, src=(bound,), arg=axis)
+
+    def end(self, loop: Node) -> Node:
+        """Close a loop: this effect runs once per iteration, and consumers of the result run after the loop."""
+        return Node(Op.END, dtypes.void, src=(self, loop))
 
     def call(self, *inputs: Node) -> Node:
         """Bind storage and by-value operands in positional slot order."""
@@ -528,6 +553,11 @@ class Node(ScalarMixin, metaclass=CacheMeta):
             return self
         return Node(op, dtype, src, arg)
 
+    @cached_property
+    def stores(self) -> tuple[Node, ...]:
+        """All stores in this kernel, including those inside loops."""
+        return tuple(n for n in self.toposort() if n.op is Op.STORE)
+
     @property
     def body(self) -> Node:
         """Return the node invoked by this CALL."""
@@ -717,7 +747,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
             return _format_int(self.arg)
         if self.op in GroupOp.Defines:
             return f"{self.arg.slot}: {self.arg.device}[{self.arg.size}]"
-        if self.op in {Op.GIDX, Op.DEVICE}:
+        if self.op in {Op.GIDX, Op.DEVICE, Op.RANGE}:
             return str(self.arg)
         if self.op is Op.BUFFER_VIEW:
             size, offset = self.arg

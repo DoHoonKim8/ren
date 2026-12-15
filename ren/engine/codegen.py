@@ -6,7 +6,7 @@ from ren.dtype import DType, dtypes
 from ren.engine import rules
 from ren.engine.pattern import rewrite
 from ren.ir import Node, Op, spec
-from ren.ir.call import get_output_slots, kernel_params
+from ren.ir.call import get_output_slots, kernel_params, linearize
 from ren.ir.node import ProgramInfo
 
 
@@ -18,8 +18,11 @@ def lower_calls(linear: Node) -> Node:
     def expand_kernel(body: Node) -> Node | None:
         if body.op is not Op.SINK:
             return None
+        kernel = _prepare_kernel(body)[-1]
         lowering = Device[body.arg.device].call_lowering
-        return lowering.match(_prepare_kernel(body)[-1]) if lowering is not None else None
+        if lowering is not None and (expanded := lowering.match(kernel)) is not None:
+            return expanded
+        return rules.rns_lowerings.match(kernel)
 
     spec.validate(linear.src, spec.scheduled_call)
     calls = []
@@ -39,7 +42,7 @@ def to_program(body: Node, renderer: Renderer) -> Node:
 @cache
 def _compile_kernel(body: Node, renderer: Renderer) -> Node:
     sink = lower_kernel(body, renderer.supported_dtypes)
-    nodes = sink.toposort()
+    nodes = linearize(sink)
     params = kernel_params(nodes)
     info = ProgramInfo(params, get_output_slots(sink), threads=sink.arg.ring.storage_size)
     ordered = (*params, *(n for n in nodes if n.op is not Op.PARAM))
@@ -65,6 +68,8 @@ def lower_kernel(kernel: Node, supported: frozenset[DType]) -> Node:
         kernel = rules.lower_modular(nodes)
         nodes = tuple(kernel.toposort())
     if dtypes.uint128 not in supported and any(n.dtype is dtypes.uint128 for n in nodes):
+        if any(n.op is Op.BUFFER for n in nodes):
+            kernel = rewrite(kernel, rules.order_register_reads)
         kernel = rewrite(kernel, rules.lower_dtypes() + rules.fold)
         nodes = tuple(kernel.toposort())
     if kernel is not normalized:

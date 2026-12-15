@@ -6,7 +6,7 @@ Shared scalar simplification removes zero cross terms after decomposition.
 """
 
 from ren.dtype import dtypes
-from ren.engine.pattern import RuleSet, pat, rules
+from ren.engine.pattern import Gate, RuleSet, pat, rules
 from ren.ir import Op
 from ren.ir.node import Node
 
@@ -81,6 +81,17 @@ def _wide(n: Node, pairs: dict[Node, Pair]) -> Pair:
     raise NotImplementedError(f"uint128 {n.op} is not supported")
 
 
+def _order_reads(n: Node) -> Gate:
+    # Folding old * 0 can remove the only edge from a register read to the STORE that overwrites it.
+    ptr, value = n.src
+    expr = n.toposort(gate=lambda x: x.base.op is not Op.BUFFER)
+    reads = (x for x in expr if x.op is Op.LOAD and x.src[0].src[0].base.op is Op.BUFFER)
+    return Gate(ptr.store(value.after(*reads)))
+
+
+order_register_reads = rules([(pat.n(Op.STORE), _order_reads)])
+
+
 def lower_dtypes() -> RuleSet:
     """Rules for decomposing uint128 arithmetic into uint64 words."""
     pairs: dict[Node, Pair] = {}
@@ -106,4 +117,4 @@ def lower_dtypes() -> RuleSet:
     ])
 
 
-__all__ = ["lower_dtypes"]
+__all__ = ["lower_dtypes", "order_register_reads"]
