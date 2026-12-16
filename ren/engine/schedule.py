@@ -67,7 +67,7 @@ def _schedule_body(root: Node, tile_size: int) -> Node:
     root = root.map(rules.prepare_kernel, enter_calls=True)
     root = rules.fuse_dots(root, tile_size)
 
-    return Node(Op.LINEAR, src=tuple(node for node in root.toposort() if node.op is Op.CALL))
+    return Node.linear(*(node for node in root.toposort() if node.op is Op.CALL))
 
 
 def schedule(root: Node) -> tuple[Node, dict[Node, Node]]:
@@ -86,7 +86,7 @@ def schedule(root: Node) -> tuple[Node, dict[Node, Node]]:
     linear = rewrite(linear, rules.instantiate(bindings), name="instantiate")
     linear = rewrite(linear, rules.resolve_calls, name="resolve_calls")
     calls = (node for node in linear.toposort() if node.op is Op.CALL)
-    linear = Node(Op.LINEAR, src=tuple(call.body.call(*(arg.buffer_binding for arg in call.inputs)) for call in calls))
+    linear = Node.linear(*(call.body.call(*(arg.buffer_binding for arg in call.inputs)) for call in calls))
     if DEBUG:
         for call in linear.src:
             assert all(n.op is not Op.BUFFER for n in call.body.toposort(enter_calls=True)), "CALL body must not contain BUFFER nodes"

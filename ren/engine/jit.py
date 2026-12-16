@@ -376,7 +376,7 @@ class jit[**P, R]:
             finally:
                 del capturing[self]
 
-            linear = Node(Op.LINEAR, src=tuple(calls))
+            linear = Node.linear(*calls)
 
             if self.prune:
                 linear = _prepare_prune(linear, input_bufs)

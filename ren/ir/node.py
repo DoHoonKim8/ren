@@ -235,6 +235,11 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         return Node(Op.CALL, src=(self, *inputs))
 
     @staticmethod
+    def linear(*calls: Node) -> Node:
+        """Return the calls in execution order."""
+        return Node(Op.LINEAR, src=calls)
+
+    @staticmethod
     def from_buffer(buf: Buffer, dtype: DType) -> Node:
         """Interpret the buffer as a flat sequence of elements of the given dtype."""
         size, remainder = divmod(buf.nbytes, dtype.itemsize)

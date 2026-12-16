@@ -46,7 +46,7 @@ def _to_rns(kernel: Node, out: Node, conversion: Node) -> Node:
         result = acc.after(reduced).index(first).load()
 
     body = kernel.replace(src=(dst.index(idx).store(result),), arg=replace(kernel.arg, ring=ring, domain=Domain.COEFF))
-    return Node(Op.LINEAR, src=(body.call(*inputs),))
+    return Node.linear(body.call(*inputs))
 
 
 def _from_rns(kernel: Node, out: Node, conversion: Node) -> Node:
@@ -120,7 +120,7 @@ def _from_rns(kernel: Node, out: Node, conversion: Node) -> Node:
     centered = borrow.after(written).index(first).store(next_borrow).end(s)
     # A single-limb iteration space gives GIDX one work item per coefficient.
     body = kernel.replace(src=(centered,), arg=replace(kernel.arg, ring=ring[:1], domain=Domain.COEFF))
-    return Node(Op.LINEAR, src=(body.call(*inputs),))
+    return Node.linear(body.call(*inputs))
 
 
 rns_lowerings = rules([
