@@ -166,8 +166,8 @@ class CUDABackend(Backend):
             if body.op is not Op.PROGRAM:
                 raise ValueError(f"CUDA runs PROGRAM bodies, got {body.op}; compile_linear lowers a scheduled LINEAR to them")
             info = body.arg
-            sink, source = body.src
-            func = self._compile(source.arg, sink.arg.name)
+            (source,) = body.src
+            func = self._compile(source.arg, info.name)
             grid, block = self._launch_dims(func, info.threads, info.shared_mem) if info.threads else (info.global_size, info.local_size)
             argtypes = tuple(_SCALAR_CTYPES[p.dtype] if p.is_scalar_param else ctypes.c_void_p for p in info.params)
             launch = self._make_kernel_cache[body] = CUDAProgram(func, grid, block, info.shared_mem, self, argtypes)

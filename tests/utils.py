@@ -156,7 +156,7 @@ def render_cuda(body: Node) -> str:
     from ren.backends.cuda.renderer import CUDARenderer
     from ren.engine.codegen import to_program
 
-    return to_program(body, CUDARenderer()).src[1].arg
+    return to_program(body, CUDARenderer()).src[0].arg
 
 
 def eval_scalar(build: Callable[..., Node], columns: Sequence[Sequence[int]], dtype: DType) -> list[int]:

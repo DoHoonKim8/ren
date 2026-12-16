@@ -17,12 +17,12 @@ def _signature(source: str, name: str) -> list[str]:
 
 def assert_matches_signature(call: Node) -> None:
     assert call.op is Op.CALL and call.body.op is Op.PROGRAM
-    sink, source = call.body.src
+    (source,) = call.body.src
     outs = call.body.arg.outs
     outputs = {call.inputs[slot] for slot in outs}
-    assert sink.op is Op.SINK and source.op is Op.SOURCE
+    assert source.op is Op.SOURCE
 
-    declared = _signature(source.arg, sink.arg.name.split("<", 1)[0])
+    declared = _signature(source.arg, call.body.arg.name.split("<", 1)[0])
     for (param, binding), declaration in zip(program_bindings(call), declared, strict=True):
         assert param is Node.param(param.arg.slot, binding)
         if not param.is_scalar_param:

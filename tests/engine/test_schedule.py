@@ -10,7 +10,7 @@ from ren.engine.codegen import lower_kernel
 from ren.engine.realize import call_buffers, compile_linear, run_call, run_linear
 from ren.poly import Poly
 from ren.ir import Op, spec
-from ren.ir.node import KernelInfo, Node, ParamArg, RandomArg, ToRingArg, ToRnsArg
+from ren.ir.node import KernelInfo, Node, ParamArg, ProgramInfo, RandomArg, ToRingArg, ToRnsArg
 from ren.polydist import Ternary
 from ren.ring import Domain, RingSpec
 from ren.ir.call import get_output_slots
@@ -882,6 +882,13 @@ def test_compile_linear_rejects_call_without_kernel_info():
         compile_linear(Node(Op.LINEAR, src=(call,)))
 
 
+@pytest.mark.parametrize("src", [(), (Node.sink(), Node(Op.SOURCE, arg="kernel")), (Node(Op.GIDX, dtypes.index),)])
+def test_scheduled_call_rejects_invalid_program_body(src):
+    program = Node(Op.PROGRAM, src=src, arg=ProgramInfo("kernel", "python", (), ()))
+    with pytest.raises(ValueError, match="Invalid IR node: Op.CALL"):
+        spec.validate((program.call(),), spec.scheduled_call)
+
+
 def test_generated_spec_rejects_sink_as_index():
     ring = large_prime_ring(8)[:1]
     output, source = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
@@ -974,6 +981,8 @@ def test_kernel_is_lowered_and_compiled_once(monkeypatch):
         patch.object(python, "PythonProgram", wraps=python.PythonProgram) as build,
     ):
         for _ in range(2):
-            compile_linear(linear)
+            (call,) = compile_linear(linear).src
+            (sink,) = call.body.src
+            assert call.body.op is Op.PROGRAM and sink.op is Op.SINK
             lower.assert_called_once()
             build.assert_called_once()

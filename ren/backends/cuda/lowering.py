@@ -4,7 +4,7 @@ from functools import partial
 from ren.dtype import DType, dtypes
 from ren.engine.pattern import Pat, RuleSet, pat, rules
 from ren.ir import Node, Op
-from ren.ir.node import KernelInfo, ProgramInfo
+from ren.ir.node import ProgramInfo
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.ring import Residue
 from ren.tables import Tables
@@ -49,9 +49,8 @@ def program(
 ) -> Node:
     """Bind each argument of a handwritten CUDA launch to a CALL slot."""
     params = tuple(Node.param(i, arg) for i, arg in enumerate(inputs))
-    sink = Node.sink(*params).replace(arg=KernelInfo(inputs[outs[0]].device, name=name))
-    info = ProgramInfo(params, outs, threads, global_size, local_size, shared_mem)
-    return Node(Op.PROGRAM, src=(sink, Node(Op.SOURCE, arg=load_kernel(filename))), arg=info).call(*inputs)
+    info = ProgramInfo(name, inputs[outs[0]].device, params, outs, threads, global_size, local_size, shared_mem)
+    return Node(Op.PROGRAM, src=(Node(Op.SOURCE, arg=load_kernel(filename)),), arg=info).call(*inputs)
 
 
 def _linear(*calls: Node) -> Node:

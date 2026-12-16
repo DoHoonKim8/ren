@@ -20,7 +20,7 @@ def validate(nodes: Iterable[Node], ruleset: RuleSet) -> None:
 
 scheduled_call = rules([
     (pat(Op.CALL, src=(pat.body(Op.SINK), ...)), lambda body: isinstance(body.arg, KernelInfo)),
-    (pat(Op.CALL, src=(pat.body(Op.PROGRAM), ...)), lambda body: isinstance(body.arg, ProgramInfo)),
+    (pat(Op.CALL, src=(pat.body(Op.PROGRAM, (pat({Op.SOURCE, Op.SINK}),)), ...)), lambda body: isinstance(body.arg, ProgramInfo)),
     (pat(Op.CALL, (pat(Op.COPY, (pat(), pat.dev(Op.DEVICE))), pat.dst, pat())), lambda dev, dst: dst.device == dev.arg),
 ])
 

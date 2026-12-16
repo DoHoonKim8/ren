@@ -46,8 +46,8 @@ class CBackend(Backend):
 
     def make_kernel(self, body: Node) -> CProgram:
         if (program := self._make_kernel_cache.get(body)) is None:
-            sink, source = body.src
-            func = getattr(self.compiler.compile(source.arg), sink.arg.name)
+            (source,) = body.src
+            func = getattr(self.compiler.compile(source.arg), body.arg.name)
             func.argtypes = [ctypes.c_void_p] * len(body.arg.params)
             func.restype = None
             program = self._make_kernel_cache[body] = CProgram(func)

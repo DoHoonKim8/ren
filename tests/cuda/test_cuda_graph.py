@@ -245,9 +245,8 @@ def test_cross_device_copies_release_source_before_destination_compute(monkeypat
     def compute(dst, a, b, cycles):
         args = (*(Node.from_buffer(buf, dtypes.uint32) for buf in (dst, a, b)), Node.const(cycles, dtypes.uint64))
         params = tuple(Node.param(i, arg) for i, arg in enumerate(args))
-        sink = Node.sink(*params).replace(arg=KernelInfo(destination.device, name="delayed_add"))
-        info = ProgramInfo(params, outs=(0,), global_size=(1,), local_size=(1,))
-        return Node(Op.PROGRAM, src=(sink, Node(Op.SOURCE, arg=kernel_source)), arg=info).call(*args)
+        info = ProgramInfo("delayed_add", destination.device, params, outs=(0,), global_size=(1,), local_size=(1,))
+        return Node(Op.PROGRAM, src=(Node(Op.SOURCE, arg=kernel_source),), arg=info).call(*args)
 
     # Delay the second copy, then keep computing after both copies have finished.
     calls = (copy(left, a), compute(right, left, left, 100000000), copy(right, b), compute(output, left, right, 1000000000))

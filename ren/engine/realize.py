@@ -75,7 +75,7 @@ def _compile_call(call: Node) -> Node:
         return call
     backend = Device[call.device]
     program = to_program(call.body, backend.renderer)
-    with trace(f"make_kernel:{program.src[0].arg.name}", device=call.device):
+    with trace(f"make_kernel:{program.arg.name}", device=call.device):
         backend.make_kernel(program)
     return program.call(*call.inputs)
 

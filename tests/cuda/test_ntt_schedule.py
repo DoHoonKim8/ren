@@ -87,7 +87,7 @@ def test_ntt_calls_bind_each_phase(arch, inverse, monkeypatch):
         for i, (call, other_call, phase) in enumerate(zip(calls, rebound, phases, strict=True)):
             program = call.body
             assert_matches_signature(call)
-            assert program is other_call.body and program.src[0].arg.name == phase.kernel_name
+            assert program is other_call.body and program.arg.name == phase.kernel_name
             assert [arg.arg.slot for arg in call.inputs[:2]] == [0 if i == 0 else 1, 1]
             assert [arg.arg.slot for arg in other_call.inputs[:2]] == [0 if i == 0 else 2, 2]
             assert call.inputs[2:-3] == tables
@@ -126,7 +126,7 @@ def test_ntt_schedule_lazy_prime_boundary(arch, n, dtype, prime_sizes, arithmeti
     """A single wide prime disables lazy arithmetic without changing the radix schedule."""
     ring = _ring(n, prime_sizes, dtype=dtype)
     _device_tables(monkeypatch, ring)
-    names = [call.body.src[0].arg.name for call in _ntt_calls(call_lowering(arch), ring, inverse)]
+    names = [call.body.arg.name for call in _ntt_calls(call_lowering(arch), ring, inverse)]
     direction = "inverse" if inverse else "forward"
     if arithmetic == "merge":
         assert names == [f"ren_ntt_{direction}_merge<{dtype.name}>"] * 2

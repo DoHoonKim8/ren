@@ -44,10 +44,11 @@ def _compile_kernel(body: Node, renderer: Renderer) -> Node:
     sink = lower_kernel(body, renderer.supported_dtypes)
     nodes = linearize(sink)
     params = kernel_params(nodes)
-    info = ProgramInfo(params, get_output_slots(sink), threads=sink.arg.ring.storage_size)
+    info = ProgramInfo(sink.arg.name, sink.arg.device, params, get_output_slots(sink), threads=sink.arg.ring.storage_size)
     ordered = (*params, *(n for n in nodes if n.op is not Op.PARAM))
     source = renderer.render(ordered)
-    return Node(Op.PROGRAM, src=(sink,) if source is None else (sink, Node(Op.SOURCE, arg=source)), arg=info)
+    payload = sink if source is None else Node(Op.SOURCE, arg=source)
+    return Node(Op.PROGRAM, src=(payload,), arg=info)
 
 
 @cache

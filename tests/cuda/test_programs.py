@@ -67,11 +67,20 @@ def _generated() -> Node:
 def test_generated_program():
     body = _generated()
     program = to_program(body, CUDARenderer())
-    sink, source = program.src
-    assert (program.op, sink.op, source.op) == (Op.PROGRAM, Op.SINK, Op.SOURCE)
+    (source,) = program.src
+    assert (program.op, source.op) == (Op.PROGRAM, Op.SOURCE)
+    assert program.device == body.arg.device
     assert tuple(p.arg.slot for p in program.arg.params) == (0, 1, 2) and program.arg.outs == (0,)
     assert program.arg.threads == body.arg.ring.storage_size
-    assert f"void {sink.arg.name}(" in source.arg
+    assert f"void {program.arg.name}(" in source.arg
+
+
+def test_program_reuses_identical_source_across_domains():
+    body = _generated()
+    renderer = CUDARenderer()
+    other = body.replace(arg=KernelInfo(body.arg.device, body.arg.ring, Domain.COEFF))
+    assert other is not body
+    assert to_program(body, renderer) is to_program(other, renderer)
 
 
 def test_ntt_rotation_and_multiplication_share_cuda_source():
@@ -126,7 +135,7 @@ def test_lowered_program_matches_kernel_signature(case, python_tables):
     body, name, threads, out = CASES[case]
     (call,) = _lower(body)
     info = call.body.arg
-    assert call.body.src[0].arg.name.split("<", 1)[0] == name
+    assert call.body.arg.name.split("<", 1)[0] == name
     assert info.outs == (out,)
     if threads is None:
         assert info.threads == 0 and info.global_size and info.local_size
@@ -149,4 +158,4 @@ def test_profile_uses_kernel_entry_point(body, monkeypatch, python_tables):
     monkeypatch.setattr(prof, "cpu_events", events)
     with Context(PROFILE=1):
         (call,) = _lower(body)
-    assert [event.name for event in events if event.name.startswith("make_kernel:")] == [f"make_kernel:{call.body.src[0].arg.name}"]
+    assert [event.name for event in events if event.name.startswith("make_kernel:")] == [f"make_kernel:{call.body.arg.name}"]

@@ -80,10 +80,12 @@ class KernelInfo:
 class ProgramInfo:
     """Launch metadata for a PROGRAM.
 
-    The SINK names the kernel. Compiled backends also attach the rendered SOURCE.
+    The single child is rendered SOURCE or a lowered SINK for the interpreter.
     Parameters select positional CALL operands in launch order.
     """
 
+    name: str
+    device: str
     params: tuple[Node, ...]
     outs: tuple[int, ...]  # CALL slots the kernel writes
     threads: int = 0  # Thread count for a 1-D launch with a backend-selected block size
@@ -266,7 +268,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
     def _device(self) -> str | None:
         if self.op in {Op.DEVICE, Op.BUFFERIZE}:
             return self.arg
-        if self.op in GroupOp.Defines:
+        if self.op is Op.PROGRAM or self.op in GroupOp.Defines:
             return self.arg.device
         if self.op in {Op.SINK, Op.AFTER}:
             return self.src[0]._device
