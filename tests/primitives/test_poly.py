@@ -17,7 +17,7 @@ from ren.poly import Poly
 from ren.ir import Op
 from ren.polydist import DiscreteGaussian
 from ren.ring import Domain, Residue, RingSpec
-from tests.utils import _ring, call_op, large_prime_ring, mixed_prime_ring, neg_convolve
+from tests.utils import _ring, call_op, large_prime_ring, mixed_prime_ring, neg_convolve, schedule_for
 
 RING_DEGREES = [2**2, 2**10, 2**16]
 DEGREE_DTYPE_CASES = [pytest.param(n, dtypes.uint64, id=f"{n}-uint64") for n in RING_DEGREES] + [pytest.param(256, dtypes.uint32, id="256-uint32")]
@@ -874,7 +874,7 @@ def test_poly_coefficients_schedule_to_rns():
     ring = mixed_prime_ring(16)
     p = Poly(np.arange(ring.n, dtype=np.int64), ring)
 
-    linear, _ = schedule(Node.sink(p.node))
+    linear = schedule_for(p.node)
 
     assert any(call_op(call) is Op.TO_RNS for call in linear.src)
 
@@ -892,7 +892,7 @@ def test_poly_coefficients_schedule_from_rns():
     p = Poly(np.arange(ring.n, dtype=np.int64), ring)
 
     frn = (p + p).node.from_rns()
-    linear, _ = schedule(Node.sink(frn))
+    linear = schedule_for(frn)
 
     assert any(call_op(call) is Op.FROM_RNS for call in linear.src)
 
@@ -1120,9 +1120,10 @@ def test_const_rescale_matches_materialized(dtype, domain: Domain, target_moduli
         assert result.node.const_val is not None
         assert result.node.const_val % target.q == expected
 
-        linear, becomes_map = schedule(Node.sink(result.node))
+        body, _ = result.export()
+        linear = schedule(body)
         assert linear.op is Op.LINEAR and not linear.src
-        folded = becomes_map[result.node]
+        folded = result.node
         assert folded.base.op is Op.CONST
         assert folded.ring == target
         assert folded.domain is domain
@@ -1141,7 +1142,7 @@ def test_const_rescale_chain_preserves_intermediate_rounding(sign: int):
     assert result.node.const_val == sign * 2
     assert direct.node.const_val == sign
     assert list(result) == list(materialized.rescale((17,))) == [(sign * 2) % 17, 0, 0, 0]
-    linear, _ = schedule(Node.sink(result.node))
+    linear = schedule_for(result.node)
     assert linear.op is Op.LINEAR and not linear.src
 
 
@@ -1204,8 +1205,9 @@ def test_const_lift_to_ring(value: int, residue: Residue, expected: int):
     materialized = Poly([value, 0, 0, 0], ring).lift_to_ring(target, residue)
 
     assert result.tolist() == materialized.tolist() == [expected, 0, 0, 0]
-    linear, becomes_map = schedule(Node.sink(result.node))
-    folded = becomes_map[result.node]
+    body, _ = result.export()
+    linear = schedule(body)
+    folded = result.node
     assert not linear.src
     assert folded.base.op is Op.CONST
     assert folded.ring == target
@@ -1219,8 +1221,9 @@ def test_const_lift_after_quotient_preserves_intermediate_modulus():
     materialized = Poly([33, 0, 0, 0], ring).to_quotient_ring(quotient).realize()
 
     assert result.tolist() == materialized.lift_to_ring(ring, Residue.BALANCED).tolist() == [696, 0, 0, 0]
-    linear, becomes_map = schedule(Node.sink(result.node))
-    folded = becomes_map[result.node]
+    body, _ = result.export()
+    linear = schedule(body)
+    folded = result.node
     assert not linear.src
     assert folded.base.op is Op.CONST
     assert folded.ring == ring

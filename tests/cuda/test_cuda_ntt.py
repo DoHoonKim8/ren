@@ -11,8 +11,7 @@ from ren.backends.cuda.ntt import _build_merge_ntt_schedule
 from ren.buffer import Buffer
 from ren.dtype import dtypes
 from ren.engine.codegen import lower_calls
-from ren.engine.realize import call_args, compile_linear, resolve_buffer
-from ren.engine.schedule import schedule
+from ren.engine.realize import call_args, link_linear, resolve_buffer
 from ren.poly import Poly
 from ren.ir import Op
 from ren.ir.node import KernelInfo, Node, ParamArg
@@ -158,8 +157,8 @@ def test_ntt_binds_current_tables_after_clear(cuda_device: CUDABackend):
 @pytest.mark.requires_cuda
 def test_launch_buffer_arguments_have_independent_addresses(cuda_device: CUDABackend):
     x = Poly(list(range(16)), _ring(16, [31]), device=cuda_device.device).realize()
-    linear, _ = schedule(Node.sink(x.ntt().node))
-    (call,) = compile_linear(linear).src
+    body, bindings = x.ntt().export()
+    (call,) = link_linear(Poly.compile(body), bindings).src
     launch = cuda_device.make_kernel(call.body)
     first, second = (launch.args(call_args(call, lambda src: resolve_buffer(src, ()))) for _ in range(2))
     address = second[0].value

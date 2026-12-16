@@ -11,9 +11,9 @@ from ren.device import Device
 from ren.dtype import DType, dtypes, to_np_dtype
 from ren.prof import trace
 from ren.random import ChaChaRng, global_rng
-from ren.utils import disable_gc
-from ren.engine.schedule import schedule
-from ren.engine.realize import capturing, compile_linear, link_linear, run_linear
+from ren.utils import disable_gc, unwrap
+from ren.engine.schedule import export, schedule
+from ren.engine.realize import bind_alloc, bind_extern, capturing, compile_linear, link_linear, run_linear
 from ren.ir.node import Node, Op
 from ren.mixin import OpMixin
 from ren.polydist import PolyDist, SparseTernary, Ternary, UniformBounded, UniformModQ
@@ -114,18 +114,18 @@ def _apply_map_to_polys(becomes_map: dict[Node, Node]) -> None:
             _pending_polys.discard(poly)
 
 
-def _schedule_and_lower(polys: list[Poly]) -> Node:
-    """Update the polynomial wrappers and return the compiled schedule for execution."""
-    root = Node.sink(*(poly.node for poly in polys))
+def _bind_slot(slot: Node) -> Node:
+    if slot.op is Op.ALLOC:
+        return bind_alloc(slot)
+    if slot.realized is None:
+        raise RuntimeError("input Poly did not realize. Call Poly.run() before reading an exported output.")
+    return slot
 
-    with trace("schedule"):
-        linear, becomes_map = schedule(root)
 
-    _apply_map_to_polys(becomes_map)
-
-    # Drop the rewrite map before memory planning.
-    del becomes_map
-    return link_linear(compile_linear(linear))
+def _link_polys(polys: list[Poly]) -> Node:
+    """Drop the bindings tuple before execution so inputs can be released after their last use."""
+    body, bindings = Poly.export(*polys)
+    return link_linear(Poly.compile(body), bindings)
 
 
 def realize(*values: object) -> None:
@@ -140,11 +140,59 @@ def realize(*values: object) -> None:
     to_realize = [poly for poly in {id(poly): poly for poly in polys}.values() if poly.device is not None and not poly.is_realized]
     if to_realize:
         with disable_gc(), trace("poly.realize"):
-            run_linear(_schedule_and_lower(to_realize))
+            if capturing:
+                capturing[0].add_export(*Poly.export(*to_realize))
+            else:
+                run_linear(_link_polys(to_realize))
 
 
 class Poly(OpMixin):
     __slots__ = ("node",)
+
+    def export(self, *others: Poly) -> tuple[Node, tuple[Node, ...]]:
+        """Return a symbolic computation and the buffers bound to its EXTERN slots.
+
+        Each binding is a storage node. A lazy view uses its source's slot.
+        An already realized view can have its own slot alongside its source.
+
+        The requested Polys now refer to their output storage. Call
+        `Poly.run(Poly.compile(body), bindings)` before reading those values.
+        """
+        root = Node.sink(self.node, *(p.node for p in others))
+        with trace("export"):
+            body, slots = export(root)
+        bindings = tuple(_bind_slot(slot) for slot in slots)
+        outputs = Node.sink(*(n.buffer_binding.as_ring(unwrap(n.ring), n.domain) for n in body.src))
+        bound = outputs.map(lambda n: bind_extern(n, bindings))
+        _apply_map_to_polys(dict(zip(root.src, bound.src, strict=True)))
+        return body, bindings
+
+    @staticmethod
+    def compile(body: Node) -> Node:
+        """Compile an exported body without binding its external buffers."""
+        with trace("schedule"):
+            linear = schedule(body)
+        return compile_linear(linear)
+
+    @staticmethod
+    def run(linear: Node, bindings: tuple[Node, ...]) -> None:
+        """Link a compiled computation to the supplied buffers and execute it.
+
+        Replacing a slot affects only that slot. If an input and a view of
+        it have separate slots, replace both to keep them on the same storage.
+        The original Polys still refer to the storage chosen by `export`.
+
+        Supply initialized inputs in the expected ring and domain. Keep each
+        writable slot disjoint from the other slots. Ren does not check this.
+
+        TODO: Bind random stream IDs at runtime. Replaying a compiled program
+        with the same RNG key currently repeats the same draws.
+        """
+        if _function_tracing:
+            raise RuntimeError("cannot call Poly.run() while tracing a ren.function")
+        if capturing:
+            raise RuntimeError("cannot call Poly.run() during JIT capture. Use realize() instead.")
+        run_linear(link_linear(linear, bindings))
 
     def realize(self) -> Self:
         """Realize this Poly and return self."""

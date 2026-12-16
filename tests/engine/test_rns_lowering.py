@@ -7,17 +7,16 @@ from ren.backends.python import PythonBackend, PythonRenderer
 from ren.device import Device
 from ren.dtype import dtypes
 from ren.engine.codegen import lower_calls, lower_kernel, to_program
-from ren.engine.schedule import schedule
 from ren.ir import Node, Op
 from ren.ir.node import ToRnsArg, from_rns_limb_count
 from ren.poly import Poly
 from ren.ring import RingSpec
 from ren.tables import Tables
-from tests.utils import mixed_prime_ring, render_cuda, run_kernel
+from tests.utils import mixed_prime_ring, render_cuda, run_kernel, schedule_for
 
 
 def _output_kernel(poly: Poly) -> Node:
-    linear, _ = schedule(Node.sink(poly.node))
+    linear = schedule_for(poly.node)
     return lower_calls(linear).src[-1].body
 
 
@@ -59,7 +58,7 @@ def test_from_rns_lowers_and_round_trips_wide_signed_coefficients(dtype):
 def test_from_rns_lowers_indexed_store():
     ring = RingSpec(4, (17, 97), dtypes.uint64)
     poly = Poly([1, -1, 0, 42], ring, device="python").realize().to(Device.DEFAULT).realize()
-    linear, _ = schedule(Node.sink(poly.node.from_rns()))
+    linear = schedule_for(poly.node.from_rns())
     body = linear.src[-1].body
     out, value = body.src[0].src
     indexed = out.index(Node(Op.GIDX, dtypes.index)).store(value)
@@ -111,7 +110,7 @@ def test_rns_reads_its_tables_from_buffers_so_rings_of_one_shape_share_a_kernel(
     sources = []
     for ring in (full[3:6], full[4:7]):
         poly = Poly([1, -1] * (ring.n // 2), ring, device="python")
-        linear, _ = schedule(Node.sink(poly.node if op is Op.TO_RNS else poly.node.from_rns()))
+        linear = schedule_for(poly.node if op is Op.TO_RNS else poly.node.from_rns())
         call = lower_calls(linear).src[-1]
         assert call.inputs[2] is Tables("python").ring(ring).primes
         assert all(n.op is not Op.CONST_ARRAY for n in call.src[0].toposort())

@@ -202,6 +202,10 @@ class Node(ScalarMixin, metaclass=CacheMeta):
     def alloc(device: str, size: int, dtype: DType) -> Node:
         return Node(Op.ALLOC, dtype, arg=ParamArg(next(Node.unique_num), size, device))
 
+    def as_extern(self, slot: int) -> Node:
+        """Refer to this buffer by its position in the exported bindings."""
+        return Node(Op.EXTERN, self.dtype, arg=ParamArg(slot, self.size, self.device))
+
     @staticmethod
     def param(slot: int, source: Node) -> Node:
         if slot < 0:
@@ -490,10 +494,10 @@ class Node(ScalarMixin, metaclass=CacheMeta):
     @property
     def realized(self) -> Buffer | None:
         """Return the Buffer if allocated, else None."""
-        if self.op not in {Op.BUFFER, Op.BUFFER_VIEW}:
-            return None
-        buf = self.buffer
-        return buf if buf.is_allocated() else None
+        if self.op is Op.BUFFER or (self.op is Op.BUFFER_VIEW and self.storage_base.op is Op.BUFFER):
+            buf = self.buffer
+            return buf if buf.is_allocated() else None
+        return None
 
     def is_realized(self) -> bool:
         """Whether the value is ready to read from an allocated buffer."""
@@ -544,9 +548,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
     @cached_property
     def has_buffer_identity(self) -> bool:
         """True for storage references, including allocations and parameters, directly or through views."""
-        n = self.base
-        while n.op is Op.BUFFER_VIEW or n.view_offset is not None:
-            n = n.src[0].base
+        n = self.storage_base
         return n.op in GroupOp.Defines and not n.is_scalar_param
 
     def copy_to_device(self, device: str):
@@ -661,10 +663,10 @@ class Node(ScalarMixin, metaclass=CacheMeta):
 
     @property
     def storage_base(self) -> Node:
-        """Follow views and scheduling wrappers to the underlying BUFFER, ALLOC, or PARAM."""
-        node = self
-        while node.op in GroupOp.Metadata or node.op is Op.BUFFER_VIEW:
-            node = node.src[0]
+        """Follow views and scheduling wrappers to the underlying storage."""
+        node = self.base
+        while node.op is Op.BUFFER_VIEW or node.view_offset is not None:
+            node = node.src[0].base
         return node
 
     @recursive_property

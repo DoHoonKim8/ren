@@ -16,8 +16,9 @@ from ren.buffer import Buffer
 from ren.context import DEBUG, GRAPH
 from ren.device import Device
 from ren.dtype import DType
-from ren.engine.memory import plan_memory
-from ren.engine.realize import bind_alloc, capturing, compile_programs, link_linear, run_linear
+from ren.engine.codegen import lower_calls
+from ren.engine.realize import bind_alloc, bind_extern, capturing, compile_lowered, compile_programs, link_linear, run_linear
+from ren.engine.schedule import schedule
 from ren.ir import Node, Op
 from ren.ir.call import get_output_slots
 from ren.poly import Poly, realize
@@ -345,6 +346,15 @@ class jit[**P, R]:
                 plan.close()
             instance._plans.clear()
 
+    def add_export(self, body: Node, bindings: tuple[Node, ...]) -> None:
+        """Record unplanned calls for replay and execute this realization."""
+        with trace("schedule"):
+            linear = schedule(body)
+        # Each export numbers its own slots. Resolve them before combining the calls.
+        bound = lower_calls(linear).map(lambda n: bind_extern(n, bindings))
+        self._calls.extend(bound.src)
+        run_linear(link_linear(compile_lowered(bound)))
+
     def _capture(
         self,
         args: tuple,
@@ -359,8 +369,8 @@ class jit[**P, R]:
             raise RuntimeError(f"ren.jit: too many captured plans ({len(self._plans)})")
         with trace("jit.capture"):
             assert not capturing, "ren.jit: nested capture invariant violated"
-            calls: list[Node] = []
-            capturing[self] = calls
+            self._calls: list[Node] = []
+            capturing.append(self)
             try:
                 ret = self.fn(*args, **kwargs)
 
@@ -369,14 +379,14 @@ class jit[**P, R]:
                     raise TypeError("ren.jit: outputs must contain at least one Poly")
 
                 realize(*out_polys)
-                if (normalized := _OutputPlan.normalize(out_polys, input_bufs, calls)) is not out_polys:
+                if (normalized := _OutputPlan.normalize(out_polys, input_bufs, self._calls)) is not out_polys:
                     realize(*normalized)
                     out_polys = normalized
                     ret = output_spec.unflatten(out_polys)
+                linear = Node.linear(*self._calls)
             finally:
-                del capturing[self]
-
-            linear = Node.linear(*calls)
+                capturing.pop()
+                del self._calls
 
             if self.prune:
                 linear = _prepare_prune(linear, input_bufs)
@@ -393,7 +403,7 @@ class jit[**P, R]:
                     raise RuntimeError("ren.jit: output buffer still doubles as an input")
             capture_bindings = input_bufs + output_bufs
             linear = _parameterize(linear, capture_bindings)
-            linear = compile_programs(plan_memory(linear))
+            linear = compile_lowered(linear)
             linear = link_linear(linear)
 
             plan = CapturedPlan(linear, capture_bindings, output_plan, frozen_scalars, owner)

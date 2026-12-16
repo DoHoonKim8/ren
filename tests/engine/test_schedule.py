@@ -7,17 +7,17 @@ from ren.backends.python import PythonRenderer
 from ren.buffer import Buffer
 from ren.dtype import dtypes
 from ren.engine.codegen import lower_kernel
-from ren.engine.realize import call_buffers, compile_linear, run_call, run_linear
+from ren.engine.realize import call_buffers, compile_linear, link_linear, run_call, run_linear
 from ren.poly import Poly
 from ren.ir import Op, spec
 from ren.ir.node import KernelInfo, Node, ParamArg, RandomArg, ToRingArg, ToRnsArg
 from ren.polydist import Ternary
 from ren.ring import Domain, RingSpec
 from ren.ir.call import get_output_slots
-from ren.engine.schedule import schedule
-from ren.engine.pattern import rewrite, trace_rewrites
+from ren.engine.schedule import export, schedule
+from ren.engine.pattern import rewrite
 from ren.engine.rules import analyze_ring_lowering, indexify, lower_ring
-from tests.utils import call_op, large_prime_ring
+from tests.utils import call_op, large_prime_ring, schedule_for
 
 
 @pytest.mark.parametrize(
@@ -42,8 +42,7 @@ def test_mul_inserts_rns_ntt_pipeline_python():
     p2 = Poly([4, 3, 2, 1], ring, device="python")
 
     r = p1 * p2
-    root = Node.sink(r.intt().node)
-    linear, _ = schedule(root)
+    linear = schedule_for(r.intt().node)
 
     ops: set[Op] = set()
     for call in linear.src:
@@ -67,7 +66,7 @@ def test_scalar_mul_preserves_domain(dtype, domain, factor):
     x = (x.ntt() if domain is Domain.NTT else x).realize()
     result = x * factor
 
-    linear, _ = schedule(Node.sink(result.node))
+    linear = schedule_for(result.node)
 
     assert all(call_op(call) not in {Op.NTT, Op.INTT} for call in linear.src)
     assert result.realize().domain is domain
@@ -85,7 +84,7 @@ def test_scalar_arithmetic_cancels_transform_roundtrip(conversion, op):
     inverse = Poly.ntt if conversion is Poly.intt else Poly.intt
     result = conversion(op(inverse(x), inverse(y) * 3) * 7)
 
-    linear, _ = schedule(Node.sink(result.node))
+    linear = schedule_for(result.node)
 
     assert result.tolist() == [op(a, b * 3) * 7 % ring.q for a, b in zip([1, 2, 3, 4], [4, 3, 2, 1])]
     assert all(call_op(call) not in {Op.NTT, Op.INTT} for call in linear.src)
@@ -100,7 +99,7 @@ def test_transform_of_sum_without_cancellation_converts_once(conversion, op):
         x, y = x.ntt().realize(), y.ntt().realize()
     result = conversion(op(x, y))
 
-    linear, _ = schedule(Node.sink(result.node))
+    linear = schedule_for(result.node)
 
     assert sum(call_op(call) in {Op.NTT, Op.INTT} for call in linear.src) == 1
     assert result.tolist() == [op(a, b) % ring.q for a, b in zip([1, 2, 3, 4], [4, 3, 2, 1])]
@@ -147,9 +146,9 @@ def test_contiguous_output_does_not_add_kernels(decorate):
         return (x + y).contiguous()
 
     value = x + y
-    plain, _ = schedule(Node.sink(value.node))
+    plain = schedule_for(value.node)
     result = add(x, y)
-    contiguous, _ = schedule(Node.sink(result.node))
+    contiguous = schedule_for(result.node)
 
     assert [call_op(call) for call in contiguous.src] == [call_op(call) for call in plain.src]
     assert result.tolist() == [5, 5, 5, 5]
@@ -173,7 +172,7 @@ def test_domain_injection_converts_fan_in_output():
     y = Poly([4, 3, 2, 1], ring, device="python")
     z = Poly([1, 1, 1, 1], ring, device="python")
 
-    linear, _ = schedule(Node.sink(((x + y) * z).node))
+    linear = schedule_for(((x + y) * z).node)
 
     assert sum(call_op(call) is Op.NTT for call in linear.src) == 2
 
@@ -185,7 +184,7 @@ def test_intt_of_mixed_domain_sum_converts_once(op):
     y = Poly([4, 3, 2, 1], ring, device="python").ntt().realize()
     out = op(x, y).intt()
 
-    linear, _ = schedule(Node.sink(out.node))
+    linear = schedule_for(out.node)
 
     assert sum(call_op(call) is Op.NTT for call in linear.src) == 0
     assert out.tolist() == [op(a, b) % ring.q for a, b in zip([1, 2, 3, 4], [4, 3, 2, 1])]
@@ -195,7 +194,7 @@ def test_schedule_writes_conversion_output_directly():
     ring = large_prime_ring(4)
     source = Node.new_buffer("python", ring.storage_size, ring.dtype).as_ring(ring, Domain.COEFF)
 
-    linear, _ = schedule(Node.sink(Poly(source).ntt().node))
+    linear = schedule_for(Poly(source).ntt().node)
 
     assert [call_op(call) for call in linear.src] == [Op.NTT]
 
@@ -257,9 +256,10 @@ def test_deferred_materialization_reuses_requested_output():
     output = rotated.clone(x.device)
     consumer = rotated.intt() + x
 
-    linear, outputs = schedule(Node.sink(output.node, consumer.node))
+    body, _ = export(Node.sink(output.node, consumer.node))
+    linear = schedule(body)
     (intt,) = (call for call in linear.src if call_op(call) is Op.INTT)
-    assert intt.inputs[1].buffer is outputs[output.node].buffer
+    assert intt.inputs[1] is body.src[0].base
     realize(output, consumer)
     assert output.tolist() == [0, 7, 0, 0]
     assert consumer.tolist() == [1, 9, 3, 4]
@@ -269,7 +269,7 @@ def test_nested_clone_does_not_copy_a_shared_expression():
     x = Poly([1, 2, 3, 4], large_prime_ring(4)).realize()
     y = x + 1
     result = y.clone() + y * 2
-    linear, _ = schedule(Node.sink(result.node))
+    linear = schedule_for(result.node)
     assert all(call.body.op is not Op.COPY for call in linear.src)
     assert result.tolist() == [6, 6, 9, 12]
 
@@ -288,7 +288,8 @@ def test_write_through_realized_quotient_view(increment):
     assert dst.tobytes() == first_limb + result.tobytes()
 
 
-def test_forwarding_preserves_reads_from_a_destination_view():
+@pytest.mark.parametrize("quotient", [False, True], ids=["full", "quotient"])
+def test_forwarding_preserves_reads_from_a_destination_view(quotient: bool):
     ring = RingSpec(n=4, moduli=(17, 97, 113))
     x = Poly([1, 2, 3, 4], ring).realize()
     dst = Poly([5, 6, 7, 8], ring).ntt().realize()
@@ -296,6 +297,8 @@ def test_forwarding_preserves_reads_from_a_destination_view():
     value = x.ntt()
     summed = value.to_quotient_ring(ring[1:]) + old
     changed = Poly(dst.node.after(dst.node.store(value.node)))
+    if quotient:
+        changed = changed.to_quotient_ring(ring[1:])
     realize(summed, changed)
     assert summed.tolist() == [6, 8, 10, 12]
     assert changed.tolist() == [1, 2, 3, 4]
@@ -340,9 +343,10 @@ def test_shared_ntt_with_rotated_output(decorate):
         return y, y.rotate(1)
 
     y, rotated = transform(x)
-    linear, outputs = schedule(Node.sink(y.node, rotated.node))
+    body, _ = export(Node.sink(y.node, rotated.node))
+    linear = schedule(body)
     (ntt,) = (call for call in linear.src if call_op(call) is Op.NTT)
-    assert ntt.inputs[0].buffer is outputs[y.node].buffer
+    assert ntt.inputs[0] is body.src[0].base
     realize(y, rotated)
     assert y.tolist() == [1, 2, 3, 4]
     assert rotated.tolist() == [ring.q - 4, 1, 2, 3]
@@ -353,9 +357,7 @@ def test_two_stores_share_a_contiguous_transform():
     x = Poly([1, 2, 3, 4], ring).realize()
     value = x.ntt().contiguous().node
     a, b = value.empty_like(), value.empty_like()
-    outputs = Node.sink(a.after(a.store(value)), b.after(b.store(value)))
-
-    linear, _ = schedule(outputs)
+    linear = schedule_for(a.after(a.store(value)), b.after(b.store(value)))
     assert sum(call_op(call) is Op.NTT for call in linear.src) == 1
 
 
@@ -416,8 +418,8 @@ def test_function_constant_argument_keeps_other_domain_inline():
     output = function(lambda value: value)(ntt * 0 + 7)
     other = x + 7
 
-    separate = [schedule(Node.sink(value.node))[0] for value in (output, other)]
-    joint, _ = schedule(Node.sink(output.node, other.node))
+    separate = [schedule_for(value.node) for value in (output, other)]
+    joint = schedule_for(output.node, other.node)
     assert len(joint.src) <= sum(len(linear.src) for linear in separate)
     realize(output, other)
     assert output.tolist() == [7, 0, 0, 0]
@@ -425,35 +427,22 @@ def test_function_constant_argument_keeps_other_domain_inline():
 
 
 @pytest.mark.parametrize("decorate", [lambda fn: fn, function], ids=["eager", "function"])
-def test_schedule_trace_records_cache_misses(schedule_cache, decorate):
+def test_schedule_reuses_body_with_new_bindings(scheduled_roots, decorate):
     ring = large_prime_ring(4)
-    p1 = Poly([1, 2, 3, 4], ring, device="python")
-    p2 = Poly([4, 3, 2, 1], ring, device="python")
-    realize(p1, p2)
-    scale = 2
-    cold: set[str | None] = set()
-    warm: set[str | None] = set()
+    x, y, z = (Poly([v, 0, 0, 0], ring, device="python").realize() for v in (2, 3, 5))
 
     @decorate
     def multiply(x, y):
-        return x * y * scale
+        return x * y * 2
 
-    with trace_rewrites(lambda name, _old, _new: cold.add(name)):
-        linear, becomes_map = schedule(Node.sink(multiply(p1, p2).node))
-
-    assert linear.src
-    assert becomes_map
-    assert {"bufferize", "kernelize", "indexify"} <= cold
-
-    q1 = Poly([2, 3, 4, 5], ring, device="python")
-    q2 = Poly([5, 4, 3, 2], ring, device="python")
-    realize(q1, q2)
-    with trace_rewrites(lambda name, _old, _new: warm.add(name)):
-        schedule(Node.sink(multiply(q1, q2).node))
-
-    assert {"export", "instantiate"} <= warm
-    assert ("resolve_calls" in warm) == (decorate is function)
-    assert warm.isdisjoint({"bufferize", "kernelize", "indexify"})
+    scheduled_roots.clear()
+    first = multiply(x, y).realize()
+    assert scheduled_roots
+    scheduled_roots.clear()
+    second = multiply(x, z).realize()
+    assert not scheduled_roots
+    assert first.tolist() == [12, 0, 0, 0]
+    assert second.tolist() == [20, 0, 0, 0]
 
 
 def test_canonicalize_neg_plus_to_sub():
@@ -463,8 +452,7 @@ def test_canonicalize_neg_plus_to_sub():
     b = Poly([2, 0, 0, 0], ring, device="python")
 
     expr = (-a) + b  # builds NEG(a) feeding an ADD, should become b - a
-    root = Node.sink(expr.intt().node)
-    linear, _ = schedule(root)
+    linear = schedule_for(expr.intt().node)
 
     has_sub = False
     has_neg = False
@@ -483,8 +471,7 @@ def test_schedule_splits_at_copy_ir():
     p = Poly([1, 2, 3, 4], ring, device="python")
     p2 = p.to("cuda:0")
 
-    root = Node.sink(p2.intt().node)
-    linear, _ = schedule(root)
+    linear = schedule_for(p2.intt().node)
 
     # There should be a COPY kernel targeting cuda:0 for this simple graph,
     # even though RNS conversions may run on the python device.
@@ -501,8 +488,7 @@ def test_schedule_copy_and_add_on_cuda_ir():
     q_cuda = Poly([4, 3, 2, 1], ring, device="cuda:0")
 
     r = p_cuda + q_cuda
-    root = Node.sink(r.intt().node)
-    linear, _ = schedule(root)
+    linear = schedule_for(r.intt().node)
 
     # Expect COPY kernels for cross-device transfers, followed by compute kernels.
     copy_ops = [call for call in linear.src if call.src[0].op is Op.COPY]
@@ -531,8 +517,8 @@ def test_schedule_copy_and_add_on_cuda_ir():
 
 
 @pytest.mark.parametrize("input_domain", [Domain.COEFF, Domain.NTT])
-def test_copy_preserves_domain_through_scheduling(input_domain):
-    """Verify that copying a poly preserves its domain through scheduling."""
+def test_copy_preserves_domain_through_export(input_domain):
+    """The exported copy and its destination keep the input domain."""
     ring = large_prime_ring(4)
     p = Poly([1, 2, 3, 4], ring, device="python")
 
@@ -543,27 +529,25 @@ def test_copy_preserves_domain_through_scheduling(input_domain):
     p2 = p.to("cuda:0")
     assert p2.domain == input_domain
 
-    # Schedule the copy operation
-    root = Node.sink(p2.node)
-    _, becomes_map = schedule(root)
-
-    # The scheduled output should preserve the domain
-    assert p2.node in becomes_map, "copied node should be in becomes_map"
-    realized_node = becomes_map[p2.node]
-    assert realized_node.domain == input_domain, f"expected {input_domain}, got {realized_node.domain}"
+    body, _ = p2.export()
+    assert body.src[0].domain == p2.domain == input_domain
 
 
 class TestToRingView:
-    def test_view_returned_before_its_source(self):
-        ring = RingSpec(n=4, moduli=(17, 97, 113))
+    @pytest.mark.parametrize("view_first", [False, True])
+    def test_output_view_shares_destination(self, view_first):
+        ring = large_prime_ring(4)
         x = Poly([1, 2, 3, 4], ring).realize()
         source = x + x
-        view = source.to_quotient_ring(ring[1:])
+        view = source.to_quotient_ring(ring[1:3])
         incremented = source + 1
-        linear, _ = schedule(Node.sink(view.node, source.node, incremented.node))
-        assert all(call.body.op is not Op.COPY for call in linear.src)
+        body, bindings = view.export(source, incremented) if view_first else source.export(view, incremented)
+        assert not view.is_realized
+        assert not any(n.is_realized() for n in body.src)
+        compiled = Poly.compile(body)
+        assert all(call.body.op is not Op.COPY for call in compiled.src)
 
-        realize(view, source, incremented)
+        Poly.run(compiled, bindings)
         assert incremented.tolist() == [3, 4, 6, 8]
         assert view.tolist() == source.tolist() == [2, 4, 6, 8]
         assert view.node.buffer.base is source.node.buffer
@@ -600,23 +584,24 @@ class TestToRingView:
         p.realize()
 
         p_small = p.to_quotient_ring(small_ring)
-        root = Node.sink(p_small.node)
-        linear, outputs = schedule(root)
+        body, _ = p_small.export()
+        linear = schedule(body)
 
         # Viewing realized storage needs no executable call or new allocation.
         assert not linear.src
-        view = outputs[p_small.node].base
+        view = p_small.node.base
         assert view.op is Op.BUFFER_VIEW
         assert view.arg == (small_ring.storage_size, 0)
         assert view.is_realized()
         assert view.buffer.base is p.node.base.buffer.base
-        assert Poly(outputs[p_small.node]).tolist() == p.tolist()
+        assert p_small.tolist() == p.tolist()
 
         q = Poly([4, 3, 2, 1], large_ring, device="python").realize()
         q_small = q.to_quotient_ring(small_ring)
-        replay, outputs = schedule(Node.sink(q_small.node))
+        body, _ = q_small.export()
+        replay = schedule(body)
         assert not replay.src
-        assert outputs[q_small.node].base.buffer.base is q.node.base.buffer.base
+        assert q_small.node.base.buffer.base is q.node.base.buffer.base
 
     @pytest.mark.parametrize("realized", [False, True], ids=["lazy", "realized"])
     @pytest.mark.parametrize("limbs", [slice(None, 1), slice(1, 3)], ids=["prefix", "offset"])
@@ -661,8 +646,7 @@ class TestToRingView:
         p_view = p_large.to_quotient_ring(small_ring)
         result = p_view + p_small
 
-        root = Node.sink(result.intt().node)
-        linear, _ = schedule(root)
+        linear = schedule_for(result.intt().node)
 
         # Count kernel types
         to_ring_kernels = [call for call in linear.src if call_op(call) is Op.TO_RING]
@@ -694,7 +678,8 @@ class TestToRingView:
         p_small.realize()
 
         result = p_large.to_quotient_ring(small_ring) + p_small
-        linear, _ = schedule(Node.sink(result.node))
+        body, bindings = result.export()
+        linear = link_linear(schedule(body), bindings)
 
         compute_kernels = [call for call in linear.src if call.src[0].op is Op.SINK]
         assert compute_kernels, "Expected at least one compute kernel"
@@ -718,8 +703,7 @@ class TestToRingView:
         q = Poly([4, 3, 2, 1], large_ring, device="python")
         result = (p + q).to_quotient_ring(small_ring)
 
-        root = Node.sink(result.node)
-        linear, _ = schedule(root)
+        linear = schedule_for(result.node)
 
         buffer_view_kernels = [call for call in linear.src if call.src[0].op is Op.BUFFER_VIEW]
         assert len(buffer_view_kernels) == 0, (
@@ -737,7 +721,7 @@ class TestToRingView:
         p = Poly([1] * 8, large_ring, device="python")
         value = p.to_quotient_ring(small_ring).ntt()
 
-        linear, _ = schedule(Node.sink(value.node))
+        linear = schedule_for(value.node)
         assert linear.src, "expected schedule to produce at least one call"
 
         sink_roots = [call.src[0] for call in linear.src if call.src[0].op is Op.SINK]
@@ -753,7 +737,7 @@ class TestToRingView:
         x = Poly([3, 41, 73, 2000], src).realize()
         result = x.to_quotient_ring(dst)
 
-        linear, _ = schedule(Node.sink(result.node))
+        linear = schedule_for(result.node)
         (call,) = linear.src
         body = call.src[0]
         assert all(n.op is not Op.TO_RING for n in body.toposort())
@@ -768,7 +752,7 @@ class TestToRingView:
         p = Poly([1] * large_ring.n, large_ring, device="python")
         p.realize()
 
-        linear, _ = schedule(Node.sink(p.to_quotient_ring(small_ring).ntt().node))
+        linear = schedule_for(p.to_quotient_ring(small_ring).ntt().node)
 
         ntt_kernels = [call for call in linear.src if call_op(call) is Op.NTT]
         assert len(ntt_kernels) == 1, f"expected exactly one NTT kernel, found {len(ntt_kernels)}"
@@ -795,7 +779,7 @@ class TestToRingView:
         offset = result.node.view_offset
         assert offset is not None and offset > 0
 
-        linear, _ = schedule(Node.sink(result.node))
+        linear = schedule_for(result.node)
         sink_roots = [call.src[0] for call in linear.src if call.src[0].op is Op.SINK]
         assert sink_roots, "expected at least one compute kernel"
 
@@ -824,7 +808,7 @@ class TestToRingView:
         p4 = Poly([11 * i + 13 for i in range(large_ring.n)], large_ring, device="python")
 
         result = (p1.ntt() - (p2.ntt() * p3.ntt()) + p4.ntt()).to_quotient_ring(small_ring)
-        linear, _ = schedule(Node.sink(result.node))
+        linear = schedule_for(result.node)
 
         final_kernel = [call.src[0] for call in linear.src if call.src[0].op is Op.SINK][-1]
         store = next(n for n in final_kernel.toposort() if n.op is Op.STORE)
@@ -984,12 +968,6 @@ def test_kernel_rejects_invalid_specialized_operation(build):
         lower_kernel(ast, PythonRenderer.supported_dtypes)
 
 
-def test_compile_linear_rejects_call_without_kernel_info():
-    call = Node.sink().call()
-    with pytest.raises(ValueError, match="Invalid IR node: Op.CALL"):
-        compile_linear(Node(Op.LINEAR, src=(call,)))
-
-
 def test_generated_spec_rejects_sink_as_index():
     ring = large_prime_ring(8)[:1]
     output, source = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
@@ -1073,7 +1051,7 @@ def test_kernel_is_lowered_and_compiled_once(monkeypatch):
 
     ring = RingSpec(n=4, moduli=(17,))
     source = Poly([1, 2, 3, 4], ring, device="python").realize()
-    linear, _ = schedule(Node.sink((source + 1).node))
+    linear = schedule_for((source + 1).node)
 
     monkeypatch.setitem(Device._backends, "python", python.PythonBackend())
     codegen._compile_kernel.cache_clear()

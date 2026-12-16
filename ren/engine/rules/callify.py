@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from itertools import count
+from typing import Literal
 
 from ren.engine.pattern import Gate, RuleSet, pat, rewrite, rules
 from ren.ir import Node, Op, ParamArg
@@ -14,8 +15,8 @@ def number_allocs() -> RuleSet:
     return rules([(_alloc, lambda alloc: Gate(alloc.replace(arg=ParamArg(next(slots), alloc.arg.size, alloc.arg.device))))])
 
 
-def capture(bindings: list[Node], *, outputs: tuple[Node, ...] = ()) -> RuleSet:
-    """Lift concrete storage into call arguments and number temporaries within this body."""
+def capture(bindings: list[Node], op: Literal[Op.PARAM, Op.EXTERN] = Op.PARAM, *, outputs: tuple[Node, ...] = ()) -> RuleSet:
+    """Lift storage into local call parameters or external buffer slots."""
 
     destinations = {out.storage_base for out in outputs}
 
@@ -25,9 +26,12 @@ def capture(bindings: list[Node], *, outputs: tuple[Node, ...] = ()) -> RuleSet:
             return None
         slot = len(bindings)
         bindings.append(node)
-        return Gate(Node.param(slot, node))
+        return Gate(node.as_extern(slot) if op is Op.EXTERN else Node.param(slot, node))
 
     return rules([(pat(Op.BUFFER).unwrap(Op.BUFFER_VIEW, outer="node"), bind)]) + number_allocs()
+
+
+allocate = rules([(_alloc, lambda alloc: Gate(Node.alloc(alloc.device, alloc.size, alloc.dtype)))])
 
 
 def instantiate(sources: Sequence[Node]) -> RuleSet:
@@ -42,10 +46,7 @@ def instantiate(sources: Sequence[Node]) -> RuleSet:
             raise ValueError(f"ren.function: argument {slot} does not match its parameter")
         return Gate(source)
 
-    def bind_alloc(alloc: Node) -> Gate:
-        return Gate(Node.alloc(alloc.device, alloc.size, alloc.dtype))
-
-    return rules([(_param, bind_param), (_alloc, bind_alloc)])
+    return rules([(_param, bind_param)]) + allocate
 
 
 resolve_calls = rules([

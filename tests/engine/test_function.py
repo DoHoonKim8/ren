@@ -6,11 +6,10 @@ import ren
 from ren.context import Context
 from ren.device import Device
 from ren.dtype import dtypes
-from ren.engine import schedule
 from ren.ir import Node, Op
 from ren.poly import Poly
 from ren.ring import Domain, RingSpec
-from tests.utils import call_op, large_prime_ring
+from tests.utils import call_op, large_prime_ring, schedule_for
 
 
 @pytest.mark.parametrize("decorator", [ren.function, ren.jit])
@@ -117,14 +116,6 @@ def test_function_materializes_simplified_arguments(value, shift):
     expected = [1, 2, 3, 4]
     expected[shift] += value
     assert list(add(x, (x * 0 + value).rotate(shift))) == expected
-
-
-def test_function_rejects_missing_parameter():
-    ring = large_prime_ring(4)
-    source = Node.new_buffer("python", ring.storage_size, ring.dtype)
-    param = Node.param(0, source).as_ring(ring, Domain.COEFF)
-    with pytest.raises(RuntimeError, match="missing argument for parameter 0"):
-        schedule(Node.sink(source.as_ring(ring).after(Node.sink(param + 1).call())))
 
 
 def test_function_calls_compose():
@@ -263,7 +254,7 @@ def test_function_inputs_do_not_add_copy_kernels(argument: str):
     x = Poly([1, 2, 3, 4], ring, device=Device.DEFAULT).realize()
     source = x.ntt() if argument == "conversion" else double(x)
     result = double(source)
-    linear, _ = schedule(Node.sink(result.node))
+    linear = schedule_for(result.node)
 
     assert not any(call_op(call) in {Op.LOAD, Op.COPY} for call in linear.src)
     assert result.tolist() == ([2, 4, 6, 8] if argument == "conversion" else [4, 8, 12, 16])
@@ -281,7 +272,7 @@ def test_joint_outputs_materialize_shared_value_once(decorate, producer: Op):
 
     x = Poly([1, 2, 3, 4], ring, device=Device.DEFAULT).realize()
     first, second = outputs(x)
-    linear, _ = schedule(Node.sink(first.node, second.node))
+    linear = schedule_for(first.node, second.node)
 
     assert sum(call_op(call) is producer for call in linear.src) == 1
     ren.realize(first, second)
@@ -351,11 +342,11 @@ def test_nested_function_reuses_scheduled_template(scheduled_roots: list[Node], 
         return double(x) + x
 
     x = Poly([1, 2, 3, 4], ring, device="python")
-    schedule(Node.sink(triple(x * 2 if lazy else x).node))
+    schedule_for(triple(x * 2 if lazy else x).node)
     compiled = set(scheduled_roots)
     scheduled_roots.clear()
     x = Poly([4, 3, 2, 1], ring, device="python")
-    schedule(Node.sink((triple(x * 3 if lazy else x) + x).node))
+    schedule_for((triple(x * 3 if lazy else x) + x).node)
 
     assert len(scheduled_roots) == 1
     assert compiled.isdisjoint(scheduled_roots)
@@ -384,7 +375,7 @@ def test_function_buffer_view_output_splices_copy():
         return x.to_quotient_ring(small_ring)
 
     x = Poly([1, 2, 3, 4], ring, device="python").realize()
-    linear, _ = schedule(Node.sink(truncate(x).node))
+    linear = schedule_for(truncate(x).node)
 
     assert [call.src[0].op for call in linear.src] == [Op.COPY]
 

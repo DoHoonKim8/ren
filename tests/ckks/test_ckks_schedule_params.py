@@ -12,7 +12,7 @@ import pytest
 from ren.bigfloat import BigFloat
 from ren.dtype import dtypes
 from ren.engine.schedule import schedule
-from ren.ir import Node, Op
+from ren.ir import Op
 from ren.poly import Poly
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary
 from ren.ring import RingSpec
@@ -34,7 +34,7 @@ from ren.ckks.params import CKKSTransition, RescaleStep
 from ren.ckks.metadata import CKKSNoiseInfo
 from ren.ckks.utils import select_moduli, steps_to_galois_elt
 from ren.ckks.errors import InvalidParameterError, ParameterMismatchError
-from tests.utils import call_op, mixed_prime_ring
+from tests.utils import call_op, mixed_prime_ring, schedule_for
 from tests.ckks.params import high_precision_params, non_prefix_params, small_params
 
 
@@ -261,10 +261,11 @@ def test_non_prefix_const_rescale_folds_each_transition():
             expected = round(Fraction(value * dst.q, src.q)) % dst.q
             assert result.node.const_val is not None
             assert result.node.const_val % dst.q == expected
-            linear, becomes_map = schedule(Node.sink(result.node))
+            body, _ = result.export()
+            linear = schedule(body)
             assert linear.op is Op.LINEAR and not linear.src
-            assert becomes_map[result.node].base.op is Op.CONST
-            assert becomes_map[result.node].ring == dst
+            assert result.node.base.op is Op.CONST
+            assert result.node.ring == dst
 
 
 @pytest.mark.parametrize("kind", [Plaintext, Ciphertext])
@@ -497,7 +498,7 @@ def test_sum_shares_only_the_final_rescale(keys: CKKSKeySet, monkeypatch, levels
         ciphertexts = [encrypt(plaintext).realize(), encrypt(plaintext).realize(), Ciphertext.zero(level=0)]
         monkeypatch.setattr(CKKSParams, "transition", explicit_transition)
         result = Ciphertext.sum(ciphertexts)
-        linear, _ = schedule(Node.sink(result.a.node, result.b.node))
+        linear = schedule_for(result.a.node, result.b.node)
         # Two components share the final rounding; earlier steps run per input.
         assert sum(call_op(call) is Op.RESCALE for call in linear.src) == expected_rescales
         assert decode(decrypt(result), 2) == pytest.approx([0.5, -1.0], abs=2e-3)
@@ -523,14 +524,14 @@ def test_prefix_to_level_uses_one_rescale_per_polynomial(dtype, source_level: in
         ct.realize()
 
         lowered_pt = pt.to_level(0)
-        pt_linear, _ = schedule(Node.sink(lowered_pt.m.node))
+        pt_linear = schedule_for(lowered_pt.m.node)
         assert sum(call_op(call) is Op.RESCALE for call in pt_linear.src) == 1
         assert lowered_pt.level == 0
         assert decode(lowered_pt, len(values)) == pytest.approx(values, abs=1e-6)
         assert lowered_pt.values[: len(values)] == pytest.approx(values)
 
         lowered_ct = ct.to_level(0)
-        ct_linear, _ = schedule(Node.sink(lowered_ct.a.node, lowered_ct.b.node))
+        ct_linear = schedule_for(lowered_ct.a.node, lowered_ct.b.node)
         assert sum(call_op(call) is Op.RESCALE for call in ct_linear.src) == 2
         assert lowered_ct.level == 0
         assert decode(decrypt(lowered_ct), len(values)) == pytest.approx(values, abs=1e-6)
@@ -544,7 +545,7 @@ def test_prefix_raw_dot_shares_the_final_rescale():
         ct = encrypt(encode(values, msg_bound=1, level=2)).realize()
         zero = Plaintext.zero(level=1)
         result = Ciphertext.dot([ct, zero], [[0.5 + 0j, -0.25 + 0j], zero])
-        linear, _ = schedule(Node.sink(result.a.node, result.b.node))
+        linear = schedule_for(result.a.node, result.b.node)
 
         assert sum(call_op(call) is Op.RESCALE for call in linear.src) == 2
         assert decode(decrypt(result), len(values)) == pytest.approx([0.125 + 0.0625j, 0.125], abs=1e-6)

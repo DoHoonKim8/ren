@@ -9,8 +9,7 @@ from flint import acb, arb
 
 from ren.bigfloat import BigFloat
 from ren.dtype import dtypes
-from ren.engine.schedule import schedule
-from ren.ir import Node, Op
+from ren.ir import Op
 from ren.poly import Poly
 from ren.random import set_global_rng_seed
 from ren.ckks import (
@@ -31,7 +30,7 @@ from ren.ckks import encoding
 from ren.ckks.encoding import flint_precision
 from ren.ckks.utils import select_moduli
 from ren.ckks.errors import InvalidParameterError
-from tests.utils import call_op, random_ciphertext, random_complex_with_norm, random_values_with_norm
+from tests.utils import call_op, random_ciphertext, random_complex_with_norm, random_values_with_norm, schedule_for
 from tests.ckks.params import non_prefix_params, small_params
 
 
@@ -286,7 +285,7 @@ def test_raw_dot_preserves_output_precision_without_extra_rescales(non_prefix_ke
         ct = encrypt(encode(values, msg_bound=1, level=18)).realize()
         zero = Plaintext.zero(level=4)
         result = Ciphertext.dot([ct, zero], [[0.5 + 0j, -0.25 + 0j], zero])
-        linear, _ = schedule(Node.sink(result.a.node, result.b.node))
+        linear = schedule_for(result.a.node, result.b.node)
 
         assert sum(call_op(call) is Op.RESCALE for call in linear.src) == 2
         assert decode(decrypt(result), len(values)) == pytest.approx([0.125 + 0.0625j, 0.125], abs=2**-40)

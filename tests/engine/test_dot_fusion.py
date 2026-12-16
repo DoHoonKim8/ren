@@ -8,12 +8,12 @@ from ren.poly import Poly, realize
 from ren.context import Context
 from ren.dtype import dtypes
 from ren.engine.rules.dot_fusion import dot_steps, fuse_dots
-from ren.engine.schedule import schedule
+from ren.engine.schedule import export, schedule
 from ren.ir import Op
 from ren.ir.node import KernelInfo, Node, ParamArg
 from ren.ir.call import get_output_slots
 from ren.ring import Domain
-from tests.utils import render_cuda, large_prime_ring
+from tests.utils import render_cuda, large_prime_ring, schedule_for
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
@@ -76,7 +76,7 @@ def test_dot_fusion_accepts_scalar_coefficients(dtype):
     outputs = x * 3 + y * 5, x * 7 + y * 11
 
     with Context(DOT_TILE=8):
-        linear, _ = schedule(Node.sink(*outputs))
+        linear = schedule_for(*outputs)
 
     assert len(linear.src) == 1
     sink = linear.src[0].src[0]
@@ -98,7 +98,7 @@ def test_dot_fusion_reuses_loads_with_mixed_scalar_outputs(dtype):
     outputs = x * a + y * b, x * c + y * d, x * 3 + y * 5
 
     with Context(DOT_TILE=8):
-        linear, _ = schedule(Node.sink(*outputs))
+        linear = schedule_for(*outputs)
 
     assert len(linear.src) == 1
     sink = linear.src[0].src[0]
@@ -124,7 +124,7 @@ def test_dot_fusion_preserves_composite_outputs(dtype, shape):
 
     inputs = [Node.new_buffer("cuda:0", ring.storage_size, dtype).as_ring(ring, Domain.NTT) for _ in range(6)]
     with Context(DOT_TILE=8):
-        linear, _ = schedule(Node.sink(*outputs(*inputs)))
+        linear = schedule_for(*outputs(*inputs))
     assert len(linear.src) == 1
     ast = linear.src[0].body
     assert len(ast.src) == 2
@@ -229,9 +229,9 @@ def test_dot_fusion_accepts_long_single_output(dtype):
     x = fresh()
     output = reduce(add, [x * fresh() for _ in range(600)])
     with Context(DOT_TILE=0):
-        plain, _ = schedule(Node.sink(output))
+        plain = schedule_for(output)
     with Context(DOT_TILE=8):
-        tiled, _ = schedule(Node.sink(output))
+        tiled = schedule_for(output)
     plain_kernels = [n for n in plain.toposort() if n.op is Op.CALL]
     tiled_kernels = [n for n in tiled.toposort() if n.op is Op.CALL]
     assert len(plain_kernels) == len(tiled_kernels) == 1
@@ -253,7 +253,7 @@ def test_dot_fusion_projects_all_digit_segments(dtype, nested):
         inner = ring[max(0, start - 1) :] if nested else ring
         outputs.extend((a.to_ring(inner) + b.to_ring(inner)).to_ring(ring[start : start + 2]) for a, b in terms)
     with Context(DOT_TILE=8):
-        linear, _ = schedule(Node.sink(*outputs))
+        linear = schedule_for(*outputs)
     kernels = linear.src
     assert len(kernels) == 3
     assert {k.src[0].arg.ring for k in kernels} == {ring[start : start + 2] for start in (0, 2, 4)}
@@ -283,16 +283,17 @@ def test_dot_fusion_keeps_outputs_and_dependencies(dtype, views, boundary, sched
     downstream = left * fresh() + right * fresh()
     root = Node.sink(*outputs, downstream)
     with Context(DOT_TILE=4):
-        tiled, becomes = schedule(root)
+        body, _ = export(root)
+        tiled = schedule(body)
     fused_root = scheduled_roots[-1]
     # Fusion operates on abstract storage; concrete buffers are bound afterward.
     assert all(n.op is not Op.BUFFER for n in fused_root.toposort(enter_calls=True))
     with Context(DOT_TILE=0):
-        plain, _ = schedule(root)
+        plain = schedule(body)
     multi = [call for call in tiled.src if len(get_output_slots(call.src[0])) > 1]
     assert len(multi) == 1 and len(get_output_slots(multi[0].src[0])) == 4
     assert len(tiled.src) == len(plain.src) - 3
-    assert {multi[0].src[i + 1].base for i in get_output_slots(multi[0].src[0])} == {becomes[n].base for n in outputs}
+    assert {multi[0].src[i + 1].base for i in get_output_slots(multi[0].src[0])} == {n.base for n in body.src[:-1]}
     assert tiled.src.index(multi[0]) < len(tiled.src) - 1
     assert all(n.ring is None for n in multi[0].src[0].toposort())
 
@@ -305,14 +306,16 @@ def test_dot_fusion_keeps_all_dependencies_of_shared_input():
 
     x, y = fresh(), fresh()
     with Context(DOT_TILE=0):
-        root, _ = schedule(Node.sink(x * fresh() + y * fresh(), x * fresh() + y * fresh()))
+        body, bindings = export(Node.sink(x * fresh() + y * fresh(), x * fresh() + y * fresh()))
+        root = schedule(body)
+    shared = x.base.as_extern(bindings.index(x.base))
     kernels = [n for n in root.toposort() if n.op is Op.CALL]
     assert len(kernels) == 2
     idx = Node(Op.GIDX, dtypes.index)
     target, source = (Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(2))
     copy_body = Node(Op.SINK, src=(target.index(idx).store(source.index(idx).load()),), arg=kernels[0].src[0].arg)
-    markers = [Node(Op.CALL, src=(copy_body, fresh().base, x.base)) for _ in kernels]
-    marked = [k.replace(src=(k.src[0], *(x.base.after(marker) if s.base is x.base else s for s in k.src[1:]))) for k, marker in zip(kernels, markers)]
+    markers = [Node(Op.CALL, src=(copy_body, fresh().base, shared)) for _ in kernels]
+    marked = [k.substitute({shared: shared.after(marker)}) for k, marker in zip(kernels, markers)]
     root = root.substitute(dict(zip(kernels, marked)))
     for tile_size in (0, 1):
         assert fuse_dots(root, tile_size) is root

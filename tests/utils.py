@@ -133,6 +133,14 @@ def stand_in_ring_tables(dtype: DType) -> SimpleNamespace:
     return SimpleNamespace(**{name: Node.new_buffer("python", 1, dtype) for name in names})
 
 
+def schedule_for(*outputs: Node) -> Node:
+    """Inspect scheduled calls without changing live Polys."""
+    from ren.engine.schedule import export, schedule
+
+    body, _ = export(Node.sink(*outputs))
+    return schedule(body)
+
+
 def call_op(call: Node) -> Op:
     """Return the operation computed by a CALL body."""
     body = call.body

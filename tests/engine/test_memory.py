@@ -9,7 +9,7 @@ from ren.engine.pattern import pat, rules
 from ren.ir.node import KernelInfo, Node, ParamArg
 from ren.ring import Domain
 from ren.engine.schedule import schedule
-from ren.engine.realize import call_buffers, compile_linear, link_linear
+from ren.engine.realize import call_buffers, link_linear, run_linear
 from ren.ir import Op
 from ren.poly import Poly, realize
 from tests.utils import large_prime_ring
@@ -57,12 +57,13 @@ def test_memory_planner_optimizes_scheduled_intermediates():
     ring = large_prime_ring(4)
     x = Poly([1, 2, 3, 4], ring, device="python")
     output = (x + x) * (x + 1)
-    linear, becomes = schedule(Node.sink(output.node))
-    assert becomes[output.node].base.op is Op.BUFFER
-    output_buffer = becomes[output.node].base.buffer
+    body, bindings = output.export()
+    linear = schedule(body)
+    assert output.node.base.op is Op.BUFFER
+    output_buffer = output.node.base.buffer
     assert any(source.storage_base.op is Op.ALLOC for call in linear.src for source in call.inputs)
 
-    buffers = [buf for call in plan(linear).src for buf in call_buffers(call)]
+    buffers = [buf for call in link_linear(plan_memory(linear), bindings).src for buf in call_buffers(call)]
 
     assert any(buf is output_buffer for buf in buffers)
     assert output_buffer.base is output_buffer
@@ -94,17 +95,17 @@ def test_memory_planner_optimizes_buffer_view_storage():
     small_ring = ring[1:3]
     x = Poly([1] * ring.n, ring, device="python")
     viewed = (x + x).contiguous().to_quotient_ring(small_ring)
-    linear, _ = schedule(Node.sink((viewed + viewed).node))
-    binding = next(source for call in linear.src for source in call.inputs if source.op is Op.BUFFER_VIEW)
-    assert binding.storage_base.op is Op.ALLOC
+    result = viewed + viewed
+    body, bindings = result.export()
+    linear = link_linear(Poly.compile(body), bindings)
 
-    calls = link_linear(compile_linear(linear)).src
+    scratch = [buf for call in linear.src for buf in call_buffers(call) if buf.base is not buf]
+    view = next(buf for buf in scratch if buf.nbytes == small_ring.nbytes)
+    parents = [buf for buf in scratch if buf.base is view.base and buf.nbytes == ring.nbytes]
+    assert any(view.offset == parent.offset + ring.n * ring.dtype.itemsize for parent in parents)
 
-    nested = next(source for call in calls for source in call.inputs if source.op is Op.BUFFER_VIEW and source.src[0].op is Op.BUFFER_VIEW)
-    parent, view = nested.src[0].buffer, nested.buffer
-    assert view.base is parent.base
-    assert view.nbytes == small_ring.nbytes
-    assert view.offset == parent.offset + ring.n * ring.dtype.itemsize
+    run_linear(linear)
+    assert result.tolist() == [4] * ring.n
 
 
 def test_memory_planner_does_not_capture_live_lazy_intermediates():

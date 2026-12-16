@@ -1,6 +1,6 @@
 from collections import deque
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, Protocol
 
 from ren.buffer import Buffer
 from ren.device import Device
@@ -55,18 +55,20 @@ def resolve_scalar(node: Node) -> int:
     raise TypeError(f"expected a scalar constant, got {node.op}")
 
 
-# Scheduled calls collected by the active JIT capture.
-capturing: dict[object, list[Node]] = {}
+class _Capture(Protocol):
+    def add_export(self, body: Node, bindings: tuple[Node, ...]) -> None: ...
+
+
+capturing: list[_Capture] = []
 
 
 def compile_linear(linear: Node) -> Node:
-    """Lower scheduled calls, record them for JIT replay, and plan temporary storage."""
+    """Lower scheduled calls and plan temporary storage without binding externals."""
     assert linear.op is Op.LINEAR
-    if not linear.src:
-        return linear
-    linear = lower_calls(linear)
-    for calls in capturing.values():
-        calls.extend(linear.src)
+    return compile_lowered(lower_calls(linear))
+
+
+def compile_lowered(linear: Node) -> Node:
     return compile_programs(plan_memory(linear))
 
 
@@ -92,9 +94,18 @@ def bind_alloc(alloc: Node) -> Node:
     return Node.new_buffer(alloc.device, alloc.size, alloc.dtype)
 
 
-def link_linear(linear: Node) -> Node:
-    """Give each arena its own buffer for this execution plan."""
-    return linear.map(lambda n: bind_alloc(n) if n.op is Op.ALLOC else None)
+def bind_extern(node: Node, bindings: Sequence[Node]) -> Node | None:
+    if node.op is not Op.EXTERN:
+        return None
+    i = node.arg.slot
+    if not 0 <= i < len(bindings) or bindings[i].storage_base.op is not Op.BUFFER or bindings[i].as_extern(i) is not node:
+        raise ValueError(f"missing or incompatible buffer for external slot {i}")
+    return bindings[i]
+
+
+def link_linear(linear: Node, bindings: Sequence[Node] = ()) -> Node:
+    """Bind external storage and give each arena its own buffer."""
+    return linear.map(lambda n: bind_alloc(n) if n.op is Op.ALLOC else bind_extern(n, bindings))
 
 
 def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:

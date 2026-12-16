@@ -3,7 +3,6 @@ from functools import lru_cache
 from ren.context import DEBUG, DOT_TILE
 from ren.engine import pattern, rules
 from ren.engine.pattern import Gate, pat, rewrite
-from ren.engine.realize import bind_alloc
 from ren.engine.rules.simplify import simplify_graph
 from ren.ir import Op
 from ren.ir.node import Node
@@ -70,20 +69,28 @@ def _schedule_body(root: Node, tile_size: int) -> Node:
     return Node.linear(*(node for node in root.toposort() if node.op is Op.CALL))
 
 
-def schedule(root: Node) -> tuple[Node, dict[Node, Node]]:
-    """Schedule the graph as a LINEAR of CALLs, leaving temporary ALLOCs for the memory planner."""
-    assert root.op is Op.SINK, f"schedule expects SINK root, got {root.op}"
-
-    original_outputs = root.src
+def export(root: Node) -> tuple[Node, tuple[Node, ...]]:
+    """Export a computation with input buffers followed by output allocation requests."""
+    assert root.op is Op.SINK
     root = rules.store_outputs(_prepare_body(root), root.src)
-    if any(n.view_offset is not None for n in root.src):
-        root = rewrite(root, rules.buffer_views, name="output_views")
-    allocs = {out.storage_base for out in root.src if out.storage_base.op is Op.ALLOC}
-    root = root.substitute({alloc: bind_alloc(alloc) for alloc in allocs})
     bindings: list[Node] = []
-    body = rewrite(root, rules.capture(bindings, outputs=root.src), bottom_up=True, name="export")
+    body = rewrite(root, rules.capture(bindings, Op.EXTERN, outputs=root.src), bottom_up=True, name="export")
+    # A quotient of an input must follow that input when its EXTERN is rebound.
+    if any(n.view_offset is not None for n in body.src):
+        body = rewrite(body, rules.buffer_views, name="output_views")
+    outputs: dict[Node, Node] = {}
+    for value in body.src:
+        if (base := value.storage_base).op is Op.ALLOC and base not in outputs:
+            outputs[base] = base.as_extern(len(bindings))
+            bindings.append(base)
+    return body.substitute(outputs), tuple(bindings)
+
+
+def schedule(body: Node) -> Node:
+    """Schedule an exported body as a LINEAR of calls, leaving its EXTERN slots unbound."""
+    assert body.op is Op.SINK
     linear = _schedule_body(body, DOT_TILE.value)
-    linear = rewrite(linear, rules.instantiate(bindings), name="instantiate")
+    linear = rewrite(linear, rules.allocate, name="instantiate")
     linear = rewrite(linear, rules.resolve_calls, name="resolve_calls")
     calls = (node for node in linear.toposort() if node.op is Op.CALL)
     linear = Node.linear(*(call.body.call(*(arg.buffer_binding for arg in call.inputs)) for call in calls))
@@ -94,8 +101,4 @@ def schedule(root: Node) -> tuple[Node, dict[Node, Node]]:
     if DEBUG >= 2:
         print(f"schedule: ops={len(linear.src)}")
 
-    outputs: dict[Node, Node] = {}
-    for original, value in zip(original_outputs, root.src, strict=True):
-        assert value.ring is not None and value.domain is not None, "materialized output missing ring/domain metadata"
-        outputs[original] = value.buffer_binding.as_ring(value.ring, value.domain)
-    return linear, outputs
+    return linear

@@ -13,7 +13,6 @@ from ren.device import Device
 from ren.dtype import dtypes
 from ren.engine.codegen import to_program
 from ren.engine.realize import compile_linear
-from ren.engine.schedule import schedule
 from ren.ir import Node, Op
 from ren.ir.node import KernelInfo, ParamArg, ToRingArg, ToRnsArg
 from ren.ir.call import kernel_params
@@ -22,7 +21,7 @@ from ren.ring import Domain, Residue, RingSpec
 from ren.tables import Tables
 from tests.cuda.program_signature import assert_matches_signature
 from ren.poly import Poly
-from tests.utils import _ring, render_cuda
+from tests.utils import _ring, render_cuda, schedule_for
 
 N = 16
 RING = _ring(N, [31, 31, 31, 31])
@@ -77,7 +76,7 @@ def test_generated_program():
 def test_ntt_rotation_and_multiplication_share_cuda_source():
     ring = _ring(4, [31])
     x, y = (Poly(values, ring).ntt().realize() for values in ([1, 2, 3, 4], [4, 3, 2, 1]))
-    linear, _ = schedule(Node.sink(x.rotate(1).node, (x * y).node))
+    linear = schedule_for(x.rotate(1).node, (x * y).node)
     rotate, mul = linear.src
     assert render_cuda(rotate.body) == render_cuda(mul.body)
 

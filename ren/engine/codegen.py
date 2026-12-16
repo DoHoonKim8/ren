@@ -24,7 +24,6 @@ def lower_calls(linear: Node) -> Node:
             return expanded
         return rules.rns_lowerings.match(kernel)
 
-    spec.validate(linear.src, spec.scheduled_call)
     calls = []
     for call in linear.src:
         if (expanded := expand_kernel(call.body)) is not None:
