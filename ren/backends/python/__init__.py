@@ -47,7 +47,6 @@ _handlers = rules([
     (pat.n(Op.NTT), lambda n: (n.src, lambda k, src: k.backend._handle_ntt(k.ring, src[0]))),
     (pat.n(Op.INTT), lambda n: (n.src, lambda k, src: k.backend._handle_intt(k.ring, src[0]))),
     (pat.n(Op.TO_RING), lambda n: (n.src, lambda k, src: k.backend._handle_to_ring(k.ring, n.arg, src[0]))),
-    (pat.n(Op.TO_RNS), lambda n: (n.src, lambda k, src: k.backend._handle_to_rns(k.ring, src[0]))),
     (pat.n(Op.RESCALE), lambda n: (n.src, lambda k, src: k.backend._handle_rescale(k.ring, n.arg, src[0]))),
     (pat.n(Op.RANDOM), lambda n: (n.src, lambda k, src: rand(n.arg, k.ring, key=src[0].tobytes(), stream_id=src[1], tables=k.backend.tables.dists))),
 ])
@@ -394,25 +393,6 @@ class PythonBackend(Backend):
                 dst_rows[dst_idx] = mont.context(src_ring.dtype, q).encode(coeffs)
 
         return dst_rows.reshape(-1)
-
-    def _handle_to_rns(self, ring: RingSpec, operand: Any) -> np.ndarray:
-        words = np.asarray(operand, dtype=np.uint32).reshape(-1)
-        if len(words) % ring.n != 0:
-            raise ValueError(f"TO_RNS expects a multiple of {ring.n} coefficient words, got {len(words)}")
-        limb_count = len(words) // ring.n
-        limbs = words.reshape(limb_count, ring.n).astype(object)
-
-        coeffs = np.zeros(ring.n, dtype=object)
-        for limb_idx in range(limb_count - 1, -1, -1):
-            coeffs = coeffs * (1 << 32) + limbs[limb_idx]
-        negative = (limbs[-1] & (1 << 31)) != 0
-        coeffs[negative] -= 1 << (32 * limb_count)
-
-        coeff_np_dtype = to_np_dtype(ring.dtype)
-        rows = np.empty((len(ring.moduli), ring.n), dtype=coeff_np_dtype)
-        for p_idx, modulus in enumerate(ring.moduli):
-            rows[p_idx] = mont.context(ring.dtype, modulus).encode(coeffs)
-        return rows.reshape(-1)
 
     def _reconstruct_coeffs_exact(
         self,

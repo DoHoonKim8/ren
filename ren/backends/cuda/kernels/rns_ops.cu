@@ -1,46 +1,6 @@
 #include "common.cuh"
 
 /**
- * @brief Materialize signed two's-complement coefficient limbs into canonical
- *        RNS Montgomery storage.
- *
- * The source uses u32 limb-major layout [limb][coeff], little-endian by limb.
- * The destination uses Ren's standard RNS layout [prime][coeff], with each
- * limb stored as (coeff mod p_i) * R mod p_i.
- */
-template <typename T, unsigned int LimbCount>
-__global__ void
-ren_to_rns_limbs(const unsigned int *__restrict__ src, T *__restrict__ dst,
-                 unsigned long long n, unsigned long long num_primes,
-                 const T *__restrict__ primes, const T *__restrict__ p_inv,
-                 const T *__restrict__ r2, const T *__restrict__ radix32) {
-  static_assert(LimbCount > 0, "LimbCount must be positive");
-
-  unsigned long long gid = blockIdx.x * blockDim.x + threadIdx.x;
-  unsigned long long total = n * num_primes;
-  if (gid >= total)
-    return;
-
-  unsigned long long p_idx = gid / n;
-  unsigned long long coeff_idx = gid - p_idx * n;
-  const T q = __ldg(&primes[p_idx]);
-  const RenMontCtx<T> mont(q, __ldg(&p_inv[p_idx]));
-  const T r2_p = __ldg(&r2[p_idx]);
-  const T radix = __ldg(&radix32[p_idx]);
-  // Sign-extend the coefficient before folding its two's-complement limbs.
-  const bool is_negative =
-      (src[(unsigned long long)(LimbCount - 1) * n + coeff_idx] &
-       0x80000000U) != 0;
-  const T sign = is_negative ? mont.neg(mont.mul((T)1, r2_p)) : (T)0;
-  T acc = sign;
-  for (int w = (int)LimbCount - 1; w >= 0; --w)
-    acc =
-        mont.add(mont.mul(acc, radix),
-                 mont.mul((T)src[(unsigned long long)w * n + coeff_idx], r2_p));
-  dst[gid] = acc;
-}
-
-/**
  * @brief Extends a coefficient-domain polynomial by adding new primes.
  *
  * Existing limbs are copied through unchanged because storage is already
