@@ -1,7 +1,7 @@
 from .simplify import algebraic, fold, const, kernel_constants, copy, ring
 from . import domain
 from .lowering import lower_ops, strip_ring
-from .bufferize import bufferize, bufferize_to_store, buffer_views
+from .bufferize import store_outputs, bufferize, bufferize_to_store, buffer_views
 from .indexing import indexify
 from .wide import lower_dtypes, order_register_reads
 from .modular import lower_modular
@@ -18,6 +18,7 @@ __all__ = [
     "copy",
     "ring",
     "domain",
+    "store_outputs",
     "bufferize",
     "bufferize_to_store",
     "buffer_views",

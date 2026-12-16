@@ -3,6 +3,7 @@ from functools import lru_cache
 from ren.context import DEBUG, DOT_TILE
 from ren.engine import pattern, rules
 from ren.engine.pattern import Gate, pat, rewrite
+from ren.engine.realize import bind_alloc
 from ren.engine.rules.simplify import simplify_graph
 from ren.ir import Op
 from ren.ir.node import Node
@@ -16,14 +17,12 @@ _kernelize_rules = rules.bufferize_to_store + rules.buffer_views + rules.copy + 
 def _schedule_function(body: Node, tile_size: int) -> tuple[Node, tuple[tuple[int, RingSpec, Domain], ...]]:
     prepared = _prepare_body(body)
     outputs = []
-    for store in prepared.src:
-        target, value = store.src
+    for value in prepared.src:
         assert value.ring is not None and value.domain is not None, "function output missing ring/domain metadata"
-        outputs.append((target.arg.slot, value.ring, value.domain))
+        outputs.append((value.base.arg.slot, value.ring, value.domain))
     # Simplification can introduce new temporaries in this scope.
     body = rewrite(prepared, rules.number_allocs(), bottom_up=True)
-    linear, _ = _schedule_body(body, tile_size)
-    return linear, tuple(outputs)
+    return _schedule_body(body, tile_size), tuple(outputs)
 
 
 def _schedule_calls() -> pattern.RuleSet:
@@ -61,14 +60,14 @@ def _prepare_body(root: Node) -> Node:
 
 
 @lru_cache(maxsize=256)
-def _schedule_body(root: Node, tile_size: int) -> tuple[Node, tuple[Node, ...]]:
+def _schedule_body(root: Node, tile_size: int) -> Node:
     # First decide materialization boundaries, then lower them to STORE/AFTER.
     root = rules.bufferize(root)
     root = rewrite(root, _kernelize_rules, name="kernelize")
     root = root.map(rules.prepare_kernel, enter_calls=True)
     root = rules.fuse_dots(root, tile_size)
 
-    return Node(Op.LINEAR, src=tuple(node for node in root.toposort() if node.op is Op.CALL)), root.src
+    return Node(Op.LINEAR, src=tuple(node for node in root.toposort() if node.op is Op.CALL))
 
 
 def schedule(root: Node) -> tuple[Node, dict[Node, Node]]:
@@ -76,17 +75,16 @@ def schedule(root: Node) -> tuple[Node, dict[Node, Node]]:
     assert root.op is Op.SINK, f"schedule expects SINK root, got {root.op}"
 
     original_outputs = root.src
-    outputs = tuple(value.bufferize() if value._device is not None and not value.has_buffer_identity else value for value in original_outputs)
-    root = _prepare_body(root.replace(src=outputs))
-    prepared_outputs = root.src
+    root = rules.store_outputs(_prepare_body(root), root.src)
+    if any(n.view_offset is not None for n in root.src):
+        root = rewrite(root, rules.buffer_views, name="output_views")
+    allocs = {out.storage_base for out in root.src if out.storage_base.op is Op.ALLOC}
+    root = root.substitute({alloc: bind_alloc(alloc) for alloc in allocs})
     bindings: list[Node] = []
-    body = rewrite(root, rules.capture(bindings), bottom_up=True, name="export")
-    linear, output_nodes = _schedule_body(body, DOT_TILE.value)
-    # Result buffers outlive this schedule.
-    held = {value.storage_base for value in output_nodes}
-    root = rewrite(Node.sink(linear, *output_nodes), rules.instantiate(bindings, held), name="instantiate")
-    root = rewrite(root, rules.resolve_calls, name="resolve_calls")
-    linear, output_nodes = root.src[0], root.src[1:]
+    body = rewrite(root, rules.capture(bindings, outputs=root.src), bottom_up=True, name="export")
+    linear = _schedule_body(body, DOT_TILE.value)
+    linear = rewrite(linear, rules.instantiate(bindings), name="instantiate")
+    linear = rewrite(linear, rules.resolve_calls, name="resolve_calls")
     calls = (node for node in linear.toposort() if node.op is Op.CALL)
     linear = Node(Op.LINEAR, src=tuple(call.body.call(*(arg.buffer_binding for arg in call.inputs)) for call in calls))
     if DEBUG:
@@ -97,10 +95,7 @@ def schedule(root: Node) -> tuple[Node, dict[Node, Node]]:
         print(f"schedule: ops={len(linear.src)}")
 
     outputs: dict[Node, Node] = {}
-    for original, prepared, value in zip(original_outputs, prepared_outputs, output_nodes, strict=True):
-        ring, domain = prepared.ring, prepared.domain
-        assert ring is not None and domain is not None, "materialized output missing ring/domain metadata"
-        # Return constants directly without changing storage needed by execution.
-        base = prepared.base
-        outputs[original] = (base if base.op is Op.CONST else value.buffer_binding).as_ring(ring, domain)
+    for original, value in zip(original_outputs, root.src, strict=True):
+        assert value.ring is not None and value.domain is not None, "materialized output missing ring/domain metadata"
+        outputs[original] = value.buffer_binding.as_ring(value.ring, value.domain)
     return linear, outputs

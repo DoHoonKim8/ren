@@ -248,7 +248,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
             return Node.const(val).as_ring(ring, self.domain or Domain.COEFF)
         return Node.const(val, self.dtype)
 
-    def as_ring(self, ring: RingSpec, domain: Domain | None) -> Node:
+    def as_ring(self, ring: RingSpec, domain: Domain | None = None) -> Node:
         """Attach polynomial ring/domain semantics and the ring's coefficient dtype."""
         if self.op is Op.AS_RING:
             return self.replace(arg=(ring, domain))

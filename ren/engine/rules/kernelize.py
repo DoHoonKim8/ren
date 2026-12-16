@@ -9,6 +9,9 @@ from .lowering import lower_ops, strip_ring
 from .ring_lowering import analyze_ring_lowering, lower_ring
 
 
+_storage_ops = GroupOp.Defines | {Op.BUFFER_VIEW}
+
+
 def add_buffer(bindings: dict[Node, tuple[Node, Node]], dep: Node) -> Node:
     """Add a buffer argument and return its parameter, preserving all producer dependencies."""
     buf = dep.base
@@ -40,12 +43,12 @@ def _parameterize(bindings: dict[Node, tuple[Node, Node]]) -> RuleSet:
     def handle_after(after: Node) -> Gate | None:
         if after._device is None:
             raise RuntimeError("AFTER at a kernel boundary requires storage")
-        if after.base.op in GroupOp.Defines | {Op.BUFFER_VIEW}:
+        if after.base.op in _storage_ops:
             return parameter(after)
         return None
 
     return rules([
-        (pat.node(GroupOp.Defines | {Op.BUFFER_VIEW}), parameter),
+        (pat.node(_storage_ops), parameter),
         (pat.after(Op.AFTER), handle_after),
     ])
 
@@ -54,7 +57,7 @@ def _split_store(store: Node) -> Node | None:
     """Turn a STORE into a compute or copy CALL, with the output buffer in slot 0."""
     target = store.src[0]
     out_buf = (target.src[0] if target.op is Op.INDEX else target).base
-    if out_buf.op not in GroupOp.Defines:
+    if out_buf.op not in _storage_ops:
         return None
 
     bindings: dict[Node, tuple[Node, Node]] = {}

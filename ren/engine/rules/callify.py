@@ -1,4 +1,4 @@
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from itertools import count
 
 from ren.engine.pattern import Gate, RuleSet, pat, rewrite, rules
@@ -14,10 +14,15 @@ def number_allocs() -> RuleSet:
     return rules([(_alloc, lambda alloc: Gate(alloc.replace(arg=ParamArg(next(slots), alloc.arg.size, alloc.arg.device))))])
 
 
-def capture(bindings: list[Node]) -> RuleSet:
+def capture(bindings: list[Node], *, outputs: tuple[Node, ...] = ()) -> RuleSet:
     """Lift concrete storage into call arguments and number temporaries within this body."""
 
-    def bind(node: Node) -> Gate:
+    destinations = {out.storage_base for out in outputs}
+
+    def bind(node: Node) -> Gate | None:
+        # Forwarding must see reads through views of a destination.
+        if node.op is Op.BUFFER_VIEW and node.storage_base in destinations:
+            return None
         slot = len(bindings)
         bindings.append(node)
         return Gate(Node.param(slot, node))
@@ -25,12 +30,8 @@ def capture(bindings: list[Node]) -> RuleSet:
     return rules([(pat(Op.BUFFER).unwrap(Op.BUFFER_VIEW, outer="node"), bind)]) + number_allocs()
 
 
-def instantiate(sources: Sequence[Node], held: Collection[Node] = ()) -> RuleSet:
-    """Bind a scheduled body to the arguments of one call.
-
-    Give each held ALLOC a dedicated buffer and each remaining ALLOC a fresh
-    identity for the memory planner.
-    """
+def instantiate(sources: Sequence[Node]) -> RuleSet:
+    """Bind local parameters and give each temporary a fresh identity for this call."""
 
     def bind_param(param: Node) -> Gate:
         slot = param.arg.slot
@@ -42,8 +43,7 @@ def instantiate(sources: Sequence[Node], held: Collection[Node] = ()) -> RuleSet
         return Gate(source)
 
     def bind_alloc(alloc: Node) -> Gate:
-        make = Node.new_buffer if alloc in held else Node.alloc
-        return Gate(make(alloc.device, alloc.size, alloc.dtype))
+        return Gate(Node.alloc(alloc.device, alloc.size, alloc.dtype))
 
     return rules([(_param, bind_param), (_alloc, bind_alloc)])
 

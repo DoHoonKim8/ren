@@ -227,6 +227,29 @@ def test_constant_output_preserves_materialized_consumer(dtype, source):
     assert list(coefficients.node.base.as_typed_buffer()) == [7, 0, 0, 0]
 
 
+def test_cancelled_roundtrip_reuses_input_but_clone_keeps_its_own_storage():
+    x = Poly([1, 2, 3, 4], large_prime_ring(4)).realize()
+    result = x.ntt().intt()
+    clone = result.clone()
+    realize(result, clone)
+
+    assert result.node.buffer is x.node.buffer
+    assert clone.node.buffer is not x.node.buffer
+    assert clone.tolist() == x.tolist()
+
+
+def test_folded_output_keeps_its_device_and_stays_constant_for_consumers():
+    x = Poly([1, 2, 3, 4], large_prime_ring(4)).realize()
+    scalar, other = x - x + 2, x * 0 + 2
+    scaled = x * scalar
+    realize(scalar, other, scaled)
+
+    assert scalar.device == x.device and scalar.tolist() == [2, 0, 0, 0]
+    assert scalar.node.buffer is other.node.buffer
+    assert scaled.domain is Domain.COEFF
+    assert scaled.tolist() == [2, 4, 6, 8]
+
+
 def test_deferred_materialization_reuses_requested_output():
     ring = RingSpec(n=4, moduli=(17, 97))
     x = Poly([1, 2, 3, 4], ring).realize()
@@ -240,6 +263,42 @@ def test_deferred_materialization_reuses_requested_output():
     realize(output, consumer)
     assert output.tolist() == [0, 7, 0, 0]
     assert consumer.tolist() == [1, 9, 3, 4]
+
+
+def test_nested_clone_does_not_copy_a_shared_expression():
+    x = Poly([1, 2, 3, 4], large_prime_ring(4)).realize()
+    y = x + 1
+    result = y.clone() + y * 2
+    linear, _ = schedule(Node.sink(result.node))
+    assert all(call.body.op is not Op.COPY for call in linear.src)
+    assert result.tolist() == [6, 6, 9, 12]
+
+
+@pytest.mark.parametrize("increment", [0, 1], ids=["copy", "compute"])
+def test_write_through_realized_quotient_view(increment):
+    ring = RingSpec(n=4, moduli=(17, 97, 113))
+    dst = Poly([5, 6, 7, 8], ring).realize()
+    first_limb = dst.tobytes()[: ring.n * ring.dtype.itemsize]
+    view = dst.to_quotient_ring(ring[1:]).realize()
+    src = Poly([4, 3, 2, 1], ring[1:]).realize()
+    value = src + increment if increment else src
+
+    result = Poly(view.node.after(view.node.store(value.node))).realize()
+    assert result.tolist() == [4 + increment, 3, 2, 1]
+    assert dst.tobytes() == first_limb + result.tobytes()
+
+
+def test_forwarding_preserves_reads_from_a_destination_view():
+    ring = RingSpec(n=4, moduli=(17, 97, 113))
+    x = Poly([1, 2, 3, 4], ring).realize()
+    dst = Poly([5, 6, 7, 8], ring).ntt().realize()
+    old = dst.to_quotient_ring(ring[1:]).realize()
+    value = x.ntt()
+    summed = value.to_quotient_ring(ring[1:]) + old
+    changed = Poly(dst.node.after(dst.node.store(value.node)))
+    realize(summed, changed)
+    assert summed.tolist() == [6, 8, 10, 12]
+    assert changed.tolist() == [1, 2, 3, 4]
 
 
 def test_overwriting_a_clone_preserves_the_shared_value():
@@ -270,11 +329,12 @@ def test_jointly_realized_clone_has_independent_storage(quotient):
     assert source.tolist() == [1, 2, 3, 4]
 
 
-def test_function_shares_ntt_with_rotated_output():
+@pytest.mark.parametrize("decorate", [lambda fn: fn, function], ids=["eager", "function"])
+def test_shared_ntt_with_rotated_output(decorate):
     ring = RingSpec(n=4, moduli=(17, 97))
     x = Poly([1, 2, 3, 4], ring).realize()
 
-    @function
+    @decorate
     def transform(x):
         y = x.ntt()
         return y, y.rotate(1)
@@ -494,6 +554,42 @@ def test_copy_preserves_domain_through_scheduling(input_domain):
 
 
 class TestToRingView:
+    def test_view_returned_before_its_source(self):
+        ring = RingSpec(n=4, moduli=(17, 97, 113))
+        x = Poly([1, 2, 3, 4], ring).realize()
+        source = x + x
+        view = source.to_quotient_ring(ring[1:])
+        incremented = source + 1
+        linear, _ = schedule(Node.sink(view.node, source.node, incremented.node))
+        assert all(call.body.op is not Op.COPY for call in linear.src)
+
+        realize(view, source, incremented)
+        assert incremented.tolist() == [3, 4, 6, 8]
+        assert view.tolist() == source.tolist() == [2, 4, 6, 8]
+        assert view.node.buffer.base is source.node.buffer
+        assert view.node.buffer.offset == ring.n * ring.dtype.itemsize
+
+    def test_view_of_ntt_reuses_transform_storage(self):
+        ring = RingSpec(n=4, moduli=(17, 97, 113))
+        x = Poly([1, 2, 3, 4], ring).realize()
+        view = x.ntt().to_quotient_ring(ring[1:]).realize()
+
+        assert view.node.buffer.base.nbytes == ring.nbytes
+        assert view.node.buffer.offset == ring.n * ring.dtype.itemsize
+        assert view.tolist() == [1, 2, 3, 4]
+
+    def test_output_view_keeps_write_dependency(self):
+        ring = RingSpec(n=4, moduli=(17, 97, 113))
+        x = Poly([1, 2, 3, 4], ring).realize()
+        dst = Poly([0] * ring.n, ring).realize()
+        view = x.to_quotient_ring(ring[1:])
+
+        result = Poly(view.node.after(dst.node.store(x.node))).realize()
+
+        assert result.is_realized
+        assert result.node.buffer.base is x.node.buffer
+        assert dst.tolist() == [1, 2, 3, 4]
+
     def test_to_ring_buffer_view(self):
         # Create rings where smaller is a prefix of larger
         large_ring = large_prime_ring(4)

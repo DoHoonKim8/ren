@@ -124,7 +124,7 @@ def test_function_rejects_missing_parameter():
     source = Node.new_buffer("python", ring.storage_size, ring.dtype)
     param = Node.param(0, source).as_ring(ring, Domain.COEFF)
     with pytest.raises(RuntimeError, match="missing argument for parameter 0"):
-        schedule(Node.sink(source.as_ring(ring, None).after(Node.sink(param + 1).call())))
+        schedule(Node.sink(source.as_ring(ring).after(Node.sink(param + 1).call())))
 
 
 def test_function_calls_compose():

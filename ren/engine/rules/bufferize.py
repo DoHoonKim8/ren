@@ -14,16 +14,18 @@ def _realize_conversion(n: Node) -> Iterator[Node]:
         yield from (s for s in n.src if s.base.op not in GroupOp.AlwaysRealized - {Op.CONST})
 
 
-def _realize_outputs(n: Node) -> Iterator[Node]:
-    for output in n.src:
-        if output.op is Op.STORE:
-            output = output.src[1]
-        if output._device is not None and output.base.op not in GroupOp.AlwaysRealized:
-            yield output
+_output_store = rules([
+    (
+        pat.out(
+            Op.AFTER,
+            (pat.dst(Op.AS_RING, (pat(GroupOp.Defines),)), pat.dst.store(pat.value)),
+        ).unwrap((Op.AS_RING, Op.BUFFER_VIEW)),
+        lambda out, dst, value: (out, dst, value),
+    ),
+])
 
 
 _collect_realize = rules([
-    (pat.n(Op.SINK), _realize_outputs),
     (pat(Op.BUFFERIZE, pat.x), lambda x: (x,) if x.base.op not in GroupOp.AlwaysRealized else None),
     (pat.n(GroupOp.Conversion), _realize_conversion),
     (pat.n(Op.CONTIGUOUS), lambda n: (n,)),
@@ -36,10 +38,17 @@ _collect_realize = rules([
 def bufferize(root: Node) -> Node:
     """Mark values that need buffers, choose their devices, and reuse output buffers where possible.
 
-    In SINK(ADD(NTT(x), y)), both ADD and NTT need buffers. Materialize x first
-    if it has no buffer for NTT to read. ADD can use a constant y directly.
+    In STORE(dst, ADD(NTT(x), y)), NTT needs a buffer. Materialize x first
+    if it has no buffer for NTT to read. ADD writes directly to dst.
     """
     realize: set[Node] = set()
+    # Only an output store can supply its destination to other consumers.
+    for output in root.src:
+        if (store := _output_store.match(output)) is not None:
+            _, _, value = store
+            if not value.has_buffer_identity and value.base.op not in GroupOp.AlwaysRealized:
+                realize.add(value)
+
     nodes = root.toposort()
     for node in nodes:
         if (candidates := _collect_realize.match(node)) is not None:
@@ -60,7 +69,6 @@ def bufferize(root: Node) -> Node:
         (pat(Op.STORE, (pat.dst, pat.x)), lambda dst, x: dst.store(mark(x)) if uses[x] > 1 else None),
         (pat.n(Op.AFTER), lambda n: n.replace(src=(mark(n.src[0]), *n.src[1:]))),
         (pat.n(Op.CALL), lambda n: n.body.call(*map(mark, n.inputs))),
-        (pat.n(Op.SINK), lambda n: n.replace(src=tuple(mark(s) if s._device is not None else s for s in n.src))),
         (
             pat.n(GroupOp.Elementwise | GroupOp.Conversion | GroupOp.Ring | {Op.AS_RING, Op.CONTIGUOUS}),
             lambda n: n.replace(src=tuple(map(mark, n.src))),
@@ -69,7 +77,7 @@ def bufferize(root: Node) -> Node:
     root = rewrite(root, insert, bottom_up=True, name="bufferize")
     if any((n.op is Op.BUFFERIZE or n in realize) and n._device is None for n in nodes):
         root = rewrite(root, _place_buffers, bottom_up=True, name="place_buffers")
-    return _forward_call_outputs(root)
+    return _forward_outputs(root)
 
 
 def _place_inputs(n: Node) -> Node | None:
@@ -90,48 +98,33 @@ def _place_inputs(n: Node) -> Node | None:
 _place_buffers = rules([(pat.n(), _place_inputs)])
 
 
-_output_store = rules([
-    (pat.dst(Op.PARAM).store(pat.value(Op.BUFFERIZE)), lambda dst, value: (dst, value)),
-    (pat(Op.AFTER, (pat(Op.ALLOC).unwrap(Op.AS_RING, outer="dst"), pat.dst.store(pat.value(Op.BUFFERIZE)))), lambda dst, value: (dst, value)),
-])
-
-
-def _forward_call_outputs(root: Node) -> Node:
-    """Write a shared value directly into a function output or clone when its other consumers can read it there."""
+def _forward_outputs(root: Node) -> Node:
+    """Let other consumers read a shared value from its output buffer."""
     inputs = list(root.src)
-    stores: dict[Node, tuple[Node, Node, Node]] = {}
+    stores: dict[Node, tuple[Node, Node]] = {}
     for i, item in enumerate(root.src):
         if (store := _output_store.match(item)) is None:
             continue
-        target, value = store
-        if target.base not in stores and target.device == value._device:
-            stores[target.base] = (item, target, value)
+        output, dst, value = store
+        # Several output views can refer to the same store.
+        if value.op is Op.BUFFERIZE and dst.device == value._device and (dst.base not in stores or stores[dst.base][0] is output):
+            stores[dst.base] = (output, value)
             inputs[i] = value
     if not stores:
         return root
 
-    # Writing to a clone must leave the returned source and its views intact.
-    returned_storage: set[Node] = set()
-    for output in root.src:
-        value = output.storage_base
-        while value.op in {Op.BUFFERIZE, Op.CONTIGUOUS} or value.view_offset is not None:
-            returned_storage.add(value)
-            value = value.src[0].storage_base
-
-    # Ignore each output store's own reference to its destination. Any remaining
-    # reference can read or overwrite that buffer independently.
+    # Ignore the destination's own store. Any other reference can read or overwrite it independently.
     referenced = Node.sink(*inputs).toposort()
     placed: dict[Node, Node] = {}
-    for base, (item, target, value) in stores.items():
-        if base in referenced or value in returned_storage or value in placed:
-            continue
-        assert value.ring is not None
-        placed[value] = target.as_ring(value.ring, value.domain).after(target.store(value.src[0]))
-        placed[item] = value
+    for base, (output, value) in stores.items():
+        if base not in referenced and value not in placed:
+            dst = output.src[0]
+            placed[value] = dst.after(dst.store(value.src[0]))
+            placed[output] = value
     if not placed:
         return root
-    forward = rules([(pat.n({Op.STORE, Op.AFTER, Op.BUFFERIZE}), lambda n: placed.get(n))])
-    return rewrite(root, forward, bottom_up=True, name="forward_call_outputs")
+    forward = rules([(pat.n({Op.AFTER, Op.BUFFERIZE}), lambda n: placed.get(n))])
+    return rewrite(root, forward, bottom_up=True, name="forward_outputs")
 
 
 def _to_store(b: Node, x: Node) -> Node | None:
@@ -177,3 +170,33 @@ def _buffer_view(n: Node) -> Node | None:
 
 
 buffer_views = rules([(pat.n(Op.TO_RING), _buffer_view)])
+
+
+def _store_output(n: Node, outputs: set[Node], bound: dict[Node, Node]) -> Node:
+    if n.has_buffer_identity or n._device is None:
+        return n
+    if n.op is Op.CONTIGUOUS:
+        return _store_output(n.src[0], outputs, bound)
+    if n.op is Op.AFTER:
+        return n.replace(src=(_store_output(n.src[0], outputs, bound), *n.src[1:]))
+    if n.view_offset is not None:
+        # Keep a view of a transform, but let elementwise expressions compute just the requested limbs.
+        base = n.src[0]
+        if base in outputs or base in (_collect_realize.match(base) or ()):
+            return n.replace(src=(_store_output(base, outputs, bound),))
+    if n not in bound:
+        value = n.src[0] if n.op is Op.BUFFERIZE else n
+        bound[n] = value.clone(n.device)
+    return bound[n]
+
+
+def store_outputs(root: Node, requested: tuple[Node, ...]) -> Node:
+    """Store the resolved results, reusing existing buffers and views."""
+    # Folding x - x loses the device. Place only the requested output so other uses stay inline.
+    src = tuple(
+        value.bufferize(original.device) if value._device is None and original._device is not None else value
+        for value, original in zip(root.src, requested, strict=True)
+    )
+    outputs = set(src)
+    bound: dict[Node, Node] = {}
+    return root.replace(src=tuple(_store_output(n, outputs, bound) for n in src))
