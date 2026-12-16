@@ -85,8 +85,10 @@ specialized = _storage + rules([
     (pat.n(Op.RESCALE, (pat.x(Op.PARAM),)), lambda n, x: isinstance(n.arg, RingSpec) and n.dtype is x.dtype is n.arg.dtype),
     (pat.n(Op.TO_RING, (pat.x(Op.PARAM),)), lambda n, x: isinstance(n.arg, ToRingArg) and n.dtype is x.dtype is n.arg.ring.dtype),
     (
-        pat.n(Op.TO_RNS, (pat(Op.PARAM, dtype=dtypes.uint32),)),
-        lambda n: isinstance(n.arg, ToRnsArg) and n.arg.limb_count > 0 and n.dtype is n.arg.ring.dtype,
+        pat.n(Op.TO_RNS, (pat.x(Op.PARAM, dtype=dtypes.uint32),)),
+        lambda n, x: (
+            isinstance(n.arg, ToRnsArg) and n.arg.limb_count > 0 and x.size == n.arg.ring.n * n.arg.limb_count and n.dtype is n.arg.ring.dtype
+        ),
     ),
     (pat.n(Op.FROM_RNS, (pat(Op.PARAM),), dtype=dtypes.uint32), lambda n: n.arg is None),
     (pat.n(Op.PARAM, (), dtype=dtypes.uint64), lambda n: n.is_scalar_param or None),
