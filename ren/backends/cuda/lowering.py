@@ -5,17 +5,10 @@ from ren.dtype import DType, dtypes
 from ren.engine.pattern import RuleSet, rules
 from ren.ir import Node, Op
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
-from ren.ring import Residue
 from ren.tables import Tables
 
 from .kernels import load_kernel
 from .ntt import _build_merge_ntt_schedule, _build_radix8_ntt_schedule
-
-
-_RESIDUE_MODE = {
-    Residue.NONNEGATIVE: "RenResidueMode::Nonnegative",
-    Residue.BALANCED: "RenResidueMode::Balanced",
-}
 
 
 def _tpl(name: str, *args: str) -> str:
@@ -56,33 +49,6 @@ def _lower_ntt(kernel: Node, out: Node, node: Node, *, arch: str) -> Node:
         calls.append(call)
         src = out
     return Node.linear(*calls)
-
-
-def _lower_to_ring(kernel: Node, out: Node, node: Node) -> Node:
-    tables = Tables(kernel.arg.device)
-    src_ring, dst_ring = kernel.arg.ring, node.arg.ring
-    src = node.src[0]
-    n = src_ring.n
-    num_src, num_dst = len(src_ring.moduli), len(dst_ring.moduli)
-    name_args = src_ring.dtype.name, f"{num_src}ULL", f"{num_dst}ULL", _RESIDUE_MODE[node.arg.residue]
-
-    bc = tables.base_change(src_ring, dst_ring)
-    dst_rt = tables.ring(dst_ring)
-    if num_dst > num_src and dst_ring.moduli[:num_src] == src_ring.moduli:
-        # Prefix extension keeps the existing limbs and synthesizes the new
-        # ones with Montgomery tables.
-        name = _tpl("ren_rns_prefix_extend", *name_args)
-        args = (src, out, _u64(n), dst_rt.primes, dst_rt.mont_p_inv, bc.inv_src, bc.mi_r2_scaled, bc.prod_r2_scaled)
-        return Node.linear(program(load_kernel("rns_ops.cu"), name, args, outs=(1,), threads=n * num_dst))
-
-    # General base change may mix copied limbs and lifted limbs, so the
-    # kernel receives both the shared-prime index map and the full CRT
-    # tables for the remaining destinations.
-    src_rt = tables.ring(src_ring)
-    name = _tpl("ren_base_change_coeff", *name_args)
-    mont = (src_rt.primes, dst_rt.primes, src_rt.mont_p_inv, dst_rt.mont_p_inv)
-    args = (src, out, _u64(n), *mont, bc.dst_src_indices, bc.inv_src, bc.mi_r2_scaled, bc.prod_r2_scaled)
-    return Node.linear(program(load_kernel("base_change.cu"), name, args, outs=(1,), threads=n))
 
 
 def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
@@ -161,7 +127,6 @@ def _lower_rescale(kernel: Node, out: Node, node: Node) -> Node:
 
 _base_rules = rules([
     (specialized(Op.RESCALE), _lower_rescale),
-    (specialized(Op.TO_RING), _lower_to_ring),
     (specialized(Op.RANDOM), _lower_random),
 ])
 

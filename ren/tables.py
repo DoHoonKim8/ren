@@ -471,23 +471,16 @@ class RingTables:
 class BaseChangeTables:
     """Precomputed tables for RNS base conversion."""
 
-    __slots__ = ("_device", "_src", "_dst", "_dst_src_indices_host", "__dict__")
+    __slots__ = ("_device", "_src", "_dst", "__dict__")
 
     def __init__(self, device: str, src: RingSpec, dst: RingSpec):
         self._device = device
         self._src = src
         self._dst = dst
-        src_indices = {modulus: idx for idx, modulus in enumerate(src.moduli)}
-        missing = np.iinfo(np.uint32).max
-        self._dst_src_indices_host = _readonly_array(np.array([src_indices.get(modulus, missing) for modulus in dst.moduli], dtype=np.uint32))
 
     @property
     def device(self) -> str:
         return self._device
-
-    @cached_property
-    def dst_src_indices(self) -> Node:
-        return _to_device(self.device, self._dst_src_indices_host, dtypes.uint32)
 
     @cached_property
     def inv_src(self) -> Node:

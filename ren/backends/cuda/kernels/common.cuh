@@ -23,22 +23,6 @@ ren_bit_width_u64(unsigned long long p) {
 #endif
 }
 
-enum class RenResidueMode {
-  Balanced,
-  Nonnegative,
-};
-
-// Nonnegative mode: acc_float is the sum of t_i/p_i and is always >= 0 for the
-// lift paths that use this helper, so the plain (long long) cast is equivalent
-// to floor() and keeps the correction from overshooting into negatives.
-template <RenResidueMode Mode>
-__device__ __host__ __forceinline__ long long
-ren_residue_correction(double acc_float) {
-  if constexpr (Mode == RenResidueMode::Nonnegative)
-    return (long long)acc_float;
-  return llround(acc_float);
-}
-
 // Basic same-modulus arithmetic on already-reduced residues.
 template <typename T>
 __device__ __host__ __forceinline__ T ren_mod_add(T a, T b, T p) {

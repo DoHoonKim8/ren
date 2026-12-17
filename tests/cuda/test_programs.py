@@ -87,18 +87,6 @@ _mixed = RingSpec(N, (RING.moduli[0], RING.moduli[3]), dtype=RING.dtype)
 CASES = {
     "rescale_quotient": (_specialized(Op.RESCALE, RING[:3], arg=RING[:2], out_size=RING[:2].storage_size), "ren_rescale_quotient", N, 1),
     "rescale_mixed": (_specialized(Op.RESCALE, RING[:3], arg=_mixed, out_size=_mixed.storage_size), "ren_rescale_mixed", N, 1),
-    "to_ring_prefix": (
-        _specialized(Op.TO_RING, RING[:2], arg=ToRingArg(RING[:3]), out_size=RING[:3].storage_size),
-        "ren_rns_prefix_extend",
-        N * 3,
-        1,
-    ),
-    "to_ring_base_change": (
-        _specialized(Op.TO_RING, RING[:2], arg=ToRingArg(RING[2:], Residue.NONNEGATIVE), out_size=RING[2:].storage_size),
-        "ren_base_change_coeff",
-        N,
-        1,
-    ),
     "random_ternary": (_random(Ternary(N)), "ren_random_ternary", N, 0),
     "random_sparse_ternary": (_random(SparseTernary(N, h=4)), "ren_random_sparse_ternary", None, 0),
     "random_uniform_bounded": (_random(UniformBounded(N, bound=100)), "ren_random_uniform_bounded", N, 0),
@@ -112,6 +100,25 @@ def _lower(body: Node) -> tuple[Node, ...]:
     """Return the CUDA calls for this scheduled kernel."""
     call = body.call(*kernel_params(body.toposort()))
     return compile_linear(Node(Op.LINEAR, src=(call,))).src
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("target,mode", [(RING[:3], Residue.BALANCED), (RING[2:], Residue.NONNEGATIVE)], ids=["prefix", "base_change"])
+def test_to_ring_generates_one_thread_per_coefficient(target, mode, indexed, python_tables):
+    ring = RING[:2]
+    body = _specialized(Op.TO_RING, ring, arg=ToRingArg(target, mode), out_size=target.storage_size)
+    if indexed:
+        out, value = body.src[0].src
+        body = body.replace(src=(out.index(Node(Op.GIDX, dtypes.index)).store(value),))
+    (call,) = _lower(body)
+    sink, source = call.body.src
+    assert call.inputs == kernel_params(body.toposort())
+    assert set(call.body.arg.outs) == {0} and call.body.arg.threads == N
+    assert sink.arg.ring == ring[:1] and sink.arg.domain is Domain.COEFF
+    assert len(sink.src) == len(target.moduli)
+    assert all(n.op not in (Op.TO_RING, Op.TO_RNS, Op.FROM_RNS) for n in sink.toposort())
+    assert f"if (idx >= {N}ULL) return;" in source.arg
+    assert_matches_signature(call)
 
 
 @pytest.mark.parametrize("indexed", [False, True])

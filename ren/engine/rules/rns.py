@@ -1,13 +1,14 @@
-"""Build scalar kernels that convert between signed coefficient words and Montgomery RNS residues."""
+"""Build scalar kernels for RNS basis changes and conversions to and from signed coefficient words."""
 
 from dataclasses import replace
 
 from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
-from ren.engine.rules.modular import mod_add, mod_sub, mont_mul
+from ren.engine.rules.modular import mod_add, mod_sub, mont_mul, mont_reduce, shoup_mul
 from ren.ir import Node, Op
 from ren.ir.node import from_rns_limb_count
-from ren.ring import Domain
+from ren.montgomery import context
+from ren.ring import Domain, Residue, RingSpec
 from ren.tables import Tables
 
 
@@ -123,7 +124,76 @@ def _from_rns(kernel: Node, out: Node, conversion: Node) -> Node:
     return Node.linear(body.call(*inputs))
 
 
+def _weighted_sum(digits: list[Node], ring: RingSpec, q: int) -> Node:
+    """Evaluate a nonempty prefix of ordinary mixed-radix digits in Montgomery form modulo q."""
+    dtype = ring.dtype
+    ctx = context(dtype, q)
+    if len(digits) == 1:
+        return shoup_mul(digits[0], ctx.radix, q)
+
+    prime, pinv = Node.const(q, dtype), Node.const(ctx.p_inv, dtype)
+    wide = dtypes.uint64 if dtype is dtypes.uint32 else dtypes.uint128
+    # Factor i is (p0 ... p[i-1]) * R² mod q. One REDC per group leaves one factor R.
+    factor, bound = ctx.r2, 0
+    acc = None
+    groups = []
+    for digit, p in zip(digits, ring.moduli):
+        # Split before adding a term that could violate the REDC input bound.
+        maximum = (p - 1) * factor
+        if acc is not None and bound + maximum >= q * ctx.radix:
+            groups.append(mont_reduce(acc, prime, pinv))
+            acc, bound = None, 0
+        term = digit.cast(wide) * factor
+        acc = term if acc is None else acc + term
+        bound += maximum
+        factor = factor * p % q
+    assert acc is not None
+    result = mont_reduce(acc, prime, pinv)
+    for group in groups:
+        result = mod_add(result, group, prime)
+    return result
+
+
+def _to_ring(kernel: Node, out: Node, conversion: Node) -> Node | None:
+    """Recover Garner digits once per coefficient, then evaluate them in every new modulus."""
+    ring, target = kernel.arg.ring, conversion.arg.ring
+    if target.is_quotient_of(ring):
+        return None
+
+    inputs = (out, conversion.src[0])
+    dst, src = (Node.param(slot, arg) for slot, arg in enumerate(inputs))
+    idx = Node(Op.GIDX, dtypes.index)
+    rows = {p: src.index(idx + i * ring.n).load() for i, p in enumerate(ring.moduli)}
+    radix = 1 << (ring.dtype.itemsize * 8)
+    negative = Node.const(0, dtypes.bool) if conversion.arg.residue is Residue.BALANCED else None
+    digits: list[Node] = []
+    prefix = 1
+    for p, row in rows.items():
+        # Shoup accepts the full word returned by mod_sub, even for an unreduced input.
+        delta = mod_sub(row, _weighted_sum(digits, ring, p), Node.const(p, ring.dtype)) if digits else row
+        digit = shoup_mul(delta, pow(prefix * radix, -1, p), p)
+        digits.append(digit)
+        prefix *= p
+        if negative is not None:
+            # The digits of Q // 2 are p_i // 2. The highest differing digit decides the sign.
+            negative = digit.eq(p // 2).where(negative, digit > p // 2)
+
+    stores = []
+    for j, q in enumerate(target.moduli):
+        if q in rows:
+            value = rows[q]
+        else:
+            value = _weighted_sum(digits, ring, q)
+            if negative is not None:
+                correction = Node.const(ring.q * radix % q, ring.dtype)
+                value = negative.where(mod_sub(value, correction, Node.const(q, ring.dtype)), value)
+        stores.append(dst.index(idx + j * ring.n).store(value))
+    body = kernel.replace(src=tuple(stores), arg=replace(kernel.arg, ring=ring[:1], domain=Domain.COEFF))
+    return Node.linear(body.call(*inputs))
+
+
 rns_lowerings = rules([
+    (pat.kernel.sink(pat.out(Op.PARAM).unwrap(Op.INDEX).store(pat.conversion(Op.TO_RING))), _to_ring),
     (pat.kernel.sink(pat.out(Op.PARAM).unwrap(Op.INDEX).store(pat.conversion(Op.TO_RNS))), _to_rns),
     (pat.kernel.sink(pat.out(Op.PARAM).unwrap(Op.INDEX).store(pat.conversion(Op.FROM_RNS))), _from_rns),
 ])

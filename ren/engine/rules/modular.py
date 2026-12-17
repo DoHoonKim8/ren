@@ -15,18 +15,36 @@ def mod_add(a: Node, b: Node, p: Node) -> Node:
 
 
 def mod_sub(a: Node, b: Node, p: Node) -> Node:
-    """Return (a - b) mod p for 0 <= a, b < p."""
+    """Return a word congruent to a - b for b < p, canonical when a < p as well.
+
+    For an unreduced word a >= p the selected branch is always a - b, which fits in a word.
+    """
     return (a < b).where(a + p - b, a - b)
+
+
+def mont_reduce(product: Node, p: Node, p_inv: Node) -> Node:
+    """product / R mod p for a double-word product below p*R and p < R/2."""
+    word, wide = p.dtype, product.dtype
+    correction = product.cast(word) * p_inv
+    total = product + correction.cast(wide) * p.cast(wide)
+    r = (total >> (word.itemsize * 8)).cast(word)
+    return (r < p).where(r, r - p)
 
 
 def mont_mul(a: Node, b: Node, p: Node, p_inv: Node) -> Node:
     """a * b / R mod p for a*b < p*R and p < R/2, where R = 2^word_bits."""
-    word = a.dtype
-    wide = dtypes.uint64 if word is dtypes.uint32 else dtypes.uint128
-    product = a.cast(wide) * b.cast(wide)
-    correction = product.cast(word) * p_inv
-    total = product + correction.cast(wide) * p.cast(wide)
-    r = (total >> (word.itemsize * 8)).cast(word)
+    wide = dtypes.uint64 if a.dtype is dtypes.uint32 else dtypes.uint128
+    return mont_reduce(a.cast(wide) * b.cast(wide), p, p_inv)
+
+
+def shoup_mul(a: Node, factor: int, p: int) -> Node:
+    """Multiply any word by a constant modulo p < R/2, without a runtime division."""
+    bits = a.dtype.itemsize * 8
+    wide = dtypes.uint64 if a.dtype is dtypes.uint32 else dtypes.uint128
+    c = factor % p
+    # The quotient estimate is low by at most one, so the remainder fits in a word.
+    h = ((a.cast(wide) * ((c << bits) // p)) >> bits).cast(a.dtype)
+    r = a * c - h * p
     return (r < p).where(r, r - p)
 
 

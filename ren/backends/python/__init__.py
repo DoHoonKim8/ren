@@ -1,4 +1,3 @@
-import math
 import os
 import operator
 from collections.abc import Sequence
@@ -12,11 +11,11 @@ from ren.allocator import Allocator, BufferSpec
 from ren.backend import Backend
 from ren.dtype import DType, dtypes, to_np_dtype
 from ren.engine.pattern import pat, rules
-from ren.ir import Node, Op, ToRingArg
+from ren.ir import Node, Op
 from ren.ir.call import linearize
 from ren.backends.python.random import rand
 from ren.random import ChaChaRng
-from ren.ring import Residue, RingSpec
+from ren.ring import RingSpec
 from ren.tables import Tables
 
 
@@ -45,7 +44,6 @@ _handlers = rules([
     (pat.n(Op.BITREVERSE), lambda n: (n.src, lambda k, src: _bit_reverse(src[0], n.arg))),
     (pat.n(Op.NTT), lambda n: (n.src, lambda k, src: k.backend._handle_ntt(k.ring, src[0]))),
     (pat.n(Op.INTT), lambda n: (n.src, lambda k, src: k.backend._handle_intt(k.ring, src[0]))),
-    (pat.n(Op.TO_RING), lambda n: (n.src, lambda k, src: k.backend._handle_to_ring(k.ring, n.arg, src[0]))),
     (pat.n(Op.RESCALE), lambda n: (n.src, lambda k, src: k.backend._handle_rescale(k.ring, n.arg, src[0]))),
     (pat.n(Op.RANDOM), lambda n: (n.src, lambda k, src: rand(n.arg, k.ring, key=src[0].tobytes(), stream_id=src[1], tables=k.backend.tables.dists))),
 ])
@@ -357,58 +355,6 @@ class PythonBackend(Backend):
             diff = qi_mp.sub(q_limb, b_in_q_rows[qi_idx])
             q_rows[qi_idx] = qi_mp.mul(diff, int(inv_prod_mont[qi_idx]))
         return q_rows.reshape(-1)
-
-    def _handle_to_ring(self, src_ring: RingSpec, arg: ToRingArg, operand: Any) -> np.ndarray:
-        dst_ring = arg.ring
-        if dst_ring.dtype is not src_ring.dtype:
-            raise ValueError(f"ring dtype mismatch: {src_ring.dtype} != {dst_ring.dtype}")
-
-        bc = self.tables.base_change(src_ring, dst_ring)
-        coeff_np_dtype = to_np_dtype(src_ring.dtype)
-        src_rows = self._rns_rows(operand, src_ring)
-        dst_src_indices = bc.dst_src_indices.as_typed_buffer()
-        missing = np.iinfo(np.uint32).max
-
-        dst_rows = np.empty((len(dst_ring.moduli), src_ring.n), dtype=coeff_np_dtype)
-        added_dst_indices: list[int] = []
-        for dst_idx, src_idx in enumerate(dst_src_indices):
-            src_idx = int(src_idx)
-            if src_idx == missing:
-                added_dst_indices.append(dst_idx)
-            else:
-                dst_rows[dst_idx] = src_rows[src_idx]
-
-        if added_dst_indices:
-            coeffs = self._reconstruct_coeffs_exact(
-                src_rows,
-                src_ring,
-                residue=arg.residue,
-            )
-            for dst_idx in added_dst_indices:
-                q = dst_ring.moduli[dst_idx]
-                dst_rows[dst_idx] = mont.context(src_ring.dtype, q).encode(coeffs)
-
-        return dst_rows.reshape(-1)
-
-    def _reconstruct_coeffs_exact(
-        self,
-        limbs_mont: np.ndarray,
-        ring: RingSpec,
-        *,
-        residue: Residue,
-    ) -> np.ndarray:
-        moduli = ring.moduli
-        decoded_rows = [np.asarray(mont.context(ring.dtype, prime).decode(limbs_mont[p_idx]), dtype=object) for p_idx, prime in enumerate(moduli)]
-        partial_prods, inverses = self.tables.ring(ring).crt_precompute
-        coeffs = np.zeros(limbs_mont.shape[1], dtype=object)
-        for i, (limb, prime) in enumerate(zip(decoded_rows, moduli)):
-            diff = (limb - coeffs % prime) % prime
-            coeffs += (inverses[i] * diff % prime) * partial_prods[i]
-
-        if residue is Residue.BALANCED:
-            q = math.prod(moduli)
-            coeffs = ((coeffs + q // 2) % q) - q // 2
-        return coeffs
 
     def _lift_limbs_mont(
         self,

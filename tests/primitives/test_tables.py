@@ -178,17 +178,6 @@ def test_parent_views_do_not_cross_dtype():
     assert prefix_rt.primes.dtype is dtypes.uint32
 
 
-def test_base_change_tables_dst_src_indices_metadata():
-    src_ring = RingSpec(n=N, moduli=(P1, P2, P3, P4))
-    dst_ring = RingSpec(n=N, moduli=(P0, P1, P3))
-
-    tables = Tables("python")
-    rt = tables.base_change(src_ring, dst_ring)
-
-    missing = np.iinfo(np.uint32).max
-    np.testing.assert_array_equal(_read_buf(rt.dst_src_indices), [missing, 0, 2])
-
-
 @pytest.mark.parametrize("dtype,bits", [(dtypes.uint32, 31), (dtypes.uint64, 63)])
 def test_base_change_r2_tables_match_exact_values(dtype, bits):
     primes = _ring(N, [bits] * 5, dtype=dtype).moduli
