@@ -128,12 +128,13 @@ def test_bconv_ntt_segment_lift_and_consumer(device):
 @pytest.mark.parametrize(
     "src,q",
     [
+        (RingSpec(8, (113,), dtypes.uint32), 17),
         (RingSpec(8, (17, 97), dtypes.uint32), 113),
         # The bound including the last digit is exactly q * 2**32.
         (RingSpec(8, (1494760049, 1944489473, 2131570321, 2105439569, 627088897), dtypes.uint32), 17),
         *((ring[:20], ring.moduli[-1]) for ring in (_ring(8, [31] * 21, dtype=dtypes.uint32), _ring(8, [63] * 21))),
     ],
-    ids=["one-group", "exact-limit", "many-u32", "many-u64"],
+    ids=["one-digit", "one-group", "exact-limit", "many-u32", "many-u64"],
 )
 def test_bconv_weighted_sum_delays_reduction_until_the_bound(src, q):
     radix = 1 << (8 * src.dtype.itemsize)
@@ -147,7 +148,7 @@ def test_bconv_weighted_sum_delays_reduction_until_the_bound(src, q):
         actual = eval_scalar(lambda *digits: rns._weighted_sum(list(digits), src, q), columns, src.dtype)
     assert actual == [v * radix % q for v in values]
     # Each REDC must consume the longest safe consecutive group, including the last partial group.
-    if len(src.moduli) == 2:
+    if len(src.moduli) <= 2:
         assert reduce.call_count == 1
     else:
         assert reduce.call_count > 1

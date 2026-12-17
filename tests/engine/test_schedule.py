@@ -968,6 +968,27 @@ def test_kernel_rejects_invalid_specialized_operation(build):
         lower_kernel(ast, PythonRenderer.supported_dtypes)
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize(
+    "src, input_size, output_size, message",
+    [
+        (RingSpec(4, (17,), dtypes.uint32), 4, 2, "ring degree mismatch"),
+        (RingSpec(2, (17,), dtypes.uint64), 2, 2, "ring dtype mismatch"),
+        (RingSpec(2, (17, 113), dtypes.uint32), 2, 2, "TO_RING input size"),
+        (RingSpec(2, (17,), dtypes.uint32), 2, 1, "TO_RING output size"),
+    ],
+)
+def test_kernel_rejects_incompatible_to_ring_parameters(src, input_size, output_size, message, indexed):
+    dst = RingSpec(2, (97,), dtypes.uint32)
+    source = Node(Op.PARAM, dst.dtype, arg=ParamArg(1, input_size, "python"))
+    output = Node(Op.PARAM, dst.dtype, arg=ParamArg(0, output_size, "python"))
+    target = output.index(Node(Op.GIDX, dtypes.index)) if indexed else output
+    value = Node(Op.TO_RING, dst.dtype, src=(source,), arg=ToRingArg(dst))
+    ast = Node.sink(target.store(value)).replace(arg=KernelInfo("python", src, Domain.COEFF))
+    with pytest.raises(ValueError, match=message):
+        spec.validate_kernel(tuple(ast.toposort()))
+
+
 def test_generated_spec_rejects_sink_as_index():
     ring = large_prime_ring(8)[:1]
     output, source = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]

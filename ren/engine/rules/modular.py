@@ -37,17 +37,6 @@ def mont_mul(a: Node, b: Node, p: Node, p_inv: Node) -> Node:
     return mont_reduce(a.cast(wide) * b.cast(wide), p, p_inv)
 
 
-def shoup_mul(a: Node, factor: int, p: int) -> Node:
-    """Multiply any word by a constant modulo p < R/2, without a runtime division."""
-    bits = a.dtype.itemsize * 8
-    wide = dtypes.uint64 if a.dtype is dtypes.uint32 else dtypes.uint128
-    c = factor % p
-    # The quotient estimate is low by at most one, so the remainder fits in a word.
-    h = ((a.cast(wide) * ((c << bits) // p)) >> bits).cast(a.dtype)
-    r = a * c - h * p
-    return (r < p).where(r, r - p)
-
-
 def lower_modular(nodes: Sequence[Node]) -> Node:
     ring = nodes[-1].arg.ring
     lowered: dict[Node, Node] = {}

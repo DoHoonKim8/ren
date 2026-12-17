@@ -4,12 +4,12 @@ from dataclasses import replace
 
 from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
-from ren.engine.rules.modular import mod_add, mod_sub, mont_mul, mont_reduce, shoup_mul
+from ren.engine.rules.modular import mod_add, mod_sub, mont_mul, mont_reduce
 from ren.ir import Node, Op
 from ren.ir.node import from_rns_limb_count
 from ren.montgomery import context
 from ren.ring import Domain, Residue, RingSpec
-from ren.tables import Tables
+from ren.tables import Tables, crt_precompute
 
 
 def _horner_step(acc: Node, word: Node, prime: Node, pinv: Node, r2: Node, radix: Node) -> Node:
@@ -128,9 +128,6 @@ def _weighted_sum(digits: list[Node], ring: RingSpec, q: int) -> Node:
     """Evaluate a nonempty prefix of ordinary mixed-radix digits in Montgomery form modulo q."""
     dtype = ring.dtype
     ctx = context(dtype, q)
-    if len(digits) == 1:
-        return shoup_mul(digits[0], ctx.radix, q)
-
     prime, pinv = Node.const(q, dtype), Node.const(ctx.p_inv, dtype)
     wide = dtypes.uint64 if dtype is dtypes.uint32 else dtypes.uint128
     # Factor i is (p0 ... p[i-1]) * R² mod q. One REDC per group leaves one factor R.
@@ -167,13 +164,13 @@ def _to_ring(kernel: Node, out: Node, conversion: Node) -> Node | None:
     radix = 1 << (ring.dtype.itemsize * 8)
     negative = Node.const(0, dtypes.bool) if conversion.arg.residue is Residue.BALANCED else None
     digits: list[Node] = []
-    prefix = 1
-    for p, row in rows.items():
-        # Shoup accepts the full word returned by mod_sub, even for an unreduced input.
-        delta = mod_sub(row, _weighted_sum(digits, ring, p), Node.const(p, ring.dtype)) if digits else row
-        digit = shoup_mul(delta, pow(prefix * radix, -1, p), p)
+    _, inverses = crt_precompute(ring.moduli)
+    for p, inverse in zip(ring.moduli, inverses):
+        prime, pinv = Node.const(p, ring.dtype), Node.const(context(ring.dtype, p).p_inv, ring.dtype)
+        delta = mod_sub(rows[p], _weighted_sum(digits, ring, p), prime) if digits else rows[p]
+        # As in FROM_RNS, the ordinary inverse removes the prefix and REDC removes the Montgomery factor.
+        digit = mont_mul(delta, Node.const(inverse, ring.dtype), prime, pinv)
         digits.append(digit)
-        prefix *= p
         if negative is not None:
             # The digits of Q // 2 are p_i // 2. The highest differing digit decides the sign.
             negative = digit.eq(p // 2).where(negative, digit > p // 2)
