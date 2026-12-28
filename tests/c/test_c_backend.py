@@ -14,7 +14,8 @@ from ren.engine.realize import link_linear, run_linear
 from ren.ir import Op
 from ren.ir.node import Node
 from ren.poly import Poly
-from ren.polydist import SparseTernary, Ternary, UniformBounded
+from ren.polydist import SparseTernary, Ternary, UniformBounded, UniformModQ
+from ren.random import ChaChaRng
 
 from tests.utils import _ring, eval_scalar, mixed_prime_ring, neg_convolve_naive, rand_int_arr
 
@@ -119,6 +120,15 @@ def test_random(dtype):
     assert set(draw(Ternary(64))) <= {-1, 0, 1}
     assert sorted(map(abs, draw(SparseTernary(64, 8)))) == [0] * 56 + [1] * 8
     assert set(draw(UniformBounded(64, 5))) <= set(range(-5, 6))
+
+
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+@pytest.mark.parametrize("dist", [Ternary(64), SparseTernary(64, 16), UniformBounded(64, 10), UniformModQ(64)], ids=lambda dist: type(dist).__name__)
+def test_random_matches_python(dtype, dist):
+    ring = mixed_prime_ring(64, dtype)
+    seed = bytes(range(ChaChaRng.seed_size))
+    expected, actual = (Poly.rand(dist, ring, rng=ChaChaRng(device, seed)) for device in ("python", "c"))
+    assert list(actual) == list(expected)
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
