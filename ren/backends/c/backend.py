@@ -26,7 +26,6 @@ class CBackend(Backend):
 
     def __init__(self) -> None:
         self._allocator = HostAllocator()
-        self._make_kernel_cache: dict[Node, CProgram] = {}
 
     @property
     def allocator(self) -> HostAllocator:
@@ -38,14 +37,13 @@ class CBackend(Backend):
     def finalize(self) -> None:
         return None
 
-    def make_kernel(self, body: Node) -> CProgram:
-        if (program := self._make_kernel_cache.get(body)) is None:
-            sink, _, binary = body.src
-            func = getattr(self._library(binary.arg), sink.arg.name)
-            func.argtypes = kernel_argtypes(body.arg.params)
-            func.restype = None
-            program = self._make_kernel_cache[body] = CProgram(func)
-        return program
+    @cache
+    def runtime(self, body: Node) -> CProgram:
+        sink, _, binary = body.src
+        func = getattr(self._library(binary.arg), sink.arg.name)
+        func.argtypes = kernel_argtypes(body.arg.params)
+        func.restype = None
+        return CProgram(func)
 
     @staticmethod
     @cache

@@ -1,5 +1,6 @@
 import operator
 from collections.abc import Sequence
+from functools import cache
 from typing import Any
 
 import numpy as np
@@ -166,7 +167,6 @@ class PythonBackend(Backend):
 
     def __init__(self) -> None:
         self._allocator = HostAllocator()
-        self._make_kernel_cache: dict[Node, PythonProgram] = {}
 
     @property
     def allocator(self) -> HostAllocator:
@@ -178,10 +178,9 @@ class PythonBackend(Backend):
     def finalize(self) -> None:
         return None
 
-    def make_kernel(self, body: Node) -> PythonProgram:
-        if (program := self._make_kernel_cache.get(body)) is None:
-            program = self._make_kernel_cache[body] = PythonProgram(self, body)
-        return program
+    @cache
+    def runtime(self, body: Node) -> PythonProgram:
+        return PythonProgram(self, body)
 
     def _rns_rows(self, data: Any, ring: RingSpec) -> np.ndarray:
         return np.asarray(data, dtype=to_np_dtype(ring.dtype)).reshape(len(ring.moduli), ring.n)

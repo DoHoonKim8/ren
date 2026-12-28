@@ -73,7 +73,6 @@ class CUDABackend(Backend):
         self.sm_count = cuda.device_get_sm_count(device_id)
         self._allocator = CUDAAllocator(self)
         self._block_size_cache: dict[tuple, int] = {}
-        self._make_kernel_cache: dict[Node, CUDAProgram] = {}
         if DEBUG >= 1:
             print(f"cuda backend init device={device} arch={self.arch}")
 
@@ -132,14 +131,13 @@ class CUDABackend(Backend):
         if self in CUDABackend._all_backends:
             CUDABackend._all_backends.remove(self)
 
-    def make_kernel(self, body: Node) -> CUDAProgram:
-        if (launch := self._make_kernel_cache.get(body)) is None:
-            info = body.arg
-            _, _, binary = body.src
-            func = self.function(*binary.arg)
-            grid, block = self._launch_dims(func, info.threads, info.shared_mem) if info.threads else (info.global_size, info.local_size)
-            launch = self._make_kernel_cache[body] = CUDAProgram(func, grid, block, info.shared_mem, self, kernel_argtypes(info.params))
-        return launch
+    @cache
+    def runtime(self, body: Node) -> CUDAProgram:
+        info = body.arg
+        _, _, binary = body.src
+        func = self.function(*binary.arg)
+        grid, block = self._launch_dims(func, info.threads, info.shared_mem) if info.threads else (info.global_size, info.local_size)
+        return CUDAProgram(func, grid, block, info.shared_mem, self, kernel_argtypes(info.params))
 
     @cache
     def function(self, cubin: bytes, name: bytes) -> Any:

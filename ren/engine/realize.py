@@ -143,8 +143,8 @@ def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:
         dst, src = call_buffers(call, bindings)
         dst.copy_from(src)
     else:
-        kernel = Device[call.device].make_kernel(body)
-        kernel(call_args(call, lambda src: resolve_buffer(src, bindings)))
+        runtime = Device[call.device].runtime(body)
+        runtime(call_args(call, lambda src: resolve_buffer(src, bindings)))
 
 
 def run_linear(linear: Node, bindings: Sequence[Buffer] = ()) -> None:

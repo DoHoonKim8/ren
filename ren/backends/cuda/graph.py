@@ -106,7 +106,7 @@ class CUDAGraphRunner:
                     operands = (dst,)
                 bindings = [(cuda.memcpy_node_arg(params, i), *dynamic[buf]) for i, buf in enumerate(operands) if buf in dynamic]
             else:
-                program = self.backend.make_kernel(call.body)
+                program = self.backend.runtime(call.body)
                 args = program.args(call_args(call, buffers.__getitem__))
                 bindings = [(args[i], *dynamic[src]) for i, (_, src) in enumerate(program_bindings(call)) if src in dynamic]
                 params = cuda.make_kernel_node_params() if bindings else scratch

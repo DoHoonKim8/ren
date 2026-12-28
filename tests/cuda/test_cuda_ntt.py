@@ -67,7 +67,7 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
     def phases(op):
         body = Node.sink(output.store(Node(op, dtype, (slot,)))).replace(arg=KernelInfo(backend.device, ring))
         calls = link_linear(compile_linear(Node.linear(body.call(slot, output)))).src
-        return [(backend.make_kernel(call.body), call) for call in calls]
+        return [(backend.runtime(call.body), call) for call in calls]
 
     launches = phases(Op.INTT if inverse else Op.NTT)
     recovery = phases(Op.NTT if inverse else Op.INTT)
@@ -144,7 +144,7 @@ def test_launch_buffer_arguments_have_independent_addresses(cuda_device: CUDABac
     x = Poly(list(range(16)), _ring(16, [31]), device=cuda_device.device).realize()
     body, bindings = x.ntt().export()
     (call,) = link_linear(Poly.compile(body), bindings).src
-    launch = cuda_device.make_kernel(call.body)
+    launch = cuda_device.runtime(call.body)
     first, second = (launch.args(call_args(call, lambda src: resolve_buffer(src, ()))) for _ in range(2))
     address = second[0].value
     assert address

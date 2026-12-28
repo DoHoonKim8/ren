@@ -54,7 +54,6 @@ def cuda_backend(monkeypatch):
 
     backend = object.__new__(CUDABackend)
     backend.context = Mock()
-    backend._make_kernel_cache = {}
     renderer = CUDARenderer("sm_120")
     renderer.compiler = Mock()
     renderer.compiler.compile.side_effect = lambda source, name: (source.encode(), name.encode())
@@ -149,7 +148,7 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, cuda_backend, mon
     assert first_call.inputs == tuple(bindings)
     assert first_call.body.arg.outs == (4, 7)
     backend.function.assert_not_called()
-    first, repeated, changed = (backend.make_kernel(call.body) for call in (first_call, repeated_call, changed_call))
+    first, repeated, changed = (backend.runtime(call.body) for call in (first_call, repeated_call, changed_call))
     assert render.call_count == renderer.compiler.compile.call_count == 2
     assert first is repeated
     assert changed.func is not first.func
@@ -189,14 +188,14 @@ def test_after_dependency_order_controls_source_and_cache(cuda_backend):
     ab, ac = (a * b).mod_reduce(None), (a * c).mod_reduce(None)
     inline = asts[0].replace(src=(slots[0].index(idx).store((ab + ac).mod_reduce(None)).end(idx),))
 
-    def make_kernel(ast):
+    def load_kernel(ast):
         (lowered,) = compile_linear(Node(Op.LINEAR, src=(ast.call(*slots),))).src
-        return backend.make_kernel(lowered.body)
+        return backend.runtime(lowered.body)
 
-    first = make_kernel(asts[0])
-    repeated = make_kernel(asts[0])
-    make_kernel(asts[1])
-    make_kernel(inline)
+    first = load_kernel(asts[0])
+    repeated = load_kernel(asts[0])
+    load_kernel(asts[1])
+    load_kernel(inline)
     assert renderer.compiler.compile.call_count == 3
     assert first is repeated
     forward, reverse, inline_source = [call.args[0] for call in renderer.compiler.compile.call_args_list]

@@ -44,6 +44,9 @@ class GraphRunner(Protocol):
         ...
 
 
+type Runtime = Callable[[Sequence[Any]], None]
+
+
 class Backend(ABC):
     arch: str = ""
     graph: type[GraphRunner] | None = None
@@ -59,9 +62,9 @@ class Backend(ABC):
     def finalize(self) -> None: ...
 
     @abstractmethod
-    def make_kernel(self, body: Node) -> Callable[[Sequence[Any]], None]:
+    def runtime(self, body: Node) -> Runtime:
         """Load a program for execution with resolved runtime arguments."""
         ...
 
 
-__all__ = ["Backend", "Compiler", "GraphRunner", "Renderer"]
+__all__ = ["Backend", "Compiler", "GraphRunner", "Renderer", "Runtime"]

@@ -29,7 +29,7 @@ def test_python_kernel_releases_input_storage(readonly):
     value = operand.index(idx).load()
     body = Node.sink(target.index(idx).store(value + value).end(idx)).replace(arg=KernelInfo("python", ring))
     program = to_program(body, PythonRenderer())
-    kernel = PythonBackend().make_kernel(program)
+    kernel = PythonBackend().runtime(program)
 
     def execute():
         data = np.arange(ring.n, dtype=to_np_dtype(ring.dtype))
@@ -57,7 +57,7 @@ def test_python_kernel_bounds_temporary_memory():
         value = value + value
     body = Node.sink(target.index(idx).store(value).end(idx)).replace(arg=KernelInfo("python", ring))
     program = to_program(body, PythonRenderer())
-    kernel = PythonBackend().make_kernel(program)
+    kernel = PythonBackend().runtime(program)
     source = memoryview(np.arange(ring.n, dtype=to_np_dtype(ring.dtype))).cast("B")
     output = memoryview(bytearray(ring.nbytes))
 
@@ -85,7 +85,7 @@ def test_python_kernel_preserves_modular_and_word_arithmetic(dtype):
     value = product + product.mod_reduce(None) + encoded
     body = Node.sink(target.index(idx).store(value).end(idx)).replace(arg=KernelInfo("python", ring))
     program = to_program(body, PythonRenderer())
-    kernel = PythonBackend().make_kernel(program)
+    kernel = PythonBackend().runtime(program)
     left_values = [a for q in ring.moduli for a in (q - 1, 0, 1, q - 2)]
     right_values = [b for q in ring.moduli for b in (q - 2, q - 1, 3, q - 1)]
     inputs = [memoryview(np.asarray(values, dtype=to_np_dtype(dtype))).cast("B") for values in (left_values, right_values)]
