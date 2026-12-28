@@ -78,7 +78,7 @@ def test_jit_plans_scratch_introduced_by_call_lowering(monkeypatch):
     def expand(kernel, out, src):
         scratch = Node.alloc(out.device, out.size, out.dtype)
         transform = kernel.call(scratch, src)
-        return Node(Op.LINEAR, src=(transform, src.copy_to_device(out.device).call(out, scratch)))
+        return Node.linear(transform, out.store_call(scratch))
 
     pattern = pat.kernel.sink(pat.out(Op.PARAM).store(pat(Op.NTT, (pat.src(Op.PARAM),))))
     monkeypatch.setattr(renderer, "call_lowering", rules([(pattern, expand)]))
@@ -87,7 +87,7 @@ def test_jit_plans_scratch_introduced_by_call_lowering(monkeypatch):
         result = step(Poly(values, ring, device="python"))
         assert result.tolist() == values
     transform, copy = next(iter(step._plans.values())).linear.src
-    assert copy.body.op is Op.COPY and transform.inputs[0] is copy.inputs[1]
+    assert copy.body.op is Op.STORE and transform.inputs[0] is copy.inputs[1]
     assert copy.inputs[1].storage_base.op is Op.BUFFER
 
 
@@ -153,7 +153,7 @@ def test_memory_planner_leaves_bound_storage():
 def test_memory_planner_reuses_storage_after_host_readback():
     host = Node.new_buffer("python", 4096, dtypes.uint8)
     first, second = (Node.alloc("cuda:0", 4096, dtypes.uint8) for _ in range(2))
-    copy = first.copy_to_device("python").call(host, first)
+    copy = host.store_call(first)
     linear = Node.linear(Node.sink().call(first), copy, Node.sink().call(second))
 
     write, readback, reuse = plan_memory(linear).src
@@ -164,16 +164,15 @@ def test_upload_waits_for_reader_only_when_reusing_storage():
     """The second upload can overlap the first kernel. The third reuses its input and must wait."""
     source = Node.new_buffer("python", 1024, dtypes.uint32)
     first, second, third, output = (Node.alloc("cuda:0", source.size, source.dtype) for _ in range(4))
-    upload = Node.param(1, source).copy_to_device("cuda:0")
     idx = Node.range(first.size, 0, AxisType.WEAK)
     store = Node.param(0, output).index(idx).store(Node.param(1, first).index(idx).load())
     kernel = Node.sink(store.end(idx)).replace(arg=KernelInfo("cuda:0"))
     calls = (
-        upload.call(first, source),
+        first.store_call(source),
         kernel.call(output, first),
-        upload.call(second, source),
+        second.store_call(source),
         kernel.call(output, second),
-        upload.call(third, source),
+        third.store_call(source),
         kernel.call(output, third),
     )
     linear = Node.linear(*calls)

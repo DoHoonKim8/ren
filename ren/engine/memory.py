@@ -32,7 +32,7 @@ def plan_memory(linear: Node, parallel_copies: Collection[Node] = ()) -> Node:
     if not first_use:
         return linear
 
-    # A kernel may use a temporary before its first COPY.
+    # A kernel may use a temporary before its first transfer.
     lanes: dict[tuple[str, bool], list[Node]] = defaultdict(list)
     for alloc in first_use:
         lanes[(alloc.device, alloc in copy_allocs)].append(alloc)

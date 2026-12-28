@@ -73,7 +73,7 @@ def export_cuda(name: str, linear: Node, inputs: list[Node], outputs: list[Node]
 
     for call in linear.src:
         body = call.body
-        if body.op is Op.COPY:
+        if body.op is Op.STORE:
             dst, src = call.inputs
             if dst in slots:
                 run.append(f"read_output(next, ctx, {slots[dst]}, {address(src)}, {_nbytes(dst)})")

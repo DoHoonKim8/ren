@@ -23,7 +23,7 @@ def validate(nodes: Iterable[Node], ruleset: RuleSet) -> None:
 scheduled_call = rules([
     (pat(Op.CALL, src=(pat.body(Op.SINK), ...)), lambda body: isinstance(body.arg, KernelInfo)),
     (pat(Op.CALL, src=(pat.body(Op.PROGRAM), ...)), lambda body: isinstance(body.arg, ProgramInfo)),
-    (pat(Op.CALL, (pat(Op.COPY, (pat(), pat.dev(Op.DEVICE))), pat.dst, pat())), lambda dev, dst: dst.device == dev.arg),
+    (pat(Op.CALL, (pat.out(Op.PARAM).store(pat(Op.PARAM)), pat.dst, pat())), lambda out, dst: dst.device == out.device),
 ])
 
 
@@ -32,7 +32,7 @@ _register = pat(Op.BUFFER).unwrap(Op.AFTER)
 
 
 _storage = rules([
-    (pat.n(Op.STORE, (pat.target, pat.value)), lambda n, target, value: None if n.dtype is target.dtype is value.dtype else False),
+    (pat.n(Op.STORE, (pat.target, pat.value)), lambda n, target, value: None if n.dtype is dtypes.void and target.dtype is value.dtype else False),
     (pat.n(Op.SINK, pat({Op.STORE, Op.END}), dtype=dtypes.void), lambda n: bool(n.src)),
     (
         pat.n(Op.PARAM, (), dtype=dtypes.uints),

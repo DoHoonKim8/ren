@@ -256,7 +256,7 @@ def test_function_inputs_do_not_add_copy_kernels(argument: str):
     result = double(source)
     linear = schedule_for(result.node)
 
-    assert not any(call_op(call) in {Op.LOAD, Op.COPY} for call in linear.src)
+    assert not any(call_op(call) in {Op.LOAD, Op.STORE} for call in linear.src)
     assert result.tolist() == ([2, 4, 6, 8] if argument == "conversion" else [4, 8, 12, 16])
 
 
@@ -377,7 +377,7 @@ def test_function_buffer_view_output_splices_copy():
     x = Poly([1, 2, 3, 4], ring, device="python").realize()
     linear = schedule_for(truncate(x).node)
 
-    assert [call.src[0].op for call in linear.src] == [Op.COPY]
+    assert [call.src[0].op for call in linear.src] == [Op.STORE]
 
 
 def test_function_walks_nested_args_and_outputs():

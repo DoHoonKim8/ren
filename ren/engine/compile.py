@@ -16,7 +16,7 @@ def compile_linear(linear: Node) -> Node:
 
 
 def _compile_call(call: Node) -> Node:
-    if call.body.op is Op.COPY:
+    if call.body.op is Op.STORE:
         return call
     return to_program(call.body, Device.renderer_for(call.device)).call(*call.inputs)
 

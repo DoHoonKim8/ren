@@ -48,7 +48,7 @@ class Op(IntEnum):
     GIDX = auto()  # Global work item index, src=(size,)
     INDEX = auto()  # Pointer arithmetic: INDEX(slot, idx_expr) computes address
     LOAD = auto()  # Dereference: LOAD(INDEX(...)) reads from buffer
-    STORE = auto()  # Write: STORE(INDEX(target, idx), value) writes value to buffer
+    STORE = auto()  # Write an indexed element or a whole buffer
     RANGE = auto()  # Index in [0, src[0]), arg=(axis type, kernel-local id)
     END = auto()  # Loop exit: END(body, RANGE) runs body once per iteration; consumers run after the loop
 
@@ -57,7 +57,7 @@ class Op(IntEnum):
     CONTIGUOUS = auto()  # Marks "needs contiguous access" - lowered to BUFFER_VIEW or BUFFERIZE
     TABLE = auto()  # Read-only table bound to a device buffer at link time
     BUFFER_VIEW = auto()  # Zero-copy view: src=(base,), arg=(result element count, offset in source elements)
-    COPY = auto()  # Device-to-device transfer: COPY(src, DEVICE(target_device))
+    COPY = auto()  # Lazy transfer to another device, scheduled as a whole-buffer STORE
     BUFFER = auto()  # Owned storage: arg=ParamArg with backing Buffer, or a kernel register (AddrSpace.REG)
     EXTERN = auto()  # Buffer supplied when linking an exported computation
     ALLOC = auto()  # Storage request bound per invocation: arg=ParamArg

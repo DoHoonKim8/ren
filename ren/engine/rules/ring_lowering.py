@@ -14,12 +14,12 @@ def _max_safe_bound(ring: RingSpec) -> int:
 
 
 def _add_bounds(body: Node) -> dict[Node, int]:
-    """Count unreduced terms before inserting reductions. Views and copies preserve the count."""
+    """Count unreduced terms before inserting reductions. Views preserve the count."""
     bounds: dict[Node, int] = {}
     for n in body.toposort():
         if n.op is Op.ADD:
             bounds[n] = sum(bounds.get(s.base, 1) for s in n.src)
-        elif n.op in {Op.COPY, Op.CONTIGUOUS} or n.view_offset is not None:
+        elif n.view_offset is not None:
             bounds[n] = bounds.get(n.src[0].base, 1)
     return bounds
 

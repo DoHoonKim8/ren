@@ -173,7 +173,7 @@ def test_bare_binding_preserves_identity_and_explicit_view_remains_a_view():
     param = Node.param(0, node)
     source = node.buffer
     assert resolve_buffer(param, [source]) is source
-    call = Node(Op.CALL, src=(Node.param(1, node).copy_to_device("python"), node, node))
+    call = node.store_call(node)
     assert resolve_buffer(node.after(call), []) is source
     viewed = resolve_buffer(param.view(16, 0), [source])
     assert viewed is not source

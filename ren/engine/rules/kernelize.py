@@ -1,7 +1,6 @@
 from ren.context import DEBUG
 from ren.engine.pattern import Gate, RuleSet, pat, rewrite, rules
 from ren.ir import GroupOp, Op
-from ren.ir.call import store_target
 from ren.ir.node import KernelInfo, Node
 from ren.dtype import dtypes
 
@@ -57,15 +56,19 @@ def _parameterize(bindings: dict[Node, tuple[Node, Node]]) -> RuleSet:
 
 def _split_store(store: Node) -> Node | None:
     """Turn a STORE into a compute or copy CALL, with the output buffer in slot 0."""
-    out_buf = store_target(store)
-    if out_buf.op not in _storage_ops:
+    dst, src = store.src
+    if dst.base.op not in _storage_ops:
         return None
 
+    src = src.unwrap(Op.AS_RING, Op.COPY)
+    if src.base.op in _storage_ops:
+        return dst.store_call(src)
+
     bindings: dict[Node, tuple[Node, Node]] = {}
-    add_buffer(bindings, out_buf)
+    add_buffer(bindings, dst.base)
 
     lowered = rewrite(store, lower_ops + _parameterize(bindings), bottom_up=True)
-    target, value = lowered.unwrap(Op.END).src
+    _, value = lowered.unwrap(Op.END).src
     stored = value.base
     inputs = [dep for _, dep in bindings.values()]
     if stored.op is Op.RANDOM:
@@ -73,18 +76,10 @@ def _split_store(store: Node) -> Node | None:
         sampler = stored.replace(src=(*stored.src, Node.param(len(inputs), stream)), arg=stored.arg.dist)
         inputs.append(stream)
         lowered = lowered.substitute({stored: sampler})
-    if target.base.op is Op.PARAM and stored.op is Op.PARAM:
-        lowered = stored.copy_to_device(target.device)
-    elif stored.op is Op.COPY:
-        lowered = stored
-    else:
-        conv_src = stored.src[0] if is_conversion_store_value(value) and stored.src else None
-        ring = conv_src.ring if conv_src is not None and conv_src.ring is not None else value.ring
-        domain = conv_src.domain if conv_src is not None else value.domain
-        info = KernelInfo(device=store.device, ring=ring, domain=domain, name=f"ren_kernel_{stored.op.name.lower()}")
-        lowered = Node(Op.SINK, dtypes.void, src=(lowered,), arg=info)
 
-    return lowered.call(*inputs)
+    operand = stored.src[0] if is_conversion_store_value(value) else value
+    info = KernelInfo(store.device, operand.ring or value.ring, operand.domain, name=f"ren_kernel_{stored.op.name.lower()}")
+    return Node(Op.SINK, src=(lowered,), arg=info).call(*inputs)
 
 
 kernelize = rules([(pat.store(Op.STORE), _split_store)])

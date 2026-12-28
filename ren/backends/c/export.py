@@ -75,7 +75,7 @@ def export_c(name: str, linear: Node, inputs: list[Node], outputs: list[Node], s
     if seed is not None:
         code.extend([f"  {seed.dtype.name} key[{seed.size}];", "  memcpy(key, seed, sizeof key);"])
     for call in calls:
-        if call.body.op is Op.COPY:
+        if call.body.op is Op.STORE:
             dst, src = call.inputs
             code.append(f"  memmove({address(dst)}, {address(src)}, {dst.size * dst.dtype.itemsize});")
         else:

@@ -68,7 +68,7 @@ def export(fn: Callable, /, *args, target: str = "c", name: str | None = None, *
 
     outputs = list(params.values())
     copies = [step for step in linear.src if step.device != device]
-    if any(step.body.op is not Op.COPY or step.inputs[1].device != device for step in copies):
+    if any(step.body.op is not Op.STORE or step.inputs[1].device != device for step in copies):
         raise ValueError("export requires all calls to run on the target device")
     if [step.inputs[0] for step in copies] != ([] if device == "c" else outputs):
         raise ValueError("export requires host copies in output order")

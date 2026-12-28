@@ -154,10 +154,7 @@ def test_graph_peer_and_host_copies_with_unallocated_peer_source():
     host = Buffer("python", 4)
     host_param = Node.param(0, Node.from_buffer(host, dtypes.uint8))
     outputs = [Buffer("cuda:1", 4).ensure_allocated() for _ in range(2)]
-    calls = tuple(
-        Node.param(1, src).copy_to_device(dst.device).call(Node.from_buffer(dst, dtypes.uint8), src)
-        for dst, src in zip(outputs, (peer, host_param), strict=True)
-    )
+    calls = tuple(Node.from_buffer(dst, dtypes.uint8).store_call(src) for dst, src in zip(outputs, (peer, host_param), strict=True))
     with Context(GRAPH=1):
         _, runner = compile_replay(Node.linear(*calls), [host])
     assert isinstance(runner, CUDAGraphRunner)
@@ -192,7 +189,7 @@ def test_cross_device_copies_release_source_before_destination_compute(dynamic):
     a, b = input_node.view(4, 0), input_node.view(4, 4)
 
     def copy(dst, src):
-        return Node.param(1, src).copy_to_device(destination.device).call(Node.from_buffer(dst, dtypes.uint32), src)
+        return Node.from_buffer(dst, dtypes.uint32).store_call(src)
 
     def compute(dst, a, b, cycles):
         args = (*(Node.from_buffer(buf, dtypes.uint32) for buf in (dst, a, b)), Node.const(cycles, dtypes.uint64))
@@ -407,7 +404,7 @@ def test_mixed_copy_compute_replays_fresh_inputs(graph, source_device):
                 retained = result
 
     plan = next(iter(add_one._plans.values()))
-    assert {call.body.op for call in plan.linear.calls} == {Op.COPY, Op.PROGRAM}
+    assert {call.body.op for call in plan.linear.calls} == {Op.STORE, Op.PROGRAM}
 
 
 @pytest.mark.requires_cuda
@@ -492,10 +489,7 @@ def test_graph_rebinds_copy_views(source_device, cuda_device):
 
     inner = source.view(6, 2, dtypes.int16)
     left, right = inner.view(4, 1, dtypes.uint8), inner.view(4, 3, dtypes.uint8)
-    calls = tuple(
-        Node(Op.CALL, src=(Node.param(1, src).copy_to_device(cuda_device.device), destination.view(4, offset), src))
-        for offset, src in ((0, left), (4, left), (8, right))
-    )
+    calls = tuple(destination.view(4, offset).store_call(src) for offset, src in ((0, left), (4, left), (8, right)))
     with Context(GRAPH=1):
         _, runner = compile_replay(Node.linear(*calls), [Buffer(source_device, 16), Buffer(cuda_device.device, 12)])
     assert isinstance(runner, CUDAGraphRunner)

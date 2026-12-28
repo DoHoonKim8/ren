@@ -87,7 +87,7 @@ class CUDAGraphRunner:
             call = step.base
             peer = None
             args = argv = None
-            if call.body.op is Op.COPY:
+            if call.body.op is Op.STORE:
                 dst, src = call.inputs
                 dst_ptr, size = buffers[dst]._buf, buffers[dst].nbytes
                 if Device.is_cuda(src.device):
@@ -128,7 +128,7 @@ class CUDAGraphRunner:
         if self._uploads:
             self._staging_event = cuda.event_create()
         if DEBUG >= 1:
-            print(f"graph runner: instantiated {len(linear.src)} calls ({sum(c.body.op is Op.COPY for c in linear.calls)} copies)")
+            print(f"graph runner: instantiated {len(linear.src)} calls ({sum(c.body.op is Op.STORE for c in linear.calls)} copies)")
 
     def __call__(self, bindings: list[Buffer]) -> None:
         addresses = {}

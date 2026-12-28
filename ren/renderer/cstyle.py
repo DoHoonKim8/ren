@@ -136,7 +136,7 @@ class CStyleRenderer:
             expr_for[n] = expr
             if n.op in {Op.INDEX, Op.GIDX} or (n.op is Op.AFTER and (n.src[0] in materialize or n.base.op is Op.BUFFER)):
                 continue
-            if n.op is Op.STORE:
+            if n.dtype is dtypes.void:
                 lines.append(indent + expr)
             # A register can change after a LOAD, so the value is read where the LOAD is placed.
             elif (

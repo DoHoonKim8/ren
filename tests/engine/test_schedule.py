@@ -283,7 +283,7 @@ def test_nested_clone_does_not_copy_a_shared_expression():
     y = x + 1
     result = y.clone() + y * 2
     linear = schedule_for(result.node)
-    assert all(call.body.op is not Op.COPY for call in linear.src)
+    assert all(call.body.op is not Op.STORE for call in linear.src)
     assert result.tolist() == [6, 6, 9, 12]
 
 
@@ -486,11 +486,10 @@ def test_schedule_splits_at_copy_ir():
 
     linear = schedule_for(p2.intt().node)
 
-    # There should be a COPY kernel targeting cuda:0 for this simple graph,
-    # even though RNS conversions may run on the python device.
-    copy_ops = [call for call in linear.src if call.src[0].op is Op.COPY]
-    assert len(copy_ops) == 1
-    assert copy_ops[0].src[0].device == "cuda:0"
+    # The transfer targets CUDA even when RNS conversions run on Python.
+    (copy,) = (call for call in linear.src if call.body.op is Op.STORE)
+    assert copy.dtype is copy.body.dtype is dtypes.void
+    assert copy.device == "cuda:0"
 
 
 def test_schedule_copy_and_add_on_cuda_ir():
@@ -503,10 +502,9 @@ def test_schedule_copy_and_add_on_cuda_ir():
     r = p_cuda + q_cuda
     linear = schedule_for(r.intt().node)
 
-    # Expect COPY kernels for cross-device transfers, followed by compute kernels.
-    copy_ops = [call for call in linear.src if call.src[0].op is Op.COPY]
-    assert len(copy_ops) >= 1
-    assert all(call.src[0].device == "cuda:0" for call in copy_ops)
+    # Cross-device transfers precede the compute kernels.
+    copies = [call for call in linear.src if call.body.op is Op.STORE]
+    assert copies and all(call.device == "cuda:0" for call in copies)
 
     add_kernels = [
         call
@@ -546,7 +544,7 @@ class TestToRingView:
         assert not view.is_realized
         assert not any(n.is_realized() for n in body.src)
         compiled = Poly.compile(body)
-        assert all(call.body.op is not Op.COPY for call in compiled.src)
+        assert all(call.body.op is not Op.STORE for call in compiled.src)
 
         Poly.run(compiled, bindings)
         assert incremented.tolist() == [3, 4, 6, 8]
@@ -913,7 +911,7 @@ def test_kernel_rejects_invalid_store_structure(specialized, case):
     stores = {
         "empty": (),
         "non_store": (value,),
-        "store_arity": (Node(Op.STORE, ring.dtype, src=(output,)),),
+        "store_arity": (Node(Op.STORE, src=(output,)),),
         "computed_target": (value.store(value),),
         "indexed_target": (value.index(idx).store(value),),
         "index_arity": (Node(Op.INDEX, ring.dtype, src=(output,)).store(value),),
@@ -1013,14 +1011,14 @@ def test_kernel_rejects_conflicting_parameter_definitions():
 )
 def test_compilation_rejects_invalid_copy_operands(devices):
     src = Node.new_buffer("python", 1, dtypes.uint8)
-    body = Node.param(1, src).copy_to_device("python")
+    body = Node.param(0, src).store(Node.param(1, src))
     call = body.call(*(Node.new_buffer(device, 1, dtypes.uint8) for device in devices))
     with pytest.raises(ValueError):
         compile_linear(Node(Op.LINEAR, src=(call,)))
 
 
 @pytest.mark.parametrize("device", ["python", pytest.param("cuda:0", marks=pytest.mark.requires_cuda)])
-@pytest.mark.parametrize("op", [Op.SINK, Op.COPY])
+@pytest.mark.parametrize("op", [Op.SINK, Op.STORE])
 def test_execution_uses_bound_outputs_without_return_values(device, op):
     ring = large_prime_ring(128, dtypes.uint32)[:1]
     source = Buffer(device, ring.nbytes)
@@ -1028,16 +1026,14 @@ def test_execution_uses_bound_outputs_without_return_values(device, op):
     out, src = Node.from_buffer(output, ring.dtype), Node.from_buffer(source, ring.dtype)
     if op is Op.SINK:
         # Slot 1 has no execution binding. Only slots 0 and 2 belong to this kernel.
-        inputs = (src, Node.param(99, src), out)
         target, operand = Node.param(2, out), Node.param(0, src)
         idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
         store = target.index(idx).store(operand.index(idx).load())
         ast = Node(Op.SINK, src=(store.end(idx),), arg=KernelInfo(device, ring, Domain.NTT))
+        call = ast.call(src, Node.param(99, src), out)
     else:
-        inputs = (out, src)
-        ast = Node.param(1, src).copy_to_device(device)
-    call = ast.call(*inputs)
-    linear = compile_linear(Node(Op.LINEAR, src=(call,)))
+        call = out.store_call(src)
+    linear = compile_linear(Node.linear(call))
 
     def run_each():
         for lowered in linear.src:

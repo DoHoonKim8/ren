@@ -1005,10 +1005,9 @@ def test_jit_replay_does_not_mutate_or_retain_inputs_after_exception(monkeypatch
         assert id(bufs[1]) == input_id
         raise RuntimeError("boom")
 
-    body = Node.param(1, param).copy_to_device(output.device)
     monkeypatch.setattr(importlib.import_module("ren.engine.realize"), "run_call", lambda call, bindings: fail(call_buffers(call, bindings)))
     plan = jit_module.CapturedPlan(
-        linear=Node(Op.LINEAR, src=(Node(Op.CALL, src=(body, output_node, param)),)),
+        linear=Node.linear(output_node.store_call(param)),
         runner=None,
         output_plan=jit_module._OutputPlan(specs=(), build=lambda _: None),
         fixed_writes={output},

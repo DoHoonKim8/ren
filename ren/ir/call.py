@@ -22,11 +22,9 @@ def buffer_bindings(call: Node) -> Iterable[tuple[int, Node]]:
 
 def get_output_slots(body: Node) -> tuple[int, ...]:
     """Distinct output buffer positions for a lowered kernel, program, or copy."""
-    if body.op is Op.COPY:
-        return (0,)
     if body.op is Op.PROGRAM:
         return body.arg.outs
-    assert body.op is Op.SINK and body.src, "compute body must contain STOREs"
+    assert body.op in {Op.SINK, Op.STORE} and body.src, "call body must contain STOREs"
     targets = (store_target(store) for store in body.stores)
     return tuple(dict.fromkeys(target.arg.slot for target in targets if target.op is Op.PARAM))
 

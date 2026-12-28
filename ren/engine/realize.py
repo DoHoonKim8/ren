@@ -127,7 +127,7 @@ def compile_replay(linear: Node, bindings: list[Buffer]) -> tuple[Node, GraphRun
     """Choose how to replay the lowered calls before assigning storage."""
     linear = lower_calls(linear)
     graph = _graph_for(linear)
-    parallel_copies = {call for call in linear.src if call.body.op is Op.COPY} if graph else ()
+    parallel_copies = {call for call in linear.src if call.body.op is Op.STORE} if graph else ()
     linear = compile_programs(plan_memory(linear, parallel_copies))
     if graph is None:
         return link_linear(linear), None
@@ -140,7 +140,7 @@ def compile_replay(linear: Node, bindings: list[Buffer]) -> tuple[Node, GraphRun
 def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:
     """Run a compiled CALL with its buffer arguments resolved against the current bindings."""
     body = call.body
-    if body.op is Op.COPY:
+    if body.op is Op.STORE:
         dst, src = call_buffers(call, bindings)
         dst.copy_from(src)
     else:

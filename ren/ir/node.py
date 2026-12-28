@@ -245,7 +245,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
 
     def call(self, *inputs: Node) -> Node:
         """Bind storage and by-value operands in positional slot order."""
-        return Node(Op.CALL, src=(self, *inputs))
+        return Node(Op.CALL, self.dtype, (self, *inputs))
 
     @staticmethod
     def linear(*calls: Node) -> Node:
@@ -476,8 +476,8 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         return Node(Op.LOAD, self.dtype, src=(self,))
 
     def store(self, value: Node) -> Node:
-        """Create STORE: store value at this location."""
-        return Node(Op.STORE, value.dtype, src=(self, value))
+        """Write a value to this location."""
+        return Node(Op.STORE, src=(self, value))
 
     def view(self, size: int, offset: int, dtype: DType | None = None) -> Node:
         """Create a view. ``offset`` counts source elements and ``size`` counts result elements."""
@@ -584,6 +584,10 @@ class Node(ScalarMixin, metaclass=CacheMeta):
 
     def copy_to_device(self, device: str):
         return Node(Op.COPY, self.dtype, src=(self, Node(Op.DEVICE, arg=device)))
+
+    def store_call(self, src: Node) -> Node:
+        """Copy src into this buffer, with the destination in slot 0."""
+        return Node.param(0, self).store(Node.param(1, src)).call(self, src)
 
     def empty_like(self, device: str | None = None) -> Node:
         out = Node.alloc(Device.canonicalize(device or self._device), size=self._storage_size(), dtype=self.dtype)
