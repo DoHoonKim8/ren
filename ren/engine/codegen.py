@@ -40,8 +40,8 @@ def lower_calls(linear: Node) -> Node:
 
 @cache
 def to_program(body: Node, renderer: Renderer) -> Node:
-    """Compile a generated or handwritten kernel without loading it on a device."""
-    program = body if body.op is Op.PROGRAM else render_kernel(body, renderer)
+    """Compile a kernel or a lowered PROGRAM without loading it on a device."""
+    program = render_kernel(body, renderer)
     if program.src[-1].op is Op.SOURCE and renderer.compiler is not None:
         sink, source = program.src
         with trace(f"compile:{sink.arg.name}", device=sink.arg.device):
@@ -51,10 +51,13 @@ def to_program(body: Node, renderer: Renderer) -> Node:
 
 
 def render_kernel(body: Node, renderer: Renderer) -> Node:
-    sink = lower_kernel(body, renderer)
+    """Render a kernel or a PROGRAM whose SINK is already lowered."""
+    if body.op is Op.PROGRAM and body.arg is not None:
+        return body
+    sink = body.src[0] if body.op is Op.PROGRAM else lower_kernel(body, renderer)
     nodes = linearize(sink)
     params = kernel_params(nodes)
-    info = ProgramInfo(params, get_output_slots(body), threads=iteration_size(nodes))
+    info = ProgramInfo(params, get_output_slots(body.unwrap(Op.PROGRAM)), threads=iteration_size(nodes))
     ordered = (*params, *(n for n in nodes if n.op is not Op.PARAM))
     source = renderer.render(ordered)
     return Node(Op.PROGRAM, src=(sink,) if source is None else (sink, Node(Op.SOURCE, arg=source)), arg=info)

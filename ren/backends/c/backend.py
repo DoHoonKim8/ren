@@ -8,6 +8,7 @@ from typing import Any
 from ren.allocator import HostAllocator
 from ren.backend import Backend
 from ren.backends.native import kernel_argtypes
+from ren.dtype import dtypes
 from ren.ir.node import Node
 
 
@@ -18,7 +19,9 @@ class CProgram:
     func: Any
 
     def __call__(self, args: Sequence[memoryview | int]) -> None:
-        self.func(*(arg if isinstance(arg, int) else ctypes.addressof(ctypes.c_char.from_buffer(arg)) for arg in args))
+        status = self.func(*(arg if isinstance(arg, int) else ctypes.addressof(ctypes.c_char.from_buffer(arg)) for arg in args))
+        if status:
+            raise RuntimeError(f"{self.func.__name__} failed with status {status}")
 
 
 class CBackend(Backend):
@@ -42,7 +45,7 @@ class CBackend(Backend):
         sink, _, binary = body.src
         func = getattr(self._library(binary.arg), sink.arg.name)
         func.argtypes = kernel_argtypes(body.arg.params)
-        func.restype = None
+        func.restype = ctypes.c_int if sink.dtype is dtypes.int32 else None
         return CProgram(func)
 
     @staticmethod

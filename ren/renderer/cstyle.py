@@ -39,7 +39,7 @@ _ALU_FORMATS = {
 cstyle_rules = rules([
     (pat.buf.index(pat.idx), lambda buf, idx, values: f"{values[buf]}[{values[idx]}]"),
     (pat.ptr.load(), lambda ptr, values: values[ptr]),
-    (pat.ptr.store(pat.value), lambda ptr, value, values: f"{values[ptr]} = {values[value]};"),
+    (pat.ptr.store(pat.value), lambda ptr, value, values: f"{values[ptr]} = {values[value]}"),
     (pat.n(_ALU_FORMATS), lambda n, values: _ALU_FORMATS[n.op].format(*(values[s] for s in n.src))),
 ])
 
@@ -74,7 +74,7 @@ class CStyleRenderer:
         """Return the table declarations, the parameter list, and the kernel statements."""
         writable = {store_target(n) for n in nodes if n.op is Op.STORE}
         materialize = {s for n in nodes if n.op is Op.AFTER for s in n.src[1:]}
-        child_count = Counter(child for n in nodes for child in n.src if n.op is not Op.CAST or child.op is not Op.CONST)
+        child_count = Counter(child for n in nodes for child in n.inputs if n.op is not Op.CAST or child.op is not Op.CONST)
         expr_for: dict[Node, str] = {}
         tables: list[str] = []
         params: list[str] = []
@@ -88,7 +88,7 @@ class CStyleRenderer:
             # The condition of a loop reads the bound in every iteration.
             level += (n.op is Op.RANGE) - (n.op is Op.END)
             depth[n] = level
-            hoisted.update(s.src[1] if s.op is Op.INDEX else s for s in n.src if depth[s] < level)
+            hoisted.update(s.src[1] if s.op is Op.INDEX else s for s in n.inputs if depth[s] < level)
 
         indent = ""
         for n in nodes:
@@ -134,13 +134,14 @@ class CStyleRenderer:
                     raise NotImplementedError(f"Unsupported scalar operation: {n.op}")
                 expr = render(values=expr_for)
             expr_for[n] = expr
-            if n.op in {Op.INDEX, Op.GIDX} or (n.op is Op.AFTER and (n.src[0] in materialize or n.base.op is Op.BUFFER)):
+            if n.op in {Op.INDEX, Op.GIDX} or (n.op is Op.AFTER and (n.src[0] in materialize or n.base.op in {Op.BUFFER, Op.PARAM})):
                 continue
             if n.dtype is dtypes.void:
-                lines.append(indent + expr)
-            # A register can change after a LOAD, so the value is read where the LOAD is placed.
+                lines.append(f"{indent}{expr};")
+            # Evaluate calls and register reads once, before later effects can change the result.
             elif (
-                n in materialize
+                n.op is Op.CALL
+                or n in materialize
                 or child_count[n] > 1
                 or (n in hoisted and n.const_val is None)
                 or (n.op is Op.LOAD and n.src[0].src[0].base.op is Op.BUFFER)

@@ -47,6 +47,7 @@ class Op(IntEnum):
     CONST_ARRAY = auto()  # Immutable typed values addressed by INDEX/LOAD
     GIDX = auto()  # Global work item index, src=(size,)
     INDEX = auto()  # Pointer arithmetic: INDEX(slot, idx_expr) computes address
+    GETADDR = auto()  # Address of storage or an indexed element
     LOAD = auto()  # Dereference: LOAD(INDEX(...)) reads from buffer
     STORE = auto()  # Write an indexed element or a whole buffer
     RANGE = auto()  # Index in [0, src[0]), arg=(axis type, kernel-local id)
@@ -64,6 +65,7 @@ class Op(IntEnum):
     DEVICE = auto()  # Device tag (arg=device_name string, e.g. "cuda:0")
     AS_RING = auto()  # Metadata wrapper: attaches ring + domain without changing storage
     CALL = auto()  # Callable body and positional input/output bindings: src=(body, bindings...)
+    NATIVE = auto()  # Native function name or inline target code
     LINEAR = auto()  # Sequence of CALLs in execution order, optionally wrapped in AFTER for replay
     PROGRAM = auto()  # SINK with launch metadata, followed by SOURCE and BINARY for compiled kernels
     SOURCE = auto()  # Rendered or handwritten kernel source

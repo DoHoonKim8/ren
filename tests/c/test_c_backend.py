@@ -10,9 +10,10 @@ from ren.backends.c.compiler import CCompiler
 from ren.context import Context
 from ren.device import Device
 from ren.dtype import dtypes
+from ren.engine.codegen import to_program
 from ren.engine.realize import link_linear, run_linear
 from ren.ir import Op
-from ren.ir.node import Node
+from ren.ir.node import KernelInfo, Node
 from ren.poly import Poly
 from ren.polydist import SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.random import ChaChaRng
@@ -20,6 +21,26 @@ from ren.random import ChaChaRng
 from tests.utils import _ring, eval_scalar, mixed_prime_ring, neg_convolve_naive, rand_int_arr
 
 pytestmark = pytest.mark.skipif(shutil.which(CCompiler().args[0]) is None, reason="requires a C compiler")
+
+
+def test_native_calls():
+    src, dst = (Node.new_buffer("c", 4, dtypes.uint32) for _ in range(2))
+    src.buffer.copyin(memoryview(b"0123456789abcdef"))
+    x, y = Node.param(0, src), Node.param(1, dst)
+    value = Node.native("abs", dtypes.int32).call(Node.const(-7, dtypes.int32))
+    store = y.index(Node.const(3, dtypes.index)).store(value.cast(dtypes.uint32))
+    i = Node.range(3, 0)
+    src_addr, dst_addr = x.index(i + 1).getaddr(), y.after(store).index(i).getaddr()
+    copy = Node.inline("__builtin_memcpy((void *){0}, (void *){1}, 4)").call(dst_addr, src_addr)
+    # Only the explicit check stops the program before the last store.
+    check = Node.inline("if ({0}) return {0}").call(value)
+    final = y.index(Node.const(0, dtypes.index)).store(Node.const(0, dtypes.uint32))
+    sink = Node.sink(copy.end(i), check, final).replace(dtype=dtypes.int32, arg=KernelInfo("c", name="submit"))
+    program = to_program(Node(Op.PROGRAM, src=(sink,)), Device.renderer_for("c"))
+    with pytest.raises(RuntimeError, match="submit failed with status 7"):
+        run_linear(Node.linear(program.call(src, dst)))
+    assert bytes(dst.buffer.as_buffer())[:12] == b"456789abcdef"
+    assert dst.buffer.as_buffer().cast("I")[3] == 7
 
 
 def test_shared_table_view_links_on_each_consuming_device():

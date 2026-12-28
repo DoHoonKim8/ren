@@ -91,6 +91,12 @@ class ProgramInfo:
     shared_mem: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class NativeArg:
+    code: str
+    inline: bool = False
+
+
 class AddrSpace(IntEnum):
     """Where storage lives, following tinygrad's address spaces."""
 
@@ -246,6 +252,16 @@ class Node(ScalarMixin, metaclass=CacheMeta):
     def call(self, *inputs: Node) -> Node:
         """Bind storage and by-value operands in positional slot order."""
         return Node(Op.CALL, self.dtype, (self, *inputs))
+
+    @staticmethod
+    def native(name: str, dtype: DType = dtypes.void) -> Node:
+        """Declare a native function to call from a program."""
+        return Node(Op.NATIVE, dtype, arg=NativeArg(name))
+
+    @staticmethod
+    def inline(code: str, dtype: DType = dtypes.void) -> Node:
+        """Declare an expression or statement without its terminator. Fields like {0} refer to call operands."""
+        return Node(Op.NATIVE, dtype, arg=NativeArg(code, inline=True))
 
     @staticmethod
     def linear(*calls: Node) -> Node:
@@ -470,6 +486,10 @@ class Node(ScalarMixin, metaclass=CacheMeta):
     def index(self, idx: Node) -> Node:
         """Create INDEX node: self[idx]."""
         return Node(Op.INDEX, self.dtype, src=(self, idx))
+
+    def getaddr(self) -> Node:
+        """Take the address of storage or an indexed element without reading it."""
+        return Node(Op.GETADDR, dtypes.uint64, src=(self,))
 
     def load(self) -> Node:
         """Create LOAD from this INDEX."""

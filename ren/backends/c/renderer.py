@@ -1,7 +1,6 @@
 from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
-from ren.ir import Op
-from ren.ir.node import Node
+from ren.ir import Node, Op
 from ren.renderer.cstyle import CStyleRenderer, cstyle_rules
 
 from .compiler import CCompiler
@@ -23,6 +22,13 @@ static inline __attribute__((unused)) unsigned long long bitreverse64(unsigned l
 """
 
 
+def _render_native(call: Node, fn: Node, values: dict[Node, str]) -> str:
+    args = [values[a] for a in call.inputs]
+    if fn.arg.inline:
+        return fn.arg.code.format(*args)
+    return f"{fn.arg.code}({', '.join(args)})"
+
+
 class CRenderer(CStyleRenderer):
     compiler = CCompiler()
     call_lowering = lowering.call_lowering
@@ -30,6 +36,8 @@ class CRenderer(CStyleRenderer):
     supported_dtypes = CStyleRenderer.supported_dtypes | {dtypes.uint128}
     _rules = (
         rules([
+            (pat.call(Op.CALL, (pat.fn(Op.NATIVE), ...)), _render_native),
+            (pat(Op.GETADDR, (pat.x(Op.INDEX),)), lambda x, values: f"((unsigned long long)&{values[x]})"),
             (pat.n(Op.BITREVERSE, pat.x), lambda n, x, values: f"(bitreverse64({values[x]}) >> (64 - {n.arg}))"),
         ])
         + cstyle_rules
@@ -38,9 +46,17 @@ class CRenderer(CStyleRenderer):
     def render(self, nodes: tuple[Node, ...]) -> str:
         sink = nodes[-1]
         tables, params, lines = self.render_body(nodes)
+        if sink.dtype is dtypes.int32:
+            lines.append("return 0;")
+        decls = dict.fromkeys(
+            f"extern {self.render_dtype(n.dtype)} {n.body.arg.code}({', '.join(self.render_dtype(a.dtype) for a in n.inputs) or 'void'});"
+            for n in nodes
+            if n.op is Op.CALL and not n.body.arg.inline
+        )
         return "\n".join([
             _PRELUDE,
-            f"REN_KERNEL void {sink.arg.name}({', '.join(params)}) {{",
+            *decls,
+            f"REN_KERNEL {self.render_dtype(sink.dtype)} {sink.arg.name}({', '.join(params)}) {{",
             *(f"  static const {decl}" for decl in tables),
             *(f"  {line}" for line in lines),
             "}\n",

@@ -28,7 +28,7 @@ def range_scopes(nodes: Sequence[Node]) -> tuple[dict[Node, frozenset[Node]], di
     ranges: dict[Node, frozenset[Node]] = {}
     ends: dict[Node, int] = {}
     for pos, node in enumerate(nodes):
-        active = frozenset().union(*(ranges[s] for s in node.src))
+        active = frozenset().union(*(ranges[s] for s in node.inputs))
         if node.op is Op.RANGE:
             active |= {node}
         elif node.op is Op.END:
