@@ -5,6 +5,7 @@ import pytest
 
 import ren.engine.rules as rules
 from ren.engine.pattern import rewrite
+from ren.engine.rules.bufferize import bufferize_to_store
 from ren.ir import Node, Op
 from ren.ir.node import ParamArg, RandomArg
 from ren.dtype import DType, dtypes
@@ -224,7 +225,7 @@ def test_bufferize_to_store_uses_logical_empty_like_target():
     key = Node.new_buffer("python", size=8, dtype=dtypes.uint32)
     node = Node(Op.RANDOM, dtype=dtypes.uint64, src=(key,), arg=RandomArg(Ternary(ring.n), 0)).as_ring(ring, Domain.COEFF)
 
-    lowered = rewrite(node.bufferize(), rules.bufferize_to_store)
+    lowered = rewrite(node.bufferize(), bufferize_to_store)
 
     assert lowered.op is Op.AFTER
     assert lowered.ring == ring

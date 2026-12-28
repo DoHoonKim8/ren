@@ -42,8 +42,9 @@ def _order_operands(n: Node) -> Node | None:
     return None
 
 
-# Fold offsets without introducing new scalar factors after ring lowering.
+# Simplify indexed expressions without creating new scalar factors.
 simple = fold + rules([
+    (pat.x - pat.x, lambda x: 0),
     (pat.x * -1, lambda x: -x),
     ((pat.x + pat.c1.const()) + pat.c2.const(), lambda x, c1, c2: x + (c1 + c2)),
 ])
@@ -71,7 +72,6 @@ algebraic = simple + rules([
     # canonicalize negation/sub
     (-pat.x + pat.y, lambda x, y: y - x),  # Also handles pat.x + -pat.y due to commutativity
     (0 - pat.y, lambda y: -y),
-    (pat.x - pat.x, lambda x: 0),
     (-(-pat.x), lambda x: x),
     (-(pat.x - pat.y), lambda x, y: y - x),
     (pat.x - (-pat.y), lambda x, y: x + y),

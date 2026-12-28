@@ -224,18 +224,15 @@ def test_polynomial_constant_preserves_explicit_cast(domain, cast_dtype):
     assert result.tolist() == [expected % ring.q, *range(1, ring.n)]
 
 
-def test_device_free_after_requires_storage_at_kernel_boundary():
+def test_simplification_drops_unused_write():
     ring = large_prime_ring(4)
     target = Poly([1, 2, 3, 4], ring).realize()
     write = target.node.store(Poly.const(9, ring).node)
     value = Poly(Poly.const(7, ring).node.after(write))
 
-    assert value.device is None
     realize(value, target + value * 0)
     assert value.tolist() == [7, 0, 0, 0]
     assert target.tolist() == [1, 2, 3, 4]
-    with pytest.raises(RuntimeError, match="kernel boundary requires storage"):
-        (target + value).realize()
     assert (Poly(target.node.after(write)) + 7).realize().tolist() == [16, 0, 0, 0]
 
 

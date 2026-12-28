@@ -81,7 +81,7 @@ scalar = _storage + rules([
     (pat.n(GroupOp.Binary - {Op.CMPEQ, Op.CMPLT}, (_scalar, _scalar)), lambda n: n.dtype is n.src[0].dtype is n.src[1].dtype),
 ])
 
-specialized_ops = frozenset({Op.NTT, Op.INTT, Op.RESCALE, Op.TO_RING, Op.TO_RNS, Op.FROM_RNS, Op.RANDOM})
+specialized_ops = GroupOp.Conversion | {Op.RANDOM}
 specialized = _storage + rules([
     (pat(Op.PARAM).store(pat(specialized_ops)), lambda: True),
     (pat.n({Op.NTT, Op.INTT}, (pat.x(Op.PARAM),)), lambda n, x: n.arg is None and n.dtype is x.dtype),

@@ -92,14 +92,11 @@ class GroupOp:
     ALU = Unary | Binary | Ternary
     Elementwise = ALU | {Op.CAST}
 
-    Ring = frozenset({Op.ROTATE, Op.AUTOMORPHISM})
-    Conversion = frozenset({Op.NTT, Op.INTT, Op.AUTOMORPHISM, Op.TO_RNS, Op.FROM_RNS, Op.TO_RING, Op.RESCALE, Op.COPY})
+    Conversion = frozenset({Op.NTT, Op.INTT, Op.TO_RNS, Op.FROM_RNS, Op.TO_RING, Op.RESCALE})
     Memory = frozenset({Op.PARAM, Op.GIDX, Op.INDEX, Op.LOAD, Op.STORE})
     Defines = frozenset({Op.TABLE, Op.BUFFER, Op.ALLOC, Op.PARAM, Op.EXTERN})
     Metadata = frozenset({Op.AS_RING, Op.AFTER})
 
-    # Lowered: high-level ring ops that are rewritten to primitives during scheduling
-    Lowered = frozenset({Op.ROTATE, Op.AUTOMORPHISM})
     # Op properties
     Commutative = frozenset({Op.ADD, Op.MUL, Op.AND, Op.CMPEQ})
     Associative = frozenset({Op.ADD, Op.MUL, Op.AND})

@@ -167,6 +167,17 @@ def test_contiguous_output_does_not_add_kernels(decorate):
     assert result.tolist() == [5, 5, 5, 5]
 
 
+def test_cancel_after_contiguous_ntt():
+    ring = RingSpec(n=4, moduli=(17, 97))
+    x = Poly([1, 2, 3, 4], ring).realize()
+    t = x.ntt().contiguous()
+    zero = t - x
+    assert all(call_op(call) is not Op.NTT for call in schedule_for(zero.node).src)
+    neg = -(t + x)
+    assert zero.realize().tolist() == [0, 0, 0, 0]
+    assert neg.realize().tolist() == [-2 * i % ring.q for i in range(1, 5)]
+
+
 @pytest.mark.parametrize("decorate", [lambda fn: fn, function], ids=["eager", "function"])
 def test_contiguous_store_after_redundant_ntt(decorate):
     ring = RingSpec(n=4, moduli=(17, 97))

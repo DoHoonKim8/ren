@@ -27,7 +27,7 @@ _output_store = rules([
 
 _collect_realize = rules([
     (pat(Op.BUFFERIZE, pat.x), lambda x: (x,) if x.base.op not in GroupOp.AlwaysRealized else None),
-    (pat.n(GroupOp.Conversion), _realize_conversion),
+    (pat.n(GroupOp.Conversion | {Op.AUTOMORPHISM, Op.COPY}), _realize_conversion),
     (pat.n(Op.CONTIGUOUS), lambda n: (n,)),
     (pat.n(Op.AS_RING, pat(Op.RANDOM)), lambda n: (n,)),
     (pat.n(Op.AFTER), lambda n: (n.src[0],) if n._device is not None and n.src[0].base.op not in GroupOp.AlwaysRealized else None),
@@ -70,7 +70,7 @@ def bufferize(root: Node) -> Node:
         (pat.n(Op.AFTER), lambda n: n.replace(src=(mark(n.src[0]), *n.src[1:]))),
         (pat.n(Op.CALL), lambda n: n.body.call(*map(mark, n.inputs))),
         (
-            pat.n(GroupOp.Elementwise | GroupOp.Conversion | GroupOp.Ring | {Op.AS_RING, Op.CONTIGUOUS}),
+            pat.n(GroupOp.Elementwise | GroupOp.Conversion | {Op.ROTATE, Op.AUTOMORPHISM, Op.COPY, Op.AS_RING, Op.CONTIGUOUS}),
             lambda n: n.replace(src=tuple(map(mark, n.src))),
         ),
     ])

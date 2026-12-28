@@ -1,5 +1,4 @@
 from ren.engine.pattern import pat, rules
-from ren.engine.rules.simplify import const
 from ren.ir import Op
 from ren.ir.node import Node
 from ren.ir.op import GroupOp
@@ -96,7 +95,7 @@ def _inject_domain(n: Node) -> Node | None:
 #
 #   RESCALE(x:NTT)
 #     -> RESCALE(INTT(x))             (selected implementation uses coefficients)
-inject = simplify + const + rules([(pat.n(GroupOp.ALU | {Op.STORE, Op.ROTATE, Op.RESCALE, Op.FROM_RNS, Op.TO_RING}), _inject_domain)])
+inject = simplify + rules([(pat.n(GroupOp.ALU | {Op.STORE, Op.ROTATE, Op.RESCALE, Op.FROM_RNS, Op.TO_RING}), _inject_domain)])
 
 
 def bind_inputs(call: Node) -> Node:

@@ -9,9 +9,6 @@ from ren.ir.node import Node
 from ren.ring import Domain, RingSpec
 
 
-_kernelize_rules = rules.bufferize_to_store + rules.buffer_views + simplify_graph + rules.domain.simplify + rules.kernelize
-
-
 @lru_cache(maxsize=256)
 def _schedule_function(body: Node, tile_size: int) -> tuple[Node, tuple[tuple[int, RingSpec, Domain], ...]]:
     prepared = _prepare_body(body)
@@ -54,16 +51,12 @@ def _schedule_calls() -> pattern.RuleSet:
 
 def _prepare_body(root: Node) -> Node:
     """Resolve this scope's domains and schedule the functions it calls."""
-    root = rewrite(root, simplify_graph, name="simplify")
-    return rewrite(root, rules.domain.inject + _schedule_calls(), name="prepare")
+    return rewrite(root, simplify_graph + rules.domain.inject + _schedule_calls(), name="prepare")
 
 
 @lru_cache(maxsize=256)
 def _schedule_body(root: Node, tile_size: int) -> Node:
-    # First decide materialization boundaries, then lower them to STORE/AFTER.
-    root = rules.bufferize(root)
-    root = rewrite(root, _kernelize_rules, name="kernelize")
-    root = root.map(rules.prepare_kernel, enter_calls=True)
+    root = rules.kernelize(root)
     root = rules.fuse_dots(root, tile_size)
 
     return Node.linear(*(node for node in root.toposort() if node.op is Op.CALL))

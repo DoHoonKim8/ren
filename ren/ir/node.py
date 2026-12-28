@@ -357,7 +357,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
             return self.arg
         if self.op is Op.TO_RNS:
             return self.arg.ring
-        if self.op in {Op.CALL, Op.LINEAR, Op.SINK}:
+        if self.op in {Op.INDEX, Op.CALL, Op.LINEAR, Op.SINK}:
             return None
 
         rings = [s.ring for s in self.src if s.ring is not None]
@@ -393,7 +393,7 @@ class Node(ScalarMixin, metaclass=CacheMeta):
             return Domain.COEFF
         if self.op is Op.FROM_RNS:
             return Domain.COEFF
-        if self.op in {Op.CALL, Op.LINEAR, Op.SINK}:
+        if self.op in {Op.INDEX, Op.CALL, Op.LINEAR, Op.SINK}:
             return None
 
         # Propagate from sources
