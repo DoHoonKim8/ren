@@ -40,7 +40,7 @@ class CRenderer(CStyleRenderer):
         tables, params, lines = self.render_body(nodes)
         return "\n".join([
             _PRELUDE,
-            f"REN_KERNEL void {sink.arg.name}({params}) {{",
+            f"REN_KERNEL void {sink.arg.name}({', '.join(params)}) {{",
             *(f"  static const {decl}" for decl in tables),
             *(f"  {line}" for line in lines),
             "}\n",

@@ -39,7 +39,7 @@ class CUDARenderer(CStyleRenderer):
         return "\n".join([
             '#include "common.cuh"',
             arrays,
-            f'extern "C" __global__ void {sink.arg.name}({params}) {{',
+            f'extern "C" __global__ void {sink.arg.name}({", ".join(params)}) {{',
             f"  unsigned long long idx = {_THREAD_IDX_1D};",
             f"  if (idx >= {iteration_size(nodes)}ULL) return;",
             *(f"  {line}" for line in lines),

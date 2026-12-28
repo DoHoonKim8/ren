@@ -1,17 +1,12 @@
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
+from typing import ClassVar
 
 from ren.dtype import DType, dtypes
 from ren.engine.pattern import pat, rules
 from ren.ir import Op
 from ren.ir.node import Node
 from ren.ir.call import program_bindings, store_target
-
-
-def _c_type(dtype: DType) -> str:
-    if dtype is dtypes.uint128:
-        return "unsigned __int128"
-    return "unsigned long long" if dtype is dtypes.index else dtype.name
 
 
 def _literal(n: Node) -> str:
@@ -42,10 +37,6 @@ _ALU_FORMATS = {
 }
 
 cstyle_rules = rules([
-    (pat(Op.CONST).cast(name="n"), lambda n, values: _literal(n)),
-    # Index arithmetic wraps as unsigned; widening preserves the signed index value.
-    (pat.x(dtype=dtypes.index).cast(dtypes.uint128), lambda x, values: f"((unsigned __int128)((long long){values[x]}))"),
-    (pat.x.cast(name="n"), lambda n, x, values: f"(({_c_type(n.dtype)}){values[x]})"),
     (pat.buf.index(pat.idx), lambda buf, idx, values: f"{values[buf]}[{values[idx]}]"),
     (pat.ptr.load(), lambda ptr, values: values[ptr]),
     (pat.ptr.store(pat.value), lambda ptr, value, values: f"{values[ptr]} = {values[value]};"),
@@ -56,7 +47,7 @@ cstyle_rules = rules([
 def c_args(call: Node, address: Callable[[Node], str]) -> Iterator[str]:
     """Use compound literals so callers can take the address of scalar arguments."""
     for param, arg in program_bindings(call):
-        yield f"({_c_type(param.dtype)}){{{_literal(arg)}}}" if param.is_scalar_param else address(arg)
+        yield f"({CStyleRenderer.render_dtype(param.dtype)}){{{_literal(arg)}}}" if param.is_scalar_param else address(arg)
 
 
 def c_array(name: str, values, dtype: str) -> str:
@@ -68,13 +59,18 @@ def c_array(name: str, values, dtype: str) -> str:
 class CStyleRenderer:
     """Renders a lowered kernel's scalar program as C statements.
 
-    Targets supply the function around the statements and add rules for the spellings that differ.
+    Each backend wraps the statements in a function and can override type names and expression rules.
     """
 
     supported_dtypes = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64})
     _rules = cstyle_rules
+    type_map: ClassVar[dict[DType, str]] = {dtypes.index: dtypes.uint64.name, dtypes.uint128: "unsigned __int128"}
 
-    def render_body(self, nodes: Sequence[Node]) -> tuple[list[str], str, list[str]]:
+    @classmethod
+    def render_dtype(cls, dtype: DType) -> str:
+        return cls.type_map.get(dtype, dtype.name)
+
+    def render_body(self, nodes: Sequence[Node]) -> tuple[list[str], list[str], list[str]]:
         """Return the table declarations, the parameter list, and the kernel statements."""
         writable = {store_target(n) for n in nodes if n.op is Op.STORE}
         materialize = {s for n in nodes if n.op is Op.AFTER for s in n.src[1:]}
@@ -96,13 +92,14 @@ class CStyleRenderer:
 
         indent = ""
         for n in nodes:
+            dtype = self.render_dtype(n.dtype)
             if n.op is Op.PARAM:
                 name = expr_for[n] = f"buf{n.arg.slot}"
-                params.append(f"{n.dtype.name}* {name}" if n in writable else f"const {n.dtype.name}* __restrict__ {name}")
+                params.append(f"{dtype}* {name}" if n in writable else f"const {dtype}* __restrict__ {name}")
                 continue
             if n.op is Op.CONST_ARRAY:
                 name = expr_for[n] = f"table{len(tables)}"
-                tables.append(c_array(name, n.arg, _c_type(n.dtype)))
+                tables.append(c_array(name, n.arg, dtype))
                 continue
             if n.op is Op.CONST and child_count[n]:
                 raise ValueError("Rendering requires a concrete dtype for weakint operands")
@@ -110,18 +107,26 @@ class CStyleRenderer:
                 continue
             if n.op is Op.BUFFER:
                 expr_for[n] = f"reg{n.arg.slot}"
-                lines.append(f"{indent}{_c_type(n.dtype)} reg{n.arg.slot}[{n.arg.size}];")
+                lines.append(f"{indent}{dtype} reg{n.arg.slot}[{n.arg.size}];")
                 continue
             if n.op is Op.RANGE:
                 var = expr_for[n] = f"i{n.axis_id}"
-                lines.append(f"{indent}for ({_c_type(n.dtype)} {var} = 0; {var} < {expr_for[n.src[0]]}; {var}++) {{")
+                lines.append(f"{indent}for ({dtype} {var} = 0; {var} < {expr_for[n.src[0]]}; {var}++) {{")
                 indent += "  "
                 continue
             if n.op is Op.END:
                 indent = indent[2:]
                 lines.append(f"{indent}}}")
                 continue
-            if n.op is Op.AFTER:
+            if n.op is Op.CAST:
+                x = n.src[0]
+                if x.op is Op.CONST:
+                    expr = _literal(n)
+                else:
+                    # Index arithmetic wraps as unsigned. Widen through a signed cast to preserve negative indices.
+                    src = f"((long long){expr_for[x]})" if x.dtype is dtypes.index and n.dtype is dtypes.uint128 else expr_for[x]
+                    expr = f"(({dtype}){src})"
+            elif n.op is Op.AFTER:
                 expr = expr_for[n.src[0]]
             else:
                 render = self._rules.dispatch(n)
@@ -141,10 +146,10 @@ class CStyleRenderer:
                 or (n.op is Op.LOAD and n.src[0].src[0].base.op is Op.BUFFER)
             ):
                 var = f"t{len(lines)}"
-                lines.append(f"{indent}{_c_type(n.dtype)} {var} = {expr};")
+                lines.append(f"{indent}{dtype} {var} = {expr};")
                 expr_for[n] = var
 
-        return tables, ", ".join(params), lines
+        return tables, params, lines
 
 
 __all__ = ["CStyleRenderer", "c_args", "c_array", "cstyle_rules"]
