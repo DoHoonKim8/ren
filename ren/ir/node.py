@@ -5,7 +5,7 @@ from enum import IntEnum, auto
 from functools import cached_property, total_ordering
 from math import prod
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 import itertools
 import operator
 
@@ -609,6 +609,11 @@ class Node(ScalarMixin, metaclass=CacheMeta):
     def stores(self) -> tuple[Node, ...]:
         """All stores in this kernel, including those inside loops."""
         return tuple(n for n in self.toposort() if n.op is Op.STORE)
+
+    @property
+    def calls(self) -> Iterator[Node]:
+        """Iterate over calls in execution order, stripping any AFTER edges."""
+        return (step.base for step in self.src)
 
     @property
     def body(self) -> Node:

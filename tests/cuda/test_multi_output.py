@@ -392,4 +392,4 @@ def test_sparse_dot_tile_gpu_replay(dtype, prune, graph, terms, function):
         retained_bytes = actual_bytes
     for fn, expected_outputs in ((baseline, 1), (tiled, 8)):
         plan = next(iter(fn._plans.values()))
-        assert max(len(get_output_slots(call.body)) for call in plan.linear.src if call.body.op is not Op.COPY) == expected_outputs
+        assert max(len(get_output_slots(call.body)) for call in plan.linear.calls if call.body.op is not Op.COPY) == expected_outputs

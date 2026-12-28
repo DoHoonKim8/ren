@@ -1,6 +1,5 @@
 """Byte-range dependencies between scheduled calls."""
 
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from ren.ir import Node
@@ -32,19 +31,19 @@ def _intervals(accesses: list[list[tuple[Node, bool]]]) -> dict[Node, list[_Inte
     return spans
 
 
-def compute_deps(calls: Sequence[Node]) -> list[list[int]]:
-    """Return the earlier calls each call depends on, in execution order.
+def add_dependencies(linear: Node) -> Node:
+    """Attach AFTER edges to calls that access overlapping storage.
 
     Views of writable storage must share a base node. A read waits for the last
     writer of each interval. A write also waits for all readers since that write.
     """
     accesses = []
-    for call in calls:
+    for call in linear.src:
         outs = get_output_slots(call.body)
         accesses.append([(src, slot in outs) for slot, src in buffer_bindings(call)])
 
     spans = _intervals(accesses)
-    deps = []
+    steps: list[Node] = []
     for idx, row in enumerate(accesses):
         waits: set[int] = set()
         for src, write in row:
@@ -58,5 +57,5 @@ def compute_deps(calls: Sequence[Node]) -> list[list[int]]:
                 else:
                     interval.readers.append(idx)
         waits.discard(idx)  # An in-place call can touch the same interval twice.
-        deps.append(sorted(waits))
-    return deps
+        steps.append(linear.src[idx].after(*(steps[i] for i in sorted(waits))))
+    return linear.replace(src=tuple(steps))

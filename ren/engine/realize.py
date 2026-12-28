@@ -9,7 +9,7 @@ from ren.context import DEBUG, GRAPH
 from ren.device import Device
 from ren.engine.codegen import lower_calls
 from ren.engine.compile import compile_programs
-from ren.engine.deps import compute_deps
+from ren.engine.deps import add_dependencies
 from ren.engine.memory import plan_memory
 from ren.ir import Op
 from ren.ir.call import buffer_bindings, program_bindings
@@ -103,11 +103,13 @@ def link_linear(linear: Node, bindings: Sequence[Node] = ()) -> Node:
 
         return src.map(bind)
 
-    calls = []
-    for call in linear.src:
+    def link(call: Node) -> Node | None:
+        if call.op is not Op.CALL:
+            return None
         device = call.device
-        calls.append(call.body.call(*(operand(src, device) for src in call.inputs)))
-    return Node.linear(*calls)
+        return call.body.call(*(operand(src, device) for src in call.inputs))
+
+    return linear.map(link)
 
 
 def _graph_for(linear: Node) -> type[GraphRunner] | None:
@@ -131,9 +133,8 @@ def compile_replay(linear: Node, bindings: list[Buffer]) -> tuple[Node, GraphRun
         return link_linear(linear), None
 
     # Arena reuse can introduce dependencies between otherwise independent calls.
-    deps = compute_deps(linear.src)
-    linked = link_linear(linear)
-    return linked, graph(linked, bindings, deps)
+    linked = link_linear(add_dependencies(linear))
+    return linked, graph(linked, bindings)
 
 
 def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:
@@ -149,7 +150,7 @@ def run_call(call: Node, bindings: Sequence[Buffer] = ()) -> None:
 
 def run_linear(linear: Node, bindings: Sequence[Buffer] = ()) -> None:
     """Run calls in order, releasing eager-only buffers after their last use."""
-    calls = deque(linear.src)
+    calls = deque(linear.calls)
     del linear
     for idx in range(len(calls)):
         call = calls.popleft()

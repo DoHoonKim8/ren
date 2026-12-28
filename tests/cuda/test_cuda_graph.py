@@ -407,7 +407,7 @@ def test_mixed_copy_compute_replays_fresh_inputs(graph, source_device):
                 retained = result
 
     plan = next(iter(add_one._plans.values()))
-    assert {call.body.op for call in plan.linear.src} == {Op.COPY, Op.PROGRAM}
+    assert {call.body.op for call in plan.linear.calls} == {Op.COPY, Op.PROGRAM}
 
 
 @pytest.mark.requires_cuda

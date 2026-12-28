@@ -31,9 +31,9 @@ class Renderer(Hashable, Protocol):
 
 
 class GraphRunner(Protocol):
-    """A backend graph that can be replayed with new buffer bindings."""
+    """Replay a LINEAR with new buffer bindings, respecting the AFTER edges between calls."""
 
-    def __init__(self, linear: Node, bindings: list[Buffer], deps: list[list[int]]): ...
+    def __init__(self, linear: Node, bindings: list[Buffer]): ...
 
     def __call__(self, bindings: list[Buffer]) -> None:
         """Execute the captured graph."""

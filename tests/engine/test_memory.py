@@ -4,7 +4,7 @@ import ren
 
 from ren.dtype import dtypes
 from ren.device import Device
-from ren.engine.deps import compute_deps
+from ren.engine.deps import add_dependencies
 from ren.engine.memory import plan_memory
 from ren.engine.pattern import pat, rules
 from ren.ir.node import KernelInfo, Node, ParamArg
@@ -174,9 +174,11 @@ def test_upload_waits_for_reader_only_when_reusing_storage():
         upload.call(second, source),
         kernel.call(output, second),
         upload.call(third, source),
+        kernel.call(output, third),
     )
-    planned = plan_memory(Node.linear(*calls), calls[::2])
-    first_copy, use, second_copy, _, third_copy = planned.src
+    linear = Node.linear(*calls)
+    planned = plan_memory(linear, calls[::2])
+    first_copy, use, second_copy, _, third_copy, _ = planned.src
     a, b, c = (call.inputs[0] for call in (first_copy, second_copy, third_copy))
     assert use.inputs[1] is a
     assert a.storage_base is b.storage_base is c.storage_base
@@ -184,8 +186,15 @@ def test_upload_waits_for_reader_only_when_reusing_storage():
     assert abs(a.buffer_view[1] - b.buffer_view[1]) >= source.buffer.nbytes
     assert c.buffer_view == a.buffer_view
 
-    assert compute_deps(calls) == [[], [0], [], [1, 2], []]
-    assert compute_deps(planned.src) == [[], [0], [], [1, 2], [0, 1]]
+    unplanned = add_dependencies(linear)
+    linked = link_linear(add_dependencies(planned))
+    for ordered in (unplanned, linked):
+        copy1, read1, copy2, read2, copy3, read3 = ordered.src
+        assert copy1 is copy1.base and copy2 is copy2.base
+        assert read1 is read1.base.after(copy1)
+        assert read2 is read2.base.after(read1, copy2)
+        assert copy3 is (calls[4] if ordered is unplanned else copy1.after(copy1, read1))
+        assert read3 is read3.base.after(read2, copy3)
 
 
 def test_mixed_dtype_temporaries_share_symbolic_bytes_across_links():

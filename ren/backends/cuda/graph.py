@@ -45,7 +45,7 @@ class _GraphNode:
 class CUDAGraphRunner:
     """Replay a CUDA graph with updated kernel and copy arguments."""
 
-    def __init__(self, linear: Node, bindings: list[Buffer], deps: list[list[int]]):
+    def __init__(self, linear: Node, bindings: list[Buffer]):
         device = linear.src[0].device
         assert Device.is_cuda(device)
         self.backend = Device[device]
@@ -60,14 +60,14 @@ class CUDAGraphRunner:
         self._closed: bool = False
 
         try:
-            self._build_graph(linear, bindings, deps)
+            self._build_graph(linear, bindings)
         except Exception:
             self.close()
             raise
         self.backend._graphs.add(self)
 
-    def _build_graph(self, linear: Node, slots: list[Buffer], deps: list[list[int]]) -> None:
-        inputs = dict.fromkeys(src for call in linear.src for _, src in buffer_bindings(call))
+    def _build_graph(self, linear: Node, slots: list[Buffer]) -> None:
+        inputs = dict.fromkeys(src for call in linear.calls for _, src in buffer_bindings(call))
         buffers = {src: resolve_buffer(src, slots).ensure_allocated() for src in inputs}
         dynamic = {}
         for src in inputs:
@@ -81,9 +81,10 @@ class CUDAGraphRunner:
         self._graph = cuda.graph_create()
         # Kernels with fixed arguments can reuse scratch because CUDA copies the arguments when we add each node.
         scratch = cuda.make_kernel_node_params()
-        nodes = []
+        nodes: dict[Node, Any] = {}
         peer_copies: dict[CUDABackend, list[Any]] = {}
-        for call, dependencies in zip(linear.src, deps, strict=True):
+        for step in linear.src:
+            call = step.base
             peer = None
             args = argv = None
             if call.body.op is Op.COPY:
@@ -112,8 +113,8 @@ class CUDAGraphRunner:
                 params = cuda.make_kernel_node_params() if bindings else scratch
                 argv = cuda.set_kernel_node_params(params, program.func, program.grid, program.block, args, program.shared_mem)
 
-            node = cuda.graph_add_node(self._graph, [nodes[d] for d in dependencies], params)
-            nodes.append(node)
+            dependencies = [nodes[d] for d in step.src[1:]] if step.op is Op.AFTER else []
+            nodes[step] = node = cuda.graph_add_node(self._graph, dependencies, params)
             if peer is not None and peer is not self.backend:
                 peer_copies.setdefault(peer, []).append(node)
             if bindings:
@@ -127,7 +128,7 @@ class CUDAGraphRunner:
         if self._uploads:
             self._staging_event = cuda.event_create()
         if DEBUG >= 1:
-            print(f"graph runner: instantiated {len(linear.src)} calls ({sum(c.body.op is Op.COPY for c in linear.src)} copies)")
+            print(f"graph runner: instantiated {len(linear.src)} calls ({sum(c.body.op is Op.COPY for c in linear.calls)} copies)")
 
     def __call__(self, bindings: list[Buffer]) -> None:
         addresses = {}

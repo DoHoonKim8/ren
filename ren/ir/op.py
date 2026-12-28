@@ -64,7 +64,7 @@ class Op(IntEnum):
     DEVICE = auto()  # Device tag (arg=device_name string, e.g. "cuda:0")
     AS_RING = auto()  # Metadata wrapper: attaches ring + domain without changing storage
     CALL = auto()  # Callable body and positional input/output bindings: src=(body, bindings...)
-    LINEAR = auto()  # Ordered sequence of CALLs
+    LINEAR = auto()  # Sequence of CALLs in execution order, optionally wrapped in AFTER for replay
     PROGRAM = auto()  # SINK with launch metadata, followed by SOURCE and BINARY for compiled kernels
     SOURCE = auto()  # Rendered or handwritten kernel source
     BINARY = auto()  # Compiled kernel image, independent of the runtime context
