@@ -84,7 +84,7 @@ def test_compile_without_device_and_run_without_nvrtc(cuda_device):
         assert y.intt().tolist() == Poly(values, ring, device="python").rotate(1).tolist()
         """
     )
-    env = os.environ | {"DEV": f"cuda::{cuda_device.arch}"}
+    env = os.environ | {"DEV": f"cuda:{cuda_device.arch}"}
     subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=60)
 
 

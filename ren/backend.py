@@ -45,6 +45,7 @@ class GraphRunner(Protocol):
 
 
 class Backend(ABC):
+    arch: str = ""
     graph: type[GraphRunner] | None = None
 
     @property

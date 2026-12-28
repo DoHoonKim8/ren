@@ -3,6 +3,7 @@ import functools
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Dict, NewType, TYPE_CHECKING, TypeGuard, overload
 
 from ren.context import DEBUG, DEV
@@ -13,6 +14,26 @@ if TYPE_CHECKING:
 
 
 CUDADevice = NewType("CUDADevice", str)
+
+
+@dataclass(frozen=True, slots=True)
+class Target:
+    """The device family and architecture used to compile a program."""
+
+    device: str
+    arch: str = ""
+
+    @staticmethod
+    @functools.cache
+    def parse(value: str) -> Target:
+        match value.strip().lower().split(":"):
+            case ["cpu"]:
+                return Target("python")
+            case ["" | "python" | "c" | "cuda" as device]:
+                return Target(device)
+            case ["cuda", arch] if arch.startswith("sm_"):
+                return Target("cuda", arch)
+        raise ValueError(f"Invalid DEV {value!r}. Expected python, c, cuda or cuda:sm_<arch>. Select a GPU with CUDA_VISIBLE_DEVICES.")
 
 
 class _DeviceRegistry:
@@ -33,15 +54,8 @@ class _DeviceRegistry:
     @property
     def _override(self) -> str | None:
         """Explicit device from the current scope or DEV, without detection."""
-        return self._scoped_default.get() or self._target(DEV.value)[0]
-
-    @functools.cache
-    def _target(self, value: str) -> tuple[str | None, str]:
-        """DEV=cuda:1 selects a GPU. DEV=cuda::sm_120 sets the compilation target without probing a GPU."""
-        name, sep, arch = value.strip().lower().partition("::")
-        if sep and (name != "cuda" or not arch):
-            raise ValueError(f"Invalid CUDA target {value!r}")
-        return self._canonicalize(name) if name else None, arch
+        name = self._scoped_default.get() or Target.parse(DEV.value).device
+        return self._canonicalize(name) if name else None
 
     @functools.cached_property
     def _select_device(self) -> str:
@@ -105,15 +119,22 @@ class _DeviceRegistry:
                 print(f"backend created: device={key}")
         return self._backends[key]
 
-    def renderer_for(self, name: str) -> Renderer:
-        """Only open a device if we need to discover its architecture."""
+    def target_for(self, name: str) -> Target:
+        """Use the configured target for this device family or query the selected device."""
         device = self._canonicalize(name)
-        if self.is_cuda(device):
+        family = device.partition(":")[0]
+        target = Target.parse(DEV.value)
+        if target.device == family and target.arch:
+            return target
+        return Target(family, self[device].arch)
+
+    def renderer_for(self, name: str) -> Renderer:
+        target = self.target_for(name)
+        if target.device == "cuda":
             from ren.backends.cuda.renderer import cuda_renderer
 
-            _, arch = self._target(DEV.value)
-            return cuda_renderer(arch or self[device].arch, debug=DEBUG >= 1)
-        if device == "c":
+            return cuda_renderer(target.arch, debug=DEBUG >= 1)
+        if target.device == "c":
             from ren.backends.c.renderer import renderer
         else:
             from ren.backends.python import renderer

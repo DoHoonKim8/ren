@@ -15,7 +15,7 @@ from ren.backends.python import PythonBackend
 import ren.backends.cuda
 from ren.buffer import Buffer
 from ren.context import Context, DEV
-from ren.device import CUDADevice, Device, _DeviceRegistry
+from ren.device import CUDADevice, Device, Target, _DeviceRegistry
 
 
 @pytest.mark.parametrize("available, expected", [(True, "cuda:0"), (False, "python")])
@@ -28,11 +28,9 @@ def test_default_selection(monkeypatch, capsys, available, expected, debug):
         assert devices.canonicalize("cuda:3") == "cuda:3"
         with devices.scope("python"):
             assert devices.DEFAULT == "python"
-        for override in ("python", "cuda:3"):
+        for override, device in (("python", "python"), ("cuda", "cuda:0")):
             with Context(DEV=override):
-                assert devices.DEFAULT == override
-        with Context(DEV="cudaa"), pytest.raises(ValueError, match="Invalid device"):
-            devices.DEFAULT
+                assert devices.DEFAULT == device
         probe.assert_not_called()
         assert capsys.readouterr() == ("", "")
         assert devices.DEFAULT == expected
@@ -73,7 +71,7 @@ def test_detection_propagates_probe_errors(monkeypatch):
         _DeviceRegistry().DEFAULT
 
 
-@pytest.mark.parametrize("override", ["", "cuda:3"])
+@pytest.mark.parametrize("override", ["", "cuda"])
 def test_cuda_initialization_errors_do_not_fall_back(monkeypatch, override):
     monkeypatch.setattr(ren.backends.cuda, "api", SimpleNamespace(is_available=lambda: True), raising=False)
     backend = SimpleNamespace(CUDABackend=Mock(side_effect=RuntimeError("initialization failed")))
@@ -107,6 +105,21 @@ def test_cuda_device_names(name: str, expected: str):
 @pytest.mark.parametrize("name", ["cpu", "python", " PYTHON ", "metal:0", "unknown"])
 def test_other_device_names(name: str):
     assert not Device.is_cuda(name)
+
+
+@pytest.mark.parametrize("value", ["cudaa", "cuda:1", "cuda::sm_120"])
+def test_invalid_target(value):
+    with Context(DEV=value), pytest.raises(ValueError, match="Invalid DEV"):
+        Device.DEFAULT
+
+
+def test_target_arch_applies_only_to_the_configured_device_family():
+    with Context(DEV="cuda:sm_120"):
+        assert Device.DEFAULT == "cuda:0"
+        with Device.scope("cuda:1"):
+            assert Device.target_for(Device.DEFAULT) == Target("cuda", "sm_120")
+        assert Device.target_for("python") == Target("python")
+        assert Device.target_for("c") == Target("c")
 
 
 def test_device_scope_overrides_and_restores_default():

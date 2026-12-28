@@ -129,12 +129,12 @@ def test_keyset_pickle_roundtrip_supports_eval_and_decrypt(keys: CKKSKeySet):
     assert out == pytest.approx(expected, abs=1e-4)
 
 
-@pytest.mark.parametrize("device_scope", [lambda device: Context(DEV=device), Device.scope], ids=["DEV", "scope"])
+@pytest.mark.parametrize("device_scope", [Context(DEV="python"), Context(DEV="cuda"), Device.scope("cuda:3")], ids=["python", "cuda", "scope"])
 def test_keyset_pickle_loads_onto_active_device(keys: CKKSKeySet, device_scope):
     payload = pickle.dumps(keys)
-    target_device = "cuda:3" if keys.device != "cuda:3" else "python"
 
-    with device_scope(target_device):
+    with device_scope:
+        target_device = Device.DEFAULT
         restored_keys = pickle.loads(payload)
 
     assert restored_keys.device == target_device

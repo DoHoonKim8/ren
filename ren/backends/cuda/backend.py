@@ -37,7 +37,6 @@ class CUDAProgram:
 
 
 class CUDABackend(Backend):
-    arch: str
     device: str
     graph = CUDAGraphRunner
     _all_backends: ClassVar[list[CUDABackend]] = []

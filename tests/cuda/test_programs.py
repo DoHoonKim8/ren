@@ -63,7 +63,7 @@ def _generated() -> Node:
 
 def test_generated_program():
     body = _generated()
-    with Context(DEV="cuda::sm_120"):
+    with Context(DEV="cuda:sm_120"):
         program = render_kernel(body, Device.renderer_for(Device.DEFAULT))
     sink, source = program.src
     assert (program.op, sink.op, source.op) == (Op.PROGRAM, Op.SINK, Op.SOURCE)

@@ -8,9 +8,11 @@ CUDA execution requires Linux, an NVIDIA GPU, and CUDA Toolkit 12.9.2 or newer.
 uv run main.py
 ```
 
-Ren selects CUDA when available, otherwise the Python reference backend. To choose explicitly, set `DEV=python` or `DEV=cuda`. Use `DEV=cuda:1` to select a specific GPU.
+Ren uses CUDA when available and the Python reference backend otherwise. Set `DEV=python` or `DEV=cuda` to choose a backend explicitly.
 
-To compile an exported computation without a GPU, specify the target architecture, for example `DEV=cuda::sm_120`. Creating a CUDA random stream still requires a GPU to upload its key.
+To use only GPU 1, set `CUDA_VISIBLE_DEVICES=1`. CUDA then exposes it as `cuda:0` in that process. To keep all GPUs visible, pass `device="cuda:1"` to an operation or use `Device.scope("cuda:1")` from `ren.device` to set the default for a block of code.
+
+Ren detects each GPU's architecture automatically. To export without a GPU, set the target architecture for all CUDA devices, for example `DEV=cuda:sm_120`. Create example inputs and keys inside `with Device.scope("python"):`, then call `ren.export(..., target="cuda")`.
 
 The example computes `x**2 + x + 1` on encrypted inputs. The decrypted result should be close to `[3.0, 7.0, 13.0]`. It uses the default CKKS parameters with bootstrapping disabled.
 

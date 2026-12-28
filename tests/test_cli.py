@@ -55,7 +55,6 @@ def test_init_does_not_import_runtime(tmp_path: Path):
 
 
 def test_generated_example_honors_device(tmp_path: Path, monkeypatch):
-    from ren.context import Context
     from ren.device import Device
     from ren import ckks
     from tests.ckks.params import small_params
@@ -69,7 +68,7 @@ def test_generated_example_honors_device(tmp_path: Path, monkeypatch):
         return keygen(small_params(), device="python")
 
     monkeypatch.setattr(ckks, "keygen", selected)
-    with Context(DEV="cuda:3"):
+    with Device.scope("cuda:3"):
         runpy.run_path(str(project / "main.py"), run_name="__main__")
     assert devices == ["cuda:3"]
 
