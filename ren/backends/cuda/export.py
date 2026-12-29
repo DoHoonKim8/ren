@@ -6,13 +6,13 @@ from string import Template
 
 from ren.engine.compile import compile_programs
 from ren.engine.tlsf import round_up
-from ren.export import Capture, nbytes
+from ren.export import Capture, c_symbol, nbytes
 from ren.ir import Node, Op
 from ren.renderer.cstyle import c_args
 
 
-def export_cuda(name: str, entries: dict[str, Capture]) -> dict[str, str]:
-    handle = f"ren_{name}"
+def export_cuda(name: str, entries: dict[str | None, Capture]) -> dict[str, str]:
+    handle = c_symbol(name)
     header = [
         f"""#pragma once
 #include <stddef.h>
@@ -58,12 +58,13 @@ void {handle}_destroy({handle} *s);
             dims = ", ".join(map(str, (*grid, *block_size)))
         return f"cuLaunchKernel({fn}, {dims}, {info.shared_mem}, NULL, (void*[]){{{args}}}, NULL)"
 
-    for prefix, (linear, inputs, outputs) in entries.items():
-        if prefix in {f"{handle}_create", f"{handle}_destroy"}:
+    for key, (linear, inputs, outputs) in entries.items():
+        prefix = c_symbol(name, key)
+        if key in {"create", "destroy"}:
             raise ValueError(f"{prefix} is reserved for the CUDA handle")
         for kind, nodes in (("input", inputs), ("output", outputs)):
             header.extend(f"#define {prefix}_{kind}_{i}_bytes {nbytes(node)}" for i, node in enumerate(nodes))
-        function = f"{handle}_run" if prefix == handle else prefix
+        function = f"{handle}_run" if key is None else prefix
         signature = f"int {function}({handle} *s, const void *const inputs[], void *(*next)(void *, size_t slot, size_t bytes), void *ctx)"
         header.append(signature + ";")
 

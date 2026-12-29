@@ -20,14 +20,35 @@ def nbytes(node: Node) -> int:
     return node.size * node.dtype.itemsize
 
 
+def c_symbol(name: str, key: str | None = None) -> str:
+    return f"ren_{name}" if key is None else f"ren_{name}_{key}"
+
+
 def _check_name(name: str) -> str:
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name):
         raise ValueError("provide an export name starting with a letter and containing only letters, digits and underscores")
     return name
 
 
+def _export_target(target: str) -> tuple[str, Callable[[str, dict[str | None, Capture]], dict[str, str]]]:
+    match target.strip().lower():
+        case "c":
+            from ren.backends.c.export import export_c
+
+            return "c", export_c
+        case "wasm":
+            from ren.backends.c.wasm import export_wasm
+
+            return "c", export_wasm
+        case _ if Device.is_cuda(target):
+            from ren.backends.cuda.export import export_cuda
+
+            return Device.canonicalize(target), export_cuda
+    raise ValueError(f"unsupported export target: {target}")
+
+
 def export(fn: Callable | Mapping[str, tuple[Callable, tuple]], /, *args, target: str = "c", name: str | None = None, **kwargs) -> dict[str, str]:
-    """Generate one standalone C source file and header.
+    """Generate a standalone C source file and header for one or more functions.
 
     Pass a function and example arguments, or a module name and a mapping
     of names to (function, args) pairs. For example,
@@ -42,6 +63,18 @@ def export(fn: Callable | Mapping[str, tuple[Callable, tuple]], /, *args, target
     For C, put the inputs in `slots[]` followed by the outputs. Pass scratch
     as the second argument. The header gives the buffer sizes in bytes.
     Use separate buffers aligned for their element types.
+
+    With `target="wasm"`, Ren also generates JavaScript bindings. To compile
+    `ops.c` to WebAssembly with Emscripten, run
+
+        emcc ops.c -O3 --no-entry -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sINITIAL_HEAP=0 -fvisibility=default -Wl,--export-dynamic -o ops.wasm
+
+    Import `load` from `ops.mjs` and pass it the bytes of `ops.wasm`.
+    `const ops = await load(bytes)` gives you `ops.square` and `ops.add`.
+    A single function uses its export name. Pass one `Uint8Array` per input.
+    Each call returns an array of `Uint8Array` copies, one per distinct
+    output in return order. Each instance keeps enough memory for its
+    largest call and reuses the workspace without clearing it between calls.
 
     For CUDA, create one handle for the module and pass it to each function
     along with an array of host inputs. Single functions use ren_<name>_run.
@@ -61,24 +94,19 @@ def export(fn: Callable | Mapping[str, tuple[Callable, tuple]], /, *args, target
     random generator on every call.
     """
     name = _check_name(name if name is not None else getattr(fn, "__name__", ""))
-    device = Device.canonicalize(target)
-    if device == "c":
-        from ren.backends.c.export import export_c as generate
-    elif Device.is_cuda(device):
-        from ren.backends.cuda.export import export_cuda as generate
-    else:
-        raise ValueError(f"unsupported export target: {target}")
+    device, generate = _export_target(target)
 
+    entries: dict[str | None, Capture]
     if isinstance(fn, Mapping):
         if not fn or args or kwargs:
             raise TypeError("pass a nonempty mapping with example arguments for each function")
-        entries = {f"ren_{name}_{_check_name(key)}": _capture(device, f, inputs, {}) for key, (f, inputs) in fn.items()}
+        entries = {_check_name(key): _capture(device, f, inputs, {}) for key, (f, inputs) in fn.items()}
     else:
-        entries = {f"ren_{name}": _capture(device, fn, args, kwargs)}
+        entries = {None: _capture(device, fn, args, kwargs)}
     linears = lower_functions([linear for linear, *_ in entries.values()])
-    for symbol, linear in zip(entries, linears, strict=True):
-        _, inputs, outputs = entries[symbol]
-        entries[symbol] = plan_memory(linear), inputs, outputs
+    for key, linear in zip(entries, linears, strict=True):
+        _, inputs, outputs = entries[key]
+        entries[key] = plan_memory(linear), inputs, outputs
     return generate(name, entries)
 
 

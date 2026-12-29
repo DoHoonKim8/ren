@@ -4,7 +4,7 @@ from dataclasses import replace
 
 from ren.device import Device
 from ren.engine.codegen import render_kernel
-from ren.export import Capture, nbytes
+from ren.export import Capture, c_symbol, nbytes
 from ren.ir import Node, Op
 from ren.renderer.cstyle import c_args, c_array
 
@@ -14,13 +14,14 @@ def scratch_size(linear: Node) -> int:
     return next((nbytes(n) for n in linear.toposort() if n.op is Op.ALLOC), 0)
 
 
-def export_c(name: str, entries: dict[str, Capture]) -> dict[str, str]:
+def export_c(name: str, entries: dict[str | None, Capture]) -> dict[str, str]:
     renderer = Device.renderer_for("c")
     programs: dict[Node, Node] = {}
     data: dict[Node, str] = {}
     header, functions = ["#pragma once"], []
 
-    for prefix, (linear, inputs, outputs) in entries.items():
+    for key, (linear, inputs, outputs) in entries.items():
+        prefix = c_symbol(name, key)
         slots = {slot: i for i, slot in enumerate(inputs + outputs)}
 
         def address(node: Node) -> str:
