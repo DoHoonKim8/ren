@@ -153,6 +153,7 @@ class PythonRenderer:
     call_lowering = None
     compiler = None
     supports_gidx = True
+    supports_special = False
     supported_dtypes = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64})
 
     def render(self, nodes: tuple[Node, ...]) -> None:

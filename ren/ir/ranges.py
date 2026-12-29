@@ -6,18 +6,25 @@ from .node import Node
 from .op import AxisType, Op
 
 
-def split_work_range(sink: Node) -> tuple[Node | None, tuple[Node, ...]]:
-    """Separate the independent outer range, if present, from the effects of one iteration."""
-    if len(sink.src) == 1 and (end := sink.src[0]).op is Op.END:
+def split_work_ranges(sink: Node) -> tuple[tuple[Node, ...], tuple[Node, ...]]:
+    """Separate the outer parallel axes from the effects of one work item."""
+    axes: list[Node] = []
+    effects = sink.src
+    while len(effects) == 1 and (end := effects[0]).op is Op.END and end.src[1].axis_type is not AxisType.LOOP:
         body, idx = end.src
-        if idx.axis_type is AxisType.WEAK:
-            return idx, body.src if body.op is Op.SINK else (body,)
-    return None, sink.src
+        axes.append(idx)
+        effects = body.src if body.op is Op.SINK else (body,)
+    return tuple(axes), effects
 
 
 def iteration_size(nodes: Iterable[Node]) -> int:
-    """One work item per global index, or one in total for a scalar kernel."""
-    return next((unwrap(n.src[0].const_val) for n in nodes if n.op is Op.GIDX), 1)
+    """One item per global index, one for a scalar kernel, or zero for explicit launch dimensions."""
+    for n in nodes:
+        if n.op is Op.GIDX:
+            return unwrap(n.src[0].const_val)
+        if n.op is Op.SPECIAL:
+            return 0
+    return 1
 
 
 def range_scopes(nodes: Sequence[Node]) -> tuple[dict[Node, frozenset[Node]], dict[Node, int]]:
@@ -39,4 +46,4 @@ def range_scopes(nodes: Sequence[Node]) -> tuple[dict[Node, frozenset[Node]], di
     return ranges, ends
 
 
-__all__ = ["split_work_range", "iteration_size", "range_scopes"]
+__all__ = ["split_work_ranges", "iteration_size", "range_scopes"]

@@ -8,7 +8,7 @@ from ren.engine.pattern import RuleSet, pat, rules
 from ren.ir.node import AddrSpace, KernelInfo, Node, ParamArg, ProgramInfo, ToRingArg, ToRnsArg, python_alu
 from ren.ir.op import AxisType, GroupOp, Op
 from ren.ir.call import get_output_slots, store_target
-from ren.ir.ranges import range_scopes, split_work_range
+from ren.ir.ranges import range_scopes, split_work_ranges
 from ren.polydist import PolyDist
 from ren.ring import RingSpec
 from ren.utils import unwrap
@@ -40,7 +40,7 @@ _storage = rules([
     ),
 ])
 
-_scalar = pat(GroupOp.Elementwise | {Op.LOAD, Op.CONST, Op.AFTER, Op.RANGE})
+_scalar = pat(GroupOp.Elementwise | {Op.LOAD, Op.CONST, Op.AFTER, Op.RANGE, Op.SPECIAL})
 scalar = _storage + rules([
     (pat.n(Op.CONST, (), dtype=dtypes.weakint), lambda n: isinstance(n.arg, int)),
     (pat.n(Op.INDEX, (pat.buf({Op.PARAM, Op.CONST_ARRAY}), pat(dtype=dtypes.index))), lambda n, buf: n.dtype is buf.dtype),
@@ -54,13 +54,17 @@ scalar = _storage + rules([
         lambda n: (
             None
             if n.src[0].base.op is not Op.BUFFER
-            else n.dtype is n.src[0].dtype and len(n.src) >= 2 and all(dep.op in {Op.STORE, Op.END, Op.RANGE} for dep in n.src[1:])
+            else n.dtype is n.src[0].dtype and len(n.src) >= 2 and all(dep.op in {Op.STORE, Op.END, Op.RANGE, Op.SPECIAL} for dep in n.src[1:])
         ),
     ),
     (
-        pat.n(Op.RANGE, (pat.size(_scalar.op, dtype=dtypes.index),), dtype=dtypes.index),
+        pat.n({Op.RANGE, Op.SPECIAL}, (pat.size(_scalar.op, dtype=dtypes.index),), dtype=dtypes.index),
         lambda n, size: (
-            isinstance(n.axis_type, AxisType) and isinstance(n.axis_id, int) and (n.axis_type is AxisType.LOOP or (size.const_val or 0) > 0)
+            isinstance(n.arg, tuple)
+            and len(n.arg) == 2
+            and isinstance(n.axis_type, AxisType)
+            and isinstance(n.axis_id, int)
+            and (n.axis_type is AxisType.LOOP or (size.const_val or 0) > 0)
         ),
     ),
     (pat.n(Op.END, (pat({Op.STORE, Op.END, Op.SINK}), pat(Op.RANGE)), dtype=dtypes.void), lambda n: n.arg is None),
@@ -150,7 +154,7 @@ def _iterations(loops: Sequence[Node], env: dict[Node, int]) -> Iterator[dict[No
         yield from _iterations(loops[1:], env)
 
 
-def _validate_structure(nodes: Sequence[Node], axis: Node | None) -> None:
+def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...]) -> None:
     """Check loops, registers, and the planes written to shared or looped outputs."""
     ranges, ends = range_scopes(nodes)
     if ranges[nodes[-1]]:
@@ -158,7 +162,7 @@ def _validate_structure(nodes: Sequence[Node], axis: Node | None) -> None:
 
     def values(expr: Node, user: Node | None = None) -> list[int]:
         """Enumerate the serial iterations only. Each work item uses the same offset."""
-        active = ranges[expr if user is None else user] - {axis}
+        active = ranges[expr if user is None else user].difference(axes)
         loops = sorted(active, key=ends.__getitem__, reverse=True)
         return [_evaluate(expr, env) for env in _iterations(loops, {})]
 
@@ -170,7 +174,8 @@ def _validate_structure(nodes: Sequence[Node], axis: Node | None) -> None:
             body, loop = node.src
             if ends[loop] != pos or loop not in ranges[body]:
                 raise ValueError("END must close one active RANGE exactly once")
-    if len({loop.axis_id for loop in ends}) != len(ends) or len(set(register_slots)) != len(register_slots):
+    loops = [loop for loop in ends if loop.axis_type in (AxisType.LOOP, AxisType.WEAK)]
+    if len({loop.axis_id for loop in loops}) != len(loops) or len(set(register_slots)) != len(register_slots):
         raise ValueError("kernel requires one RANGE per loop id and one BUFFER per register slot")
     for loop in ends:
         values(loop.src[0])
@@ -199,19 +204,27 @@ def _validate_structure(nodes: Sequence[Node], axis: Node | None) -> None:
                 raise ValueError("register accesses around a STORE must be ordered by dependencies")
 
     # Each iteration writes a plane. Planes written to one parameter must not overlap.
-    extent = unwrap(axis.src[0].const_val) if axis is not None else 1
+    # Construct the dense work-item index symbolically, with local x varying fastest.
+    axis, extent = None, 1
+    for a in sorted(axes, key=lambda a: (a.axis_type, -a.axis_id)):
+        size = unwrap(a.src[0].const_val)
+        axis = a if axis is None else axis * size + a
+        extent *= size
+    explicit = bool(axes and axes[0].axis_type is not AxisType.WEAK)
     planes: defaultdict[Node, list[int]] = defaultdict(list)
     checked: set[Node] = set()
     for store in nodes[-1].stores:
         if (buf := store_target(store)).op is not Op.PARAM:
             continue
         idx = store.src[0].src[1]
-        base, offset = (idx.src if idx.src[0] is axis else idx.src[::-1]) if idx.op is Op.ADD else (idx, Node.const(0, dtypes.index))
+        base, offset = idx, Node.const(0, dtypes.index)
+        if idx is not axis and idx.op is Op.ADD:
+            base, offset = idx.src if idx.src[0] is axis else idx.src[::-1]
         try:
             written = values(offset, store) if base is axis else None
         except ValueError:
             written = None
-        if ranges[store] - {axis} or planes[buf]:
+        if explicit or ranges[store].difference(axes) or planes[buf]:
             checked.add(buf)
         planes[buf].extend(written if written is not None else [-1])
     for buf in checked:
@@ -220,7 +233,7 @@ def _validate_structure(nodes: Sequence[Node], axis: Node | None) -> None:
             raise ValueError("generated kernel requires disjoint in-bounds stores to a shared output slot")
 
 
-def validate_kernel(nodes: Sequence[Node]) -> None:
+def validate_kernel(nodes: Sequence[Node], *, lowered: bool = False) -> None:
     """Check the structure, argument slots, and dependencies of a compute kernel."""
     kernel = nodes[-1]
     if kernel.op is not Op.SINK or not isinstance(kernel.arg, KernelInfo):
@@ -249,15 +262,27 @@ def validate_kernel(nodes: Sequence[Node]) -> None:
                 raise ValueError("TO_RING output size must match the destination ring")
         return
 
-    axis, effects = split_work_range(kernel)
-    inner_axes = {n.axis_type for n in nodes if n.op is Op.RANGE and n is not axis}
-    if AxisType.WEAK in inner_axes:
+    if lowered:
+        axes, effects = tuple(n for n in nodes if n.op is Op.SPECIAL), kernel.src
+        if any(axis.axis_type not in (AxisType.GLOBAL, AxisType.LOCAL) for axis in axes):
+            raise ValueError("SPECIAL requires a GLOBAL or LOCAL axis")
+    else:
+        if Op.SPECIAL in ops:
+            raise ValueError("SPECIAL is only valid in a lowered kernel")
+        axes, effects = split_work_ranges(kernel)
+    inner_axes = {n.axis_type for n in nodes if n.op is Op.RANGE and n not in axes}
+    weak = any(axis.axis_type is AxisType.WEAK for axis in axes)
+    if AxisType.WEAK in inner_axes or (weak and len(axes) != 1):
         raise ValueError("a kernel supports one outer work range")
-    if Op.MOD_REDUCE in ops and (axis is None or axis.src[0].const_val != kernel.arg.ring.storage_size):
+    if inner_axes - {AxisType.LOOP} or (not weak and any(axis.axis_id not in range(3) for axis in axes)):
+        raise ValueError("workgroup axes must be outer ranges with dimensions 0, 1 or 2")
+    if len({axis.arg for axis in axes}) != len(axes):
+        raise ValueError("duplicate workgroup axis")
+    if Op.MOD_REDUCE in ops and (not weak or axes[0].src[0].const_val != kernel.arg.ring.storage_size):
         raise ValueError("work range must match the ring's storage size for modular arithmetic")
     outputs = set(get_output_slots(kernel))
-    if Op.BUFFER in ops or inner_axes or len(outputs) != len(kernel.stores):
-        _validate_structure(nodes, axis)
+    if Op.BUFFER in ops or inner_axes or (axes and not weak) or len(outputs) != len(kernel.stores):
+        _validate_structure(nodes, axes)
     elif set(kernel.stores) != set(effects):
         raise ValueError("kernel must contain only top-level STOREs")
     definitions = {s for n in nodes if n.op is Op.AFTER for s in n.src[1:]}
