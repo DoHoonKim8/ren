@@ -37,8 +37,11 @@ jobs:
       - uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
         with:
           version: 7.0.5
-      - name: Run fast tests
-        run: uv run --no-sync pytest -q -n auto --dist worksteal -m "not slow" --ignore=tests/packaging --durations=20
+      - name: Run fast tests on Python and C
+        run: |
+          args=(-q -n auto --dist worksteal -m "not slow" --ignore=tests/packaging --durations=20)
+          DEV=python uv run --no-sync pytest "${args[@]}"
+          DEV=c CC=clang uv run --no-sync pytest "${args[@]}"
 
   packaging:
     runs-on: ubuntu-latest

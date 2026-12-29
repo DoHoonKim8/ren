@@ -1,6 +1,5 @@
 from fractions import Fraction
 import shlex
-import shutil
 import struct
 import subprocess
 
@@ -8,6 +7,7 @@ import pytest
 
 import ren
 from ren import tree
+from ren.backends.c.compiler import CCompiler
 from ren.ckks import decrypt, encode, encrypt, keygen
 from ren.context import getenv
 from ren.device import Device
@@ -21,7 +21,7 @@ from tests.utils import mixed_prime_ring
 
 
 CC = shlex.split(getenv("CC", "cc"))
-pytestmark = pytest.mark.skipif(shutil.which(CC[0]) is None, reason="requires a C compiler")
+pytestmark = pytest.mark.skipif(not CCompiler().is_available(), reason="requires a C compiler")
 
 
 def _build(tmp_path, fn, *args, outputs=1, **kwargs):

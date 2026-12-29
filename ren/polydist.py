@@ -21,7 +21,7 @@ class PolyDist(ABC):
     A probability distribution that can be used to generate random polynomials.
 
     Any class that inherits from PolyDist should have a concrete implementation in
-    the cuda and python backends.
+    the CUDA, C and Python backends.
     """
 
     n: int

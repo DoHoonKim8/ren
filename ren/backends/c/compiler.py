@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import platform
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,9 @@ class CCompiler:
 
     def __init__(self) -> None:
         self.args = [*shlex.split(getenv("CC", "cc")), "-shared", "-fPIC", "-O2", "-DREN_KERNEL=", "-x", "c", "-"]
+
+    def is_available(self) -> bool:
+        return shutil.which(self.args[0]) is not None
 
     def _cache_path(self, src: str) -> Path:
         key = "\0".join([sys.platform, platform.machine(), *self.args, src])

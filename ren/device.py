@@ -67,9 +67,12 @@ class _DeviceRegistry:
         else:
             if cuda.is_available():
                 return "cuda:0"
+        from ren.backends.c.compiler import CCompiler
+
+        device = "c" if CCompiler().is_available() else "python"
         if DEBUG >= 1:
-            print("CUDA unavailable; using python")
-        return "python"
+            print(f"CUDA unavailable; using {device}")
+        return device
 
     @contextmanager
     def scope(self, device: str) -> Generator[None]:

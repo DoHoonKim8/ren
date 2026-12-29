@@ -2,7 +2,6 @@
 
 from math import prod
 from random import Random
-import shutil
 from unittest.mock import patch
 
 import pytest
@@ -33,7 +32,7 @@ def _expected(values, src, dst, mode):
     "device",
     [
         "python",
-        pytest.param("c", marks=pytest.mark.skipif(shutil.which(CCompiler().args[0]) is None, reason="requires a C compiler")),
+        pytest.param("c", marks=pytest.mark.skipif(not CCompiler().is_available(), reason="requires a C compiler")),
         pytest.param("cuda:0", marks=pytest.mark.requires_cuda),
     ],
 )

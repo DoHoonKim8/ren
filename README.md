@@ -2,11 +2,9 @@
 
 Ren is an engine for computing on encrypted data without decrypting it.
 
-We want you to write circuits the way you think about them, using familiar Python syntax to operate on ciphertexts. Ren implements [CKKS](https://eprint.iacr.org/2016/421), a fully homomorphic encryption (FHE) scheme for approximate arithmetic on encrypted numbers. Its compiler lowers the underlying polynomial ring operations to GPU kernels.
+We want you to write circuits the way you think about them, using familiar Python syntax to operate on ciphertexts. Ren implements [CKKS](https://eprint.iacr.org/2016/421), a fully homomorphic encryption (FHE) scheme for approximate arithmetic on encrypted numbers. Its compiler lowers the underlying polynomial ring operations to CPU or GPU kernels.
 
-Ren's design is heavily based on [tinygrad](https://github.com/tinygrad/tinygrad), and we share its preference for a small, simple codebase with few dependencies. We want every layer to be easy to understand and change, from the CKKS implementation down to the GPU kernels.
-
-CUDA is the first supported target, with a Python reference backend for testing and small experiments.
+Ren's design is heavily based on [tinygrad](https://github.com/tinygrad/tinygrad), and we share its preference for a small, simple codebase with few dependencies. We want every layer to be easy to understand and change, from the CKKS implementation down to the kernels.
 
 Ren is in active development and we haven't relied on it in a high-stakes production setting.
 
@@ -22,6 +20,7 @@ You'll need:
 
 - Git and [uv](https://docs.astral.sh/uv/)
 - For CUDA: Linux and CUDA Toolkit >=12.9.2
+- For C: GCC or Clang with `unsigned __int128` support. Set `CC` to change the compiler (default `cc`).
 
 ```bash
 uvx --from 'git+https://github.com/fieldextension/ren.git@main' ren init my-project
@@ -32,7 +31,7 @@ uv run pytest
 
 The starter runs the [example below](#example) with default CKKS parameters and bootstrapping disabled. To try a different computation, edit `circuit()` in `main.py` and update the expected result in `test_main.py`.
 
-Ren uses CUDA when available and the Python reference backend otherwise. Set `DEV=python` or `DEV=cuda` to choose a backend explicitly.
+Ren tries CUDA first, then C if it finds the compiler, then the Python reference backend. Set `DEV=cuda`, `DEV=c` or `DEV=python` to choose a backend explicitly.
 
 To use only GPU 1, set `CUDA_VISIBLE_DEVICES=1`. CUDA then exposes it as `cuda:0` in that process. To keep all GPUs visible, pass `device="cuda:1"` to an operation or use `Device.scope("cuda:1")` from `ren.device` to set the default for a block of code.
 

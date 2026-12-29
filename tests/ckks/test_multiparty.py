@@ -1090,7 +1090,7 @@ class BaseTestMultipartyDKG:
 
 
 def slow_if_cuda(func):
-    if Device.DEFAULT != "python":
+    if Device.is_cuda(Device.DEFAULT):
         return pytest.mark.slow()(func)
     return func
 

@@ -2,13 +2,13 @@
 
 This is a [uv](https://docs.astral.sh/uv/) project. Use uv to install its dependencies so it resolves Ren from the source in `pyproject.toml`.
 
-CUDA execution requires Linux, an NVIDIA GPU, and CUDA Toolkit 12.9.2 or newer.
+CUDA execution requires Linux, an NVIDIA GPU, and CUDA Toolkit 12.9.2 or newer. The C backend needs GCC or Clang with `unsigned __int128` support. Set `CC` to change the compiler (default `cc`).
 
 ```bash
 uv run main.py
 ```
 
-Ren uses CUDA when available and the Python reference backend otherwise. Set `DEV=python` or `DEV=cuda` to choose a backend explicitly.
+Ren tries CUDA first, then C if it finds the compiler, then the Python reference backend. Set `DEV=cuda`, `DEV=c` or `DEV=python` to choose a backend explicitly.
 
 To use only GPU 1, set `CUDA_VISIBLE_DEVICES=1`. CUDA then exposes it as `cuda:0` in that process. To keep all GPUs visible, pass `device="cuda:1"` to an operation or use `Device.scope("cuda:1")` from `ren.device` to set the default for a block of code.
 

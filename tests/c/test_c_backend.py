@@ -1,6 +1,5 @@
 from fractions import Fraction
 from math import prod
-import shutil
 import subprocess
 from unittest.mock import patch
 
@@ -21,7 +20,7 @@ from ren.random import ChaChaRng
 
 from tests.utils import _ring, eval_scalar, mixed_prime_ring, neg_convolve_naive, rand_int_arr
 
-pytestmark = pytest.mark.skipif(shutil.which(CCompiler().args[0]) is None, reason="requires a C compiler")
+pytestmark = pytest.mark.skipif(not CCompiler().is_available(), reason="requires a C compiler")
 
 
 def test_native_calls():
@@ -115,6 +114,12 @@ def test_poly_sum(dtype):
     a, b = rand_int_arr(size=16, bound=1 << 20), rand_int_arr(size=16, bound=1 << 20)
     total = Poly(a, ring, device="python").to("c") + Poly(b, ring, device="python").to("c")
     assert total.to("python").tolist() == [(x + y) % ring.q for x, y in zip(a, b)]
+
+
+def test_long_sum():
+    ring = _ring(4, [50])
+    polys = [Poly([i, 1, 0, -1], ring, device="c").realize() for i in range(300)]
+    assert sum(polys[1:], polys[0]).to_centered_list() == [sum(range(300)), 300, 0, -300]
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])

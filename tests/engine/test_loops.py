@@ -1,5 +1,3 @@
-import shutil
-
 import numpy as np
 import pytest
 
@@ -21,7 +19,7 @@ from tests.utils import render_cuda, run_kernel
 @pytest.fixture(
     params=[
         "python",
-        pytest.param("c", marks=pytest.mark.skipif(shutil.which(CCompiler().args[0]) is None, reason="requires a C compiler")),
+        pytest.param("c", marks=pytest.mark.skipif(not CCompiler().is_available(), reason="requires a C compiler")),
         pytest.param("cuda:0", marks=pytest.mark.requires_cuda),
     ]
 )

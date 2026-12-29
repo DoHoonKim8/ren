@@ -36,11 +36,23 @@ _ALU_FORMATS = {
     Op.WHERE: "({} ? {} : {})",
 }
 
+
+def _render_alu(n: Node, values: dict[Node, str]) -> str:
+    args = []
+    for src in n.src:
+        expr = values[src]
+        # Flatten unsigned sums so long reductions stay below Clang's nesting limit.
+        if n.op is src.op is Op.ADD and n.dtype in dtypes.uints and expr.startswith("("):
+            expr = expr[1:-1]
+        args.append(expr)
+    return _ALU_FORMATS[n.op].format(*args)
+
+
 cstyle_rules = rules([
     (pat.buf.index(pat.idx), lambda buf, idx, values: f"{values[buf]}[{values[idx]}]"),
     (pat.ptr.load(), lambda ptr, values: values[ptr]),
     (pat.ptr.store(pat.value), lambda ptr, value, values: f"{values[ptr]} = {values[value]}"),
-    (pat.n(_ALU_FORMATS), lambda n, values: _ALU_FORMATS[n.op].format(*(values[s] for s in n.src))),
+    (pat.n(_ALU_FORMATS), _render_alu),
 ])
 
 

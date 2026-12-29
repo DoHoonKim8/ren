@@ -1,5 +1,6 @@
 import asyncio
 import os
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +12,7 @@ import pytest
 
 from ren.allocator import Allocator, HostAllocator
 from ren.backend import Backend
+from ren.backends.c.compiler import CCompiler
 from ren.backends.python import PythonBackend
 import ren.backends.cuda
 from ren.buffer import Buffer
@@ -18,35 +20,41 @@ from ren.context import Context, DEV
 from ren.device import CUDADevice, Device, Target, _DeviceRegistry
 
 
-@pytest.mark.parametrize("available, expected", [(True, "cuda:0"), (False, "python")])
+@pytest.mark.parametrize("cuda, c, expected", [(True, True, "cuda:0"), (False, True, "c"), (False, False, "python")])
 @pytest.mark.parametrize("debug", [0, 1])
-def test_default_selection(monkeypatch, capsys, available, expected, debug):
-    probe = Mock(return_value=available)
-    monkeypatch.setattr(ren.backends.cuda, "api", SimpleNamespace(is_available=probe), raising=False)
+def test_default_selection(monkeypatch, capsys, cuda, c, expected, debug):
+    cuda_probe, c_probe = Mock(return_value=cuda), Mock(return_value=c)
+    monkeypatch.setattr(ren.backends.cuda, "api", SimpleNamespace(is_available=cuda_probe), raising=False)
+    monkeypatch.setattr(CCompiler, "is_available", c_probe)
     devices = _DeviceRegistry()
     with Context(DEV="", DEBUG=debug):
         assert devices.canonicalize("cuda:3") == "cuda:3"
         with devices.scope("python"):
             assert devices.DEFAULT == "python"
-        for override, device in (("python", "python"), ("cuda", "cuda:0")):
+        for override, device in (("python", "python"), ("c", "c"), ("cuda", "cuda:0")):
             with Context(DEV=override):
                 assert devices.DEFAULT == device
-        probe.assert_not_called()
+        cuda_probe.assert_not_called()
+        c_probe.assert_not_called()
         assert capsys.readouterr() == ("", "")
         assert devices.DEFAULT == expected
         with Context(DEV="python"):
             assert devices.DEFAULT == "python"
         assert devices.DEFAULT == expected
-    probe.assert_called_once_with()
-    assert capsys.readouterr() == ("CUDA unavailable; using python\n" if debug and not available else "", "")
+    cuda_probe.assert_called_once_with()
+    assert c_probe.call_count == (0 if cuda else 1)
+    assert capsys.readouterr() == (f"CUDA unavailable; using {expected}\n" if debug and not cuda else "", "")
 
 
-def test_detection_without_cuda_bindings():
-    code = "import sys; sys.modules['cuda.bindings'] = None; from ren.device import Device; assert Device.DEFAULT == 'python'"
+@pytest.mark.parametrize("cc, expected", [("cc -O2", "c"), ("missing-compiler", "python")])
+def test_detection_without_cuda_bindings(cc, expected):
+    if expected == "c" and not shutil.which("cc"):
+        pytest.skip("requires a C compiler")
+    code = "import sys; sys.modules['cuda.bindings'] = None; from ren.device import Device; print(Device.DEFAULT)"
     result = subprocess.run(
-        [sys.executable, "-c", code], env=os.environ | {"DEV": "", "DEBUG": "1"}, capture_output=True, text=True, check=True, timeout=30
+        [sys.executable, "-c", code], env=os.environ | {"DEV": "", "DEBUG": "0", "CC": cc}, capture_output=True, text=True, check=True, timeout=30
     )
-    assert result.stdout == "CUDA unavailable; using python\n"
+    assert result.stdout.strip() == expected
     assert result.stderr == ""
 
 
