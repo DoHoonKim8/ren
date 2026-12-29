@@ -27,8 +27,19 @@ scheduled_call = rules([
 ])
 
 
-# AFTER orders the accesses to a register without changing what it names.
-_register = pat(Op.BUFFER).unwrap(Op.AFTER)
+# AFTER orders accesses without changing the buffer being addressed.
+_buffer = pat(Op.BUFFER).unwrap(Op.AFTER)
+
+
+def _buffer_after(n: Node) -> bool | None:
+    buf, *deps = n.src
+    if buf.base.op is not Op.BUFFER:
+        return None
+    if n.dtype is not buf.dtype or not deps:
+        return False
+    if buf.base.arg.addrspace is AddrSpace.LOCAL:
+        return buf.op is Op.BUFFER and len(deps) == 1 and deps[0].op is Op.BARRIER
+    return all(dep.op in {Op.STORE, Op.END, Op.RANGE, Op.SPECIAL} for dep in deps)
 
 
 _storage = rules([
@@ -45,18 +56,20 @@ scalar = _storage + rules([
     (pat.n(Op.CONST, (), dtype=dtypes.weakint), lambda n: isinstance(n.arg, int)),
     (pat.n(Op.INDEX, (pat.buf({Op.PARAM, Op.CONST_ARRAY}), pat(dtype=dtypes.index))), lambda n, buf: n.dtype is buf.dtype),
     (pat(Op.PARAM).index(pat(dtype=dtypes.index)).store(_scalar), lambda: True),
-    # Registers hold one word type; wider values stay temporaries of a single iteration.
-    (pat.n(Op.BUFFER, (), dtype=dtypes.uints), lambda n: isinstance(n.arg, ParamArg) and n.arg.addrspace is AddrSpace.REG and n.arg.buffer is None),
-    (pat.n(Op.INDEX, (_register, pat(dtype=dtypes.index))), lambda n: n.dtype is n.src[0].dtype),
-    (_register.index(pat(dtype=dtypes.index)).store(_scalar), lambda: True),
+    # Internal buffers hold one word type. Wider values stay temporaries.
     (
-        pat.n(Op.AFTER),
+        pat.n(Op.BUFFER, (), dtype=dtypes.uints),
         lambda n: (
-            None
-            if n.src[0].base.op is not Op.BUFFER
-            else n.dtype is n.src[0].dtype and len(n.src) >= 2 and all(dep.op in {Op.STORE, Op.END, Op.RANGE, Op.SPECIAL} for dep in n.src[1:])
+            isinstance(n.arg, ParamArg)
+            and n.arg.buffer is None
+            and isinstance(n.arg.size, int)
+            and (n.arg.addrspace is AddrSpace.REG or (n.arg.addrspace is AddrSpace.LOCAL and isinstance(n.arg.slot, int) and n.arg.slot >= 0))
         ),
     ),
+    (pat.n(Op.INDEX, (_buffer, pat(dtype=dtypes.index))), lambda n: n.dtype is n.src[0].dtype),
+    (_buffer.index(pat(dtype=dtypes.index)).store(_scalar), lambda: True),
+    (pat.n(Op.AFTER), _buffer_after),
+    (pat.n(Op.BARRIER, pat(Op.STORE), dtype=dtypes.void), lambda n: bool(n.src) and n.arg is None),
     (
         pat.n({Op.RANGE, Op.SPECIAL}, (pat.size(_scalar.op, dtype=dtypes.index),), dtype=dtypes.index),
         lambda n, size: (
@@ -154,6 +167,52 @@ def _iterations(loops: Sequence[Node], env: dict[Node, int]) -> Iterator[dict[No
         yield from _iterations(loops[1:], env)
 
 
+def _dense_index(axes: tuple[Node, ...]) -> tuple[Node | None, int]:
+    """Construct the dense work-item index symbolically, with local x varying fastest."""
+    index, extent = None, 1
+    for axis in sorted(axes, key=lambda a: (a.axis_type, -a.axis_id)):
+        size = unwrap(axis.src[0].const_val)
+        index = axis if index is None else index * size + axis
+        extent *= size
+    return index, extent
+
+
+def _validate_shared(axes: tuple[Node, ...], accesses: list[Node], barriers: list[Node]) -> None:
+    """Prove one exchange of disjoint planes, each filled once by the whole workgroup."""
+    lane, width = _dense_index(tuple(a for a in axes if a.axis_type is AxisType.LOCAL))
+    if lane is None or len(barriers) != 1:
+        raise ValueError("shared memory requires LOCAL axes and one workgroup barrier")
+    (barrier,) = barriers
+    stores = {n for n in accesses if n.op is Op.STORE}
+    if not stores or set(barrier.src) != stores or len(barrier.src) != len(stores):
+        raise ValueError("barrier must depend on all shared stores and only those stores")
+
+    written: set[tuple[Node, int]] = set()
+    for access in accesses:
+        buf, index = access.src[0].src
+        # Each lane owns one element per plane. Reads may rotate within a completed plane.
+        offset = 0
+        if index is not lane and index.op is Op.ADD:
+            index, plane = index.src
+            offset = _evaluate(plane, {})
+        if offset % width or offset + width > buf.base.arg.size:
+            raise ValueError("shared plane is misaligned or out of bounds")
+        if access.op is Op.LOAD and index.op is Op.MOD:
+            shift, divisor = index.src
+            if _evaluate(divisor, {}) != width or shift.op is not Op.ADD or _evaluate(shift.src[1], {}) + width > (1 << 63):
+                raise ValueError("shared reads may only rotate within a plane")
+            index = shift.src[0]
+        if index is not lane:
+            raise ValueError("shared index must use the dense local lane")
+        key = (buf.base, offset)
+        if access.op is Op.STORE:
+            if buf.op is not Op.BUFFER or key in written:
+                raise ValueError("shared stores must fill disjoint planes before the barrier")
+            written.add(key)
+        elif buf.op is not Op.AFTER or buf.src != (buf.base, barrier) or key not in written:
+            raise ValueError("shared reads require a barrier after writing the same plane")
+
+
 def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...]) -> None:
     """Check loops, registers, and the planes written to shared or looped outputs."""
     ranges, ends = range_scopes(nodes)
@@ -166,17 +225,20 @@ def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...]) -> None:
         loops = sorted(active, key=ends.__getitem__, reverse=True)
         return [_evaluate(expr, env) for env in _iterations(loops, {})]
 
-    register_slots = []
+    buffer_slots = []
+    barriers = []
     for pos, node in enumerate(nodes):
         if node.op is Op.BUFFER:
-            register_slots.append(node.arg.slot)
+            buffer_slots.append((node.arg.addrspace, node.arg.slot))
+        elif node.op is Op.BARRIER:
+            barriers.append(node)
         elif node.op is Op.END:
             body, loop = node.src
             if ends[loop] != pos or loop not in ranges[body]:
                 raise ValueError("END must close one active RANGE exactly once")
     loops = [loop for loop in ends if loop.axis_type in (AxisType.LOOP, AxisType.WEAK)]
-    if len({loop.axis_id for loop in loops}) != len(loops) or len(set(register_slots)) != len(register_slots):
-        raise ValueError("kernel requires one RANGE per loop id and one BUFFER per register slot")
+    if len({loop.axis_id for loop in loops}) != len(loops) or len(set(buffer_slots)) != len(buffer_slots):
+        raise ValueError("kernel requires one RANGE per loop id and one BUFFER per address space and slot")
     for loop in ends:
         values(loop.src[0])
 
@@ -185,31 +247,34 @@ def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...]) -> None:
     accesses: defaultdict[Node, list[Node]] = defaultdict(list)
     own: dict[Node, int] = {}
     reached: dict[Node, int] = {}  # Accesses a node depends on, as a set of their bits.
-    for node in nodes if register_slots else ():
+    shared: list[Node] = []
+    for node in nodes if buffer_slots else ():
         seen = 0
         for i, source in enumerate(node.src):
             seen |= reached[source]
             if source.op in {Op.BUFFER, Op.AFTER} and source.base.op is Op.BUFFER and (i or node.op not in {Op.INDEX, Op.AFTER}):
-                raise ValueError("a register can only be indexed or ordered with AFTER")
-        if node.op in {Op.LOAD, Op.STORE} and node.src[0].op is Op.INDEX and (reg := node.src[0].src[0].base).op is Op.BUFFER:
-            if not all(0 <= i < reg.arg.size for i in values(node.src[0].src[1])):
-                raise ValueError("register index out of range")
-            own[node] = 1 << len(own)
-            seen |= own[node]
-            accesses[reg].append(node)
+                raise ValueError("a kernel buffer can only be indexed or ordered with AFTER")
+        if node.op in {Op.LOAD, Op.STORE} and node.src[0].op is Op.INDEX and (buf := node.src[0].src[0].base).op is Op.BUFFER:
+            if buf.arg.addrspace is AddrSpace.LOCAL:
+                if ranges[node].difference(axes):
+                    raise ValueError("shared accesses must occur outside serial loops")
+                shared.append(node)
+            else:
+                if not all(0 <= i < buf.arg.size for i in values(node.src[0].src[1])):
+                    raise ValueError("register index out of range")
+                own[node] = 1 << len(own)
+                seen |= own[node]
+                accesses[buf].append(node)
         reached[node] = seen
+    if shared or barriers:
+        _validate_shared(axes, shared, barriers)
     for group in accesses.values():
         for store in (node for node in group if node.op is Op.STORE):
             if any(other is not store and not (reached[other] & own[store] or reached[store] & own[other]) for other in group):
                 raise ValueError("register accesses around a STORE must be ordered by dependencies")
 
     # Each iteration writes a plane. Planes written to one parameter must not overlap.
-    # Construct the dense work-item index symbolically, with local x varying fastest.
-    axis, extent = None, 1
-    for a in sorted(axes, key=lambda a: (a.axis_type, -a.axis_id)):
-        size = unwrap(a.src[0].const_val)
-        axis = a if axis is None else axis * size + a
-        extent *= size
+    axis, extent = _dense_index(axes)
     explicit = bool(axes and axes[0].axis_type is not AxisType.WEAK)
     planes: defaultdict[Node, list[int]] = defaultdict(list)
     checked: set[Node] = set()
@@ -281,7 +346,7 @@ def validate_kernel(nodes: Sequence[Node], *, lowered: bool = False) -> None:
     if Op.MOD_REDUCE in ops and (not weak or axes[0].src[0].const_val != kernel.arg.ring.storage_size):
         raise ValueError("work range must match the ring's storage size for modular arithmetic")
     outputs = set(get_output_slots(kernel))
-    if Op.BUFFER in ops or inner_axes or (axes and not weak) or len(outputs) != len(kernel.stores):
+    if Op.BUFFER in ops or Op.BARRIER in ops or inner_axes or (axes and not weak) or len(outputs) != len(kernel.stores):
         _validate_structure(nodes, axes)
     elif set(kernel.stores) != set(effects):
         raise ValueError("kernel must contain only top-level STOREs")

@@ -4,7 +4,7 @@ from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
 from ren.ir import AxisType, Op
 from ren.ir.ranges import iteration_size
-from ren.ir.node import Node
+from ren.ir.node import AddrSpace, Node
 from ren.renderer.cstyle import CStyleRenderer, cstyle_rules
 
 from . import lowering
@@ -28,7 +28,8 @@ class CUDARenderer(CStyleRenderer):
         rules([
             (pat(Op.GIDX), lambda values: "idx"),
             (pat.n(Op.SPECIAL), _coordinate),
-            # A register is local to the thread, so only buffer reads go through __ldg.
+            (pat(Op.BARRIER), lambda values: "__syncthreads()"),
+            # Registers and shared arrays are read directly. Only global memory uses __ldg.
             (pat.ptr(Op.INDEX, (pat(Op.BUFFER).unwrap(Op.AFTER), pat())).load(), lambda ptr, values: values[ptr]),
             (pat.ptr.load(), lambda ptr, values: f"__ldg(&{values[ptr]})"),
             (pat.n(Op.BITREVERSE, pat.x), lambda n, x, values: f"(__brevll({values[x]}) >> (64 - {n.arg}))"),
@@ -39,6 +40,12 @@ class CUDARenderer(CStyleRenderer):
     def __init__(self, arch: str, *, debug: bool = False):
         self.compiler = CUDACompiler(arch, debug=debug)
         self.call_lowering = lowering.call_lowering(arch)
+
+    def render_buffer(self, n: Node) -> tuple[str, str]:
+        if n.arg.addrspace is AddrSpace.LOCAL:
+            name = f"tile{n.arg.slot}"
+            return name, f"__shared__ {self.render_dtype(n.dtype)} {name}[{n.arg.size}];"
+        return super().render_buffer(n)
 
     def render(self, nodes: tuple[Node, ...]) -> str:
         sink = nodes[-1]

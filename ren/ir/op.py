@@ -53,6 +53,7 @@ class Op(IntEnum):
     GETADDR = auto()  # Address of storage or an indexed element
     LOAD = auto()  # Dereference: LOAD(INDEX(...)) reads from buffer
     STORE = auto()  # Write an indexed element or a whole buffer
+    BARRIER = auto()  # Workgroup synchronization after the shared stores in src
     RANGE = auto()  # Index in [0, src[0]), arg=(axis type, kernel-local id)
     END = auto()  # Loop exit: END(body, RANGE) runs body once per iteration; consumers run after the loop
 
@@ -62,7 +63,7 @@ class Op(IntEnum):
     TABLE = auto()  # Read-only table bound to a device buffer at link time
     BUFFER_VIEW = auto()  # Zero-copy view: src=(base,), arg=(result element count, offset in source elements)
     COPY = auto()  # Lazy transfer to another device, scheduled as a whole-buffer STORE
-    BUFFER = auto()  # Owned storage: arg=ParamArg with backing Buffer, or a kernel register (AddrSpace.REG)
+    BUFFER = auto()  # Owned storage: arg=ParamArg with backing Buffer, or internal kernel storage (REG or LOCAL)
     EXTERN = auto()  # Buffer supplied when linking an exported computation
     ALLOC = auto()  # Storage request bound per invocation: arg=ParamArg
     DEVICE = auto()  # Device tag (arg=device_name string, e.g. "cuda:0")
@@ -96,7 +97,7 @@ class GroupOp:
     Elementwise = ALU | {Op.CAST}
 
     Conversion = frozenset({Op.NTT, Op.INTT, Op.TO_RNS, Op.FROM_RNS, Op.TO_RING, Op.RESCALE})
-    Memory = frozenset({Op.PARAM, Op.GIDX, Op.SPECIAL, Op.INDEX, Op.LOAD, Op.STORE})
+    Memory = frozenset({Op.PARAM, Op.GIDX, Op.SPECIAL, Op.INDEX, Op.LOAD, Op.STORE, Op.BARRIER})
     Defines = frozenset({Op.TABLE, Op.BUFFER, Op.ALLOC, Op.PARAM, Op.EXTERN})
     Metadata = frozenset({Op.AS_RING, Op.AFTER})
 

@@ -102,6 +102,7 @@ class AddrSpace(IntEnum):
 
     GLOBAL = auto()  # Device memory shared by every work item
     REG = auto()  # Private to one work item of a kernel
+    LOCAL = auto()  # Shared by all work items in one workgroup
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -227,6 +228,16 @@ class Node(ScalarMixin, metaclass=CacheMeta):
     def register(slot: int, size: int, dtype: DType, device: str) -> Node:
         """Kernel-local storage addressed like a buffer. A per-iteration reset must depend on its range."""
         return Node(Op.BUFFER, dtype, arg=ParamArg(slot, size, device, addrspace=AddrSpace.REG))
+
+    @staticmethod
+    def shared(slot: int, size: int, dtype: DType, device: str) -> Node:
+        """A workgroup's fixed-size array of `size` elements."""
+        return Node(Op.BUFFER, dtype, arg=ParamArg(slot, size, device, addrspace=AddrSpace.LOCAL))
+
+    @staticmethod
+    def barrier(*deps: Node) -> Node:
+        """Synchronize the workgroup after its shared stores."""
+        return Node(Op.BARRIER, src=deps)
 
     @staticmethod
     def range(bound: Node | int, axis: int, axis_type: AxisType = AxisType.LOOP) -> Node:
