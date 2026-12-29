@@ -50,18 +50,22 @@ def test_standalone_encryption_and_decryption(tmp_path):
     pt, pk, sk = sample(1)
     ct = encrypt_message(pt, pk).realize()
     device = Device.DEFAULT
-    files = ren.export(encrypt_message, pt, pk, target=device, name="encrypt")
+    files = ren.export(
+        {"encrypt": (encrypt_message, (pt, pk)), "decrypt": (lambda ct, sk: decrypt(ct, secret=sk), (ct, sk))},
+        target=device,
+        name="ops",
+    )
     files.update(ren.export(decrypt, ct, secret=sk, target=device))
     for name, source in files.items():
         (tmp_path / name).write_text(source)
     (tmp_path / "caller.c").write_text("""
-#include "encrypt.h"
+#include "ops.h"
 #include "decrypt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static unsigned char a[ren_encrypt_output_0_bytes];
+static unsigned char a[ren_ops_encrypt_output_0_bytes];
 
 static void *next(void *dst, size_t slot, size_t bytes) {
   if (!dst) return slot ? NULL : a;
@@ -71,26 +75,28 @@ static void *next(void *dst, size_t slot, size_t bytes) {
 }
 
 int main(int argc, char **argv) {
-  ren_encrypt *enc;
+  ren_ops *ops;
   ren_decrypt *dec;
   int device = atoi(argv[1]);
-  if (ren_encrypt_create(device, &enc) || ren_decrypt_create(device, &dec)) return 1;
-  static unsigned char m[ren_encrypt_input_0_bytes], pk_a[ren_encrypt_input_1_bytes], pk_b[ren_encrypt_input_2_bytes];
-  unsigned char b[ren_encrypt_output_1_bytes], sk[ren_decrypt_input_2_bytes], out[ren_decrypt_output_0_bytes];
-  static unsigned char seed[ren_encrypt_seed_bytes];
+  if (ren_ops_create(device, &ops) || ren_decrypt_create(device, &dec)) return 1;
+  static unsigned char m[ren_ops_encrypt_input_0_bytes], pk_a[ren_ops_encrypt_input_1_bytes], pk_b[ren_ops_encrypt_input_2_bytes];
+  unsigned char b[ren_ops_encrypt_output_1_bytes], sk[ren_ops_decrypt_input_2_bytes], out[ren_ops_decrypt_output_0_bytes];
+  static unsigned char seed[ren_ops_encrypt_seed_bytes];
   const void *inputs[] = {m, pk_a, pk_b};
-  if (ren_encrypt_run(enc, inputs, seed, next, NULL) != -1) return 3;
+  if (ren_ops_encrypt(ops, inputs, seed, next, NULL) != -1) return 3;
   while (fread(m, sizeof m, 1, stdin)) {
     if (!fread(pk_a, sizeof pk_a, 1, stdin) || !fread(pk_b, sizeof pk_b, 1, stdin) || !fread(sk, sizeof sk, 1, stdin)) return 2;
     if (!fread(seed, sizeof seed, 1, stdin)) return 2;
-    if (ren_encrypt_run(enc, inputs, seed, next, b)) return 4;
-    if (ren_decrypt_run(dec, (const void*[]){a, b, sk}, next, out)) return 5;
+    if (ren_ops_encrypt(ops, inputs, seed, next, b)) return 4;
+    const void *args[] = {a, b, sk};
+    unsigned char check[ren_decrypt_output_0_bytes];
+    if (ren_ops_decrypt(ops, args, next, out) || ren_decrypt_run(dec, args, next, check) || memcmp(out, check, sizeof out)) return 5;
     fwrite(a, sizeof a, 1, stdout);
     fwrite(b, sizeof b, 1, stdout);
     fwrite(out, sizeof out, 1, stdout);
   }
   ren_decrypt_destroy(dec);
-  ren_encrypt_destroy(enc);
+  ren_ops_destroy(ops);
   return 0;
 }
 """)
@@ -98,7 +104,7 @@ int main(int argc, char **argv) {
     assert nvcc is not None
     include = Path(nvcc).resolve().parents[1] / "include"
     cc = shlex.split(getenv("CC", "cc"))
-    subprocess.run([*cc, "-std=c11", f"-I{include}", "caller.c", "encrypt.c", "decrypt.c", "-lcuda", "-o", "caller"], cwd=tmp_path, check=True)
+    subprocess.run([*cc, "-std=c11", f"-I{include}", "caller.c", "ops.c", "decrypt.c", "-lcuda", "-o", "caller"], cwd=tmp_path, check=True)
 
     # Reuse both handles across keys and vary the seed for the same message and public key.
     first, second = sample(2), sample(3)

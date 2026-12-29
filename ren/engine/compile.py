@@ -5,14 +5,10 @@ from ren.ir import Node, Op, spec
 from ren.prof import trace
 
 
-def prepare_linear(linear: Node) -> Node:
+def compile_linear(linear: Node) -> Node:
     """Lower scheduled calls and plan temporary storage without binding externals."""
     assert linear.op is Op.LINEAR
-    return plan_memory(lower_calls(linear))
-
-
-def compile_linear(linear: Node) -> Node:
-    return compile_programs(prepare_linear(linear))
+    return compile_programs(plan_memory(lower_calls(linear)))
 
 
 def _compile_call(call: Node) -> Node:

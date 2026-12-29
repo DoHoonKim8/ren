@@ -5,6 +5,7 @@ from math import prod
 import numpy as np
 import pytest
 
+import ren
 import ren.montgomery as mont
 from ren.dtype import dtypes, to_np_dtype
 from ren.engine.codegen import lower_calls
@@ -47,6 +48,14 @@ def test_lower_calls_shares_ntt_tables_without_reordering_calls():
     view, root = tables.ring(small).ntt_psis, tables.ring(ring).ntt_psis
     assert view in first.inputs and root in second.inputs
     assert view.storage_base is root
+
+
+def test_export_shares_tables_across_functions():
+    ring = _ring(N, [29] * 5)
+    child = ring[1:]
+    small, large = (Poly.frombytes(bytes(r.nbytes), ring=r, device="python").realize() for r in (child, ring))
+    ren.export({"small": (Poly.ntt, (small,)), "large": (Poly.ntt, (large,))}, name="ops")
+    assert tables.ring(child).ntt_psis.storage_base is tables.ring(ring).ntt_psis
 
 
 def test_forward_and_inverse_tables_share_independently():

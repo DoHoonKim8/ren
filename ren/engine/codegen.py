@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from functools import cache
 
 from ren.backend import Renderer
@@ -14,12 +15,17 @@ from ren.prof import trace
 
 def lower_calls(linear: Node) -> Node:
     """Expand scheduled kernels before capture and memory planning."""
+    return lower_functions([linear])[0]
+
+
+def lower_functions(linears: Sequence[Node]) -> list[Node]:
+    """Expand each distinct kernel once across the supplied functions."""
 
     def num_primes(body: Node) -> int:
         return len(body.arg.ring.moduli) if body.arg.ring is not None else 0
 
     # Expand larger rings first so smaller rings can reuse their tables. Keep execution order unchanged.
-    bodies = dict.fromkeys(call.body for call in linear.src if call.body.op is Op.SINK)
+    bodies = dict.fromkeys(call.body for linear in linears for call in linear.src if call.body.op is Op.SINK)
     expansions = {}
     for body in sorted(bodies, key=num_primes, reverse=True):
         kernel = _prepare_kernel(body)[-1]
@@ -29,13 +35,16 @@ def lower_calls(linear: Node) -> Node:
         else:
             expansions[body] = rules.rns_lowerings.match(kernel)
 
-    calls = []
-    for call in linear.src:
-        if (expanded := expansions.get(call.body)) is not None:
-            calls.extend(rewrite(expanded, rules.instantiate(call.inputs)).src)
-        else:
-            calls.append(call)
-    return linear.replace(src=tuple(calls))
+    lowered = []
+    for linear in linears:
+        calls = []
+        for call in linear.src:
+            if (expanded := expansions.get(call.body)) is not None:
+                calls.extend(rewrite(expanded, rules.instantiate(call.inputs)).src)
+            else:
+                calls.append(call)
+        lowered.append(linear.replace(src=tuple(calls)))
+    return lowered
 
 
 @cache

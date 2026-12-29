@@ -7,7 +7,7 @@ $data
 struct $prefix {
   CUdevice device;
   CUcontext ctx;
-  CUdeviceptr buffers[$buffers];
+  CUdeviceptr tables[$tables];
   CUmodule modules[$modules];
   CUfunction functions[$modules];
   int blocks[$blocks];
@@ -18,7 +18,7 @@ struct $prefix {
 void ${prefix}_destroy($prefix *s) {
   if (!s) return;
   if (cuCtxPushCurrent(s->ctx) == CUDA_SUCCESS) {
-    for (size_t i = 0; i < $buffers; ++i) if (s->buffers[i]) cuMemFree(s->buffers[i]);
+    for (size_t i = 0; i < $tables; ++i) if (s->tables[i]) cuMemFree(s->tables[i]);
     for (size_t i = 0; i < $modules; ++i) if (s->modules[i]) cuModuleUnload(s->modules[i]);
     cuCtxPopCurrent(&(CUcontext){0});
   }
@@ -53,11 +53,4 @@ static inline int read_output(void *(*next)(void *, size_t, size_t), void *ctx, 
   return cuMemcpyDtoH(dst, src, bytes);
 }
 
-$signature {
-  int status = cuCtxPushCurrent(s->ctx);
-  if (status != CUDA_SUCCESS) return status;
-$run
-done:
-  cuCtxPopCurrent(&(CUcontext){0});
-  return status;
-}
+$functions
