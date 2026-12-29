@@ -148,6 +148,25 @@ def test_invalid_explicit_axes(effect):
         render_kernel(_sink(effect), CUDARenderer("sm_120"))
 
 
+def _gidx_program(size):
+    i = Node.range(size, 0, AxisType.WEAK).replace(op=Op.GIDX, arg=None)
+    sink = _sink(_out(1).index(i).store(i.cast(dtypes.uint32)))
+    return Node(Op.PROGRAM, src=(sink,))
+
+
+@pytest.mark.parametrize("size", [0, -1, pytest.param(_out(1, 1).index(Node.const(0, dtypes.index)).load().cast(dtypes.index), id="dynamic")])
+def test_bare_program_requires_positive_constant_gidx(size):
+    with pytest.raises(ValueError, match="GIDX"):
+        render_kernel(_gidx_program(size), CUDARenderer("sm_120"))
+
+
+def test_bare_program_keeps_single_item_gidx_guard():
+    program = render_kernel(_gidx_program(1), CUDARenderer("sm_120"))
+    assert program.arg.threads == 1 and not program.arg.global_size and not program.arg.local_size
+    source = program.src[1].arg
+    assert "unsigned long long idx =" in source and "if (idx >= 1ULL) return;" in source
+
+
 def test_bare_program_cannot_bypass_workgroup_validation():
     t = Node.range(32, 0, AxisType.LOCAL).replace(op=Op.SPECIAL)
     gidx = t.replace(op=Op.GIDX, arg=None)

@@ -1,7 +1,5 @@
 from collections.abc import Iterable, Sequence
 
-from ren.utils import unwrap
-
 from .node import Node
 from .op import AxisType, Op
 
@@ -21,7 +19,10 @@ def iteration_size(nodes: Iterable[Node]) -> int:
     """One item per global index, one for a scalar kernel, or zero for explicit launch dimensions."""
     for n in nodes:
         if n.op is Op.GIDX:
-            return unwrap(n.src[0].const_val)
+            size = n.src[0].const_val
+            if size is None or size <= 0:
+                raise ValueError("GIDX requires a positive constant extent")
+            return size
         if n.op is Op.SPECIAL:
             return 0
     return 1
