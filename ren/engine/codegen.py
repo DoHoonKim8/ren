@@ -7,7 +7,7 @@ from ren.engine import rules
 from ren.engine.pattern import rewrite
 from ren.ir import AxisType, Node, Op, spec
 from ren.ir.call import get_output_slots, kernel_params
-from ren.ir.node import ProgramInfo
+from ren.ir.node import AddrSpace, ProgramInfo
 from ren.ir.ranges import iteration_size, range_scopes, split_work_ranges
 from ren.prof import trace
 from ren.utils import unwrap
@@ -59,7 +59,12 @@ def render_kernel(body: Node, renderer: Renderer) -> Node:
         sink = body.src[0]
         # A bare PROGRAM bypasses lower_kernel. Validate its workgroup axes before linearization.
         lowered = tuple(sink.toposort())
-        if any(n.op is Op.SPECIAL or (n.op is Op.RANGE and n.axis_type in (AxisType.GLOBAL, AxisType.LOCAL)) for n in lowered):
+        if any(
+            n.op in {Op.SPECIAL, Op.BARRIER}
+            or (n.op is Op.RANGE and n.axis_type in (AxisType.GLOBAL, AxisType.LOCAL))
+            or (n.op is Op.BUFFER and n.arg.addrspace is AddrSpace.LOCAL)
+            for n in lowered
+        ):
             spec.validate_kernel(lowered, lowered=True)
     else:
         sink = lower_kernel(body, renderer)
