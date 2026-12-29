@@ -1,3 +1,4 @@
+from fractions import Fraction
 from math import prod
 import shutil
 import subprocess
@@ -15,7 +16,7 @@ from ren.engine.realize import link_linear, run_linear
 from ren.ir import Op
 from ren.ir.node import KernelInfo, Node
 from ren.poly import Poly
-from ren.polydist import SparseTernary, Ternary, UniformBounded, UniformModQ
+from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.random import ChaChaRng
 
 from tests.utils import _ring, eval_scalar, mixed_prime_ring, neg_convolve_naive, rand_int_arr
@@ -144,7 +145,18 @@ def test_random(dtype):
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
-@pytest.mark.parametrize("dist", [Ternary(64), SparseTernary(64, 16), UniformBounded(64, 10), UniformModQ(64)], ids=lambda dist: type(dist).__name__)
+@pytest.mark.parametrize(
+    "dist",
+    [
+        Ternary(64),
+        SparseTernary(64, 16),
+        UniformBounded(64, 10),
+        UniformModQ(64),
+        DiscreteGaussian(64, Fraction(16, 5)),
+        DiscreteGaussian(64, Fraction(1 << 130)),
+    ],
+    ids=["ternary", "sparse-ternary", "uniform-bounded", "uniform-mod-q", "gaussian", "wide-gaussian"],
+)
 def test_random_matches_python(dtype, dist):
     ring = mixed_prime_ring(64, dtype)
     seed = bytes(range(ChaChaRng.seed_size))

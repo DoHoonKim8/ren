@@ -2,7 +2,7 @@ from ren.backends.lowering import program, specialized, u64
 from ren.dtype import dtype_word_bits
 from ren.engine.pattern import rules
 from ren.ir import Node, Op
-from ren.polydist import SparseTernary, Ternary, UniformBounded, UniformModQ
+from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.random import validate_chacha_blocks
 from ren.ring import RingSpec
 from ren import tables
@@ -71,6 +71,18 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
                 raise ValueError("C uniform bound must be less than 2^63")
             validate_chacha_blocks(ring.n)
             return launch("uniform_bounded", *montgomery, stream_id, u64(bound))
+        case DiscreteGaussian(stdev=stdev):
+            gaussian = tables.discrete_gaussian(stdev)
+            combination = gaussian.sample_combination_table
+            num_z = 1 if combination is None else combination.size
+            validate_chacha_blocks(ring.n << (num_z - 1))
+            sample_bits = dtype_word_bits(gaussian.base_sample_dtype)
+            gaussian_source, shape = _source(ring, "random_gaussian.c", REN_SAMPLE_BITS=sample_bits, REN_NUM_Z=num_z)
+            gaussian_source = load_kernel("random.h") + "\n" + gaussian_source
+            args = (out, key, *montgomery, stream_id, gaussian.base_sampler_table)
+            if combination is None:
+                return Node.linear(program(gaussian_source, f"random_gaussian_{shape}", args, outs=(0,)))
+            return Node.linear(program(gaussian_source, f"random_large_gaussian_{shape}", (*args, combination), outs=(0,)))
         case _:
             raise NotImplementedError(f"Unsupported distribution: {node.arg}")
 
