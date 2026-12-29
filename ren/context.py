@@ -75,3 +75,9 @@ DOT_TILE = ContextVar("DOT_TILE", 16)
 CCACHE = ContextVar("CCACHE", 1)
 # Cache directory for compiled CUDA kernels and other artifacts.
 CACHE_DIR = ContextVar("CACHE_DIR", str(Path.home() / ".cache" / "ren"))
+# Experimental CUDA Rescale -> BConv fusion. Bit 0: sole reader. Bit 1: disjoint digit readers.
+RESCALE_BCONV = ContextVar("RESCALE_BCONV", 0)
+# Optional two-way output tiling for standalone CUDA BConv. 1 recomputes digits, 2 shares them.
+BCONV_SCHEDULE = ContextVar("BCONV_SCHEDULE", 0)
+# Experimental sm_120 scheduling. 1 fuses private intermediates. 2 also tunes standalone rescale and weight reads.
+CUDA_FUSION = ContextVar("CUDA_FUSION", 0)

@@ -4,7 +4,7 @@ from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
 from ren.engine.rules.modular import mod_add, mod_sub, mont_mul, mont_reduce
 from ren.ir import Node, Op
-from ren.ir.node import KernelInfo, from_rns_limb_count
+from ren.ir.node import KernelInfo, ToRingArg, from_rns_limb_count
 from ren.montgomery import context
 from ren.ring import Residue, RingSpec
 from ren import tables
@@ -159,10 +159,17 @@ def _to_ring(kernel: Node, out: Node, conversion: Node) -> Node | None:
 
     inputs = (out, conversion.src[0])
     dst, src = (Node.param(slot, arg) for slot, arg in enumerate(inputs))
+    stores, _ = bconv_stores(ring, conversion.arg, dst, src)
+    return _rns_call(kernel, inputs, *stores)
+
+
+def bconv_stores(ring: RingSpec, conversion: ToRingArg, dst: Node, src: Node, *, local: bool = False) -> tuple[list[Node], list[Node]]:
+    """Share the exact Garner digits and stores across standalone and fused lowerings."""
+    target = conversion.ring
     idx = Node.gidx(ring.n)
-    rows = {p: src.index(idx + i * ring.n).load() for i, p in enumerate(ring.moduli)}
+    rows = {p: src.index(Node.const(i, dtypes.index) if local else idx + i * ring.n).load() for i, p in enumerate(ring.moduli)}
     radix = 1 << (ring.dtype.itemsize * 8)
-    negative = Node.const(0, dtypes.bool) if conversion.arg.residue is Residue.BALANCED else None
+    negative = Node.const(0, dtypes.bool) if conversion.residue is Residue.BALANCED else None
     digits: list[Node] = []
     _, inverses = tables.crt_precompute(ring.moduli)
     for p, inverse in zip(ring.moduli, inverses):
@@ -185,7 +192,7 @@ def _to_ring(kernel: Node, out: Node, conversion: Node) -> Node | None:
                 correction = Node.const(ring.q * radix % q, ring.dtype)
                 value = negative.where(mod_sub(value, correction, Node.const(q, ring.dtype)), value)
         stores.append(dst.index(idx + j * ring.n).store(value))
-    return _rns_call(kernel, inputs, *stores)
+    return stores, digits
 
 
 rns_lowerings = rules([

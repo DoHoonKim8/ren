@@ -27,6 +27,7 @@ class CUDARenderer(CStyleRenderer):
     )
 
     def __init__(self, arch: str, *, debug: bool = False):
+        self.arch = arch
         self.compiler = CUDACompiler(arch, debug=debug)
         self.call_lowering = lowering.call_lowering(arch)
 

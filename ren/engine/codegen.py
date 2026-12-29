@@ -1,6 +1,7 @@
 from functools import cache
 
 from ren.backend import Renderer
+from ren.context import CUDA_FUSION, RESCALE_BCONV
 from ren.device import Device
 from ren.dtype import DType, dtypes
 from ren.engine import rules
@@ -14,6 +15,16 @@ from ren.prof import trace
 
 def lower_calls(linear: Node) -> Node:
     """Expand scheduled kernels before capture and memory planning."""
+    if CUDA_FUSION:
+        from ren.backends.cuda.fusion import schedule_fusion
+
+        if CUDA_FUSION.value not in (1, 2) or RESCALE_BCONV:
+            raise ValueError("Use CUDA_FUSION=1 or 2 with RESCALE_BCONV=0")
+        linear = schedule_fusion(linear, tuned=CUDA_FUSION.value == 2)
+    elif RESCALE_BCONV:
+        from ren.backends.cuda.rescale_bconv import fuse_rescale_bconv
+
+        linear = fuse_rescale_bconv(linear, RESCALE_BCONV.value)
 
     def num_primes(body: Node) -> int:
         return len(body.arg.ring.moduli) if body.arg.ring is not None else 0

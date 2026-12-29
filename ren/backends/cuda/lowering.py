@@ -9,6 +9,7 @@ from ren.ir import Node, Op
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 
 from .kernels import load_kernel
+from .bconv import lower_bconv
 from .ntt import _build_merge_ntt_schedule, _build_radix8_ntt_schedule
 
 
@@ -131,6 +132,7 @@ def _lower_rescale(kernel: Node, out: Node, node: Node) -> Node:
 
 
 _base_rules = rules([
+    (specialized(Op.TO_RING), lower_bconv),
     (specialized(Op.RESCALE), _lower_rescale),
     (specialized(Op.RANDOM), _lower_random),
 ])
