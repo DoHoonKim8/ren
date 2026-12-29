@@ -9,7 +9,7 @@ import os
 from ren.device import Device
 from ren.dtype import dtypes
 from ren.engine.realize import capturing
-from ren.ir import Node, Op, ParamArg
+from ren.ir import Node, Op
 
 
 _DERIVE_DOMAIN = b"ren/chacha20/derive/v1"
@@ -71,7 +71,7 @@ class ChaChaRng:
 
 _seed: int | None = None
 _generators: dict[str, ChaChaRng] = {}
-_export_streams = ContextVar[tuple[Node, Iterator[int]] | None]("export_streams", default=None)
+_runtime_streams = ContextVar[tuple[Node, Iterator[int]] | None]("runtime_streams", default=None)
 
 
 def seed(value: int | None = None) -> None:
@@ -100,24 +100,28 @@ def rng_from_int_seed(seed: int, device: str | None = None) -> ChaChaRng:
 
 
 @contextmanager
-def runtime_seed(device: str, slot: int) -> Generator[Node]:
-    """Reserve stream IDs in draw order. The caller supplies a fresh key on each run."""
-    key = Node(Op.EXTERN, dtypes.uint32, arg=ParamArg(slot, ChaChaRng.key_words, Device.canonicalize(device)))
-    with _export_streams.set((key, count())):
-        yield key
+def runtime_seed(key: Node) -> Generator[None]:
+    """Use `key` for draws that don't specify a generator.
+
+    Each draw takes the next ChaCha20 stream, starting at zero. Keep all
+    draws for one key in the same scope. Reopening it repeats the streams.
+    """
+    if key.dtype is not dtypes.uint32 or key.size != ChaChaRng.key_words:
+        raise ValueError("Expected a seed of eight uint32 words")
+    with _runtime_streams.set((key, count())):
+        yield
 
 
 def reserve_stream(device: str | None, rng: ChaChaRng | None) -> tuple[Node, int]:
-    if (streams := _export_streams.get()) is not None:
+    streams = _runtime_streams.get() if rng is None else None
+    # Capturing a fixed key would repeat the same draws on every replay.
+    if capturing and (streams is None or streams[0].op is not Op.EXTERN):
+        raise RuntimeError("Random draws during capture require a seed input via runtime_seed(). Omit the rng argument.")
+    if streams is not None:
         key, ids = streams
-        if rng is not None:
-            raise ValueError("export requires the default random generator")
-        device = Device.canonicalize(device)
-        if device != key.device:
-            raise ValueError(f"export requires random draws on {key.device}, got {device}")
+        if device is not None and Device.canonicalize(device) != key.device:
+            raise ValueError(f"Random seed is on {key.device}, got a draw on {device}")
         return key, next(ids)
-    if capturing:
-        raise RuntimeError("Random number generation during jit capture is not supported")
     if rng is None:
         rng = global_rng(device)
     elif device is not None:

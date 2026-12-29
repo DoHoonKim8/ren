@@ -992,6 +992,9 @@ def test_jit_capture_rejects_random():
     with pytest.raises(RuntimeError, match="Random"):
         add_noise(x)
 
+    with ren.random.runtime_seed(ren.random.global_rng().key), pytest.raises(RuntimeError, match="Random"):
+        add_noise(x)
+
 
 def test_jit_replay_does_not_mutate_or_retain_inputs_after_exception(monkeypatch: pytest.MonkeyPatch):
     jit_module = importlib.import_module("ren.engine.jit")

@@ -11,10 +11,9 @@ from ren.engine.jit import jit
 from ren.engine.memory import plan_memory
 from ren.ir import Node, Op, ParamArg
 from ren.poly import Poly, realize
-from ren.random import runtime_seed
 
 
-type Capture = tuple[Node, list[Node], list[Node], Node | None]
+type Capture = tuple[Node, list[Node], list[Node]]
 
 
 def nbytes(node: Node) -> int:
@@ -32,26 +31,34 @@ def export(fn: Callable | Mapping[str, tuple[Callable, tuple]], /, *args, target
 
     Pass a function and example arguments, or a module name and a mapping
     of names to (function, args) pairs. For example,
-    `export({"square": (square, (x,)), "sample": (sample, ())}, name="ops")`
-    generates ren_ops_square and ren_ops_sample with shared kernels and tables.
+    `export({"square": (square, (x,)), "add": (add, (x, y))}, name="ops")`
+    generates ren_ops_square and ren_ops_add with shared kernels and tables.
 
     Each example Poly fixes the ring and domain of one input. The C caller
     supplies its value at runtime. For raw inputs, pass a buffer node with
     the desired dtype and element count. Other arguments are fixed at export time.
 
     Pass input buffers in the order returned by `tree.collect(args, kwargs, leaf=(Poly, Node))`.
-    For C, put the inputs first in `slots[]`, followed by the outputs.
-    The header gives each slot's size in bytes. Pass scratch next, then the
-    seed for randomized functions.
+    For C, put the inputs in `slots[]` followed by the outputs. Pass scratch
+    as the second argument. The header gives the buffer sizes in bytes.
+    Use separate buffers aligned for their element types.
 
     For CUDA, create one handle for the module and pass it to each function
     along with an array of host inputs. Single functions use ren_<name>_run.
     The output callback supplies writable host storage in slot order.
     It can reuse the previous buffer or return NULL to stop.
 
-    For randomized functions, supply a fresh secret 32-byte seed from a
-    cryptographic random generator on every call. All functions start at
-    stream zero, so reusing a seed repeats random draws.
+    If the function uses randomness, pass the seed as an input. For example,
+
+        def sample(seed):
+            with ren.random.runtime_seed(seed):
+                return Poly.uniform(ring)
+
+        seed = Node.new_buffer("python", 8, dtypes.uint32)
+        ren.export(sample, seed)
+
+    The caller must supply a fresh secret 32-byte seed from a cryptographic
+    random generator on every call.
     """
     name = _check_name(name if name is not None else getattr(fn, "__name__", ""))
     device = Device.canonicalize(target)
@@ -70,8 +77,8 @@ def export(fn: Callable | Mapping[str, tuple[Callable, tuple]], /, *args, target
         entries = {f"ren_{name}": _capture(device, fn, args, kwargs)}
     linears = lower_functions([linear for linear, *_ in entries.values()])
     for symbol, linear in zip(entries, linears, strict=True):
-        _, inputs, outputs, seed = entries[symbol]
-        entries[symbol] = plan_memory(linear), inputs, outputs, seed
+        _, inputs, outputs = entries[symbol]
+        entries[symbol] = plan_memory(linear), inputs, outputs
     return generate(name, entries)
 
 
@@ -93,12 +100,11 @@ def _capture(device: str, fn: Callable, args: tuple, kwargs: dict) -> Capture:
         slot = Node(Op.EXTERN, dtype, arg=ParamArg(i, size, device))
         args_in.append(Node.param(i, slot))
         examples.append(Poly(slot.as_ring(p.ring, p.domain)) if isinstance(p, Poly) else slot)
-    with Device.scope(device), runtime_seed(device, len(inputs)) as seed:
+    with Device.scope(device):
         args, kwargs = spec.unflatten(examples)
-        linear, ret, params = jit(call).capture(args, kwargs, len(inputs) + 1)
+        linear, ret, params = jit(call).capture(args, kwargs, len(inputs))
 
-    nodes = linear.toposort()
-    if any(p.node.base not in params for p in ret) or any(n.op is Op.BUFFER for n in nodes):
+    if any(p.node.base not in params for p in ret) or any(n.op is Op.BUFFER for n in linear.toposort()):
         raise ValueError("pass captured buffers as explicit export arguments")
 
     outputs = list(params.values())
@@ -108,5 +114,4 @@ def _capture(device: str, fn: Callable, args: tuple, kwargs: dict) -> Capture:
     if [step.inputs[0] for step in copies] != ([] if device == "c" else outputs):
         raise ValueError("export requires host copies in output order")
 
-    key = Node.param(seed.arg.slot, seed)
-    return linear, args_in, outputs, key if key in nodes else None
+    return linear, args_in, outputs

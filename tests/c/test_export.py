@@ -15,7 +15,7 @@ from ren.dtype import dtypes
 from ren.ir import Node
 from ren.poly import Poly
 from ren.polydist import DiscreteGaussian
-from ren.random import ChaChaRng
+from ren.random import ChaChaRng, runtime_seed
 from tests.ckks.params import small_params
 from tests.utils import mixed_prime_ring
 
@@ -41,13 +41,7 @@ int main(void) {{
   for (int i = 0; i < {count}; i++) slots[i] = malloc(sizes[i]);
   for (;;) {{
     {" ".join(f"if (!fread(slots[{i}], sizes[{i}], 1, stdin)) return 0;" for i in range(inputs))}
-#ifdef ren_test_seed_bytes
-    unsigned char seed[ren_test_seed_bytes];
-    if (!fread(seed, sizeof seed, 1, stdin)) return 0;
-    ren_test(slots, scratch, seed);
-#else
     ren_test(slots, scratch);
-#endif
     {" ".join(f"if (!fwrite(slots[{i}], sizes[{i}], 1, stdout)) return 1;" for i in range(inputs, count))}
   }}
 }}
@@ -74,7 +68,11 @@ def test_random_draws_match_python(tmp_path, dtype):
             Poly.rand(DiscreteGaussian(ring.n, Fraction(1 << 130)), ring, rng=rng),
         )
 
-    run = _build(tmp_path, draw, outputs=6)
+    def sample(seed):
+        with runtime_seed(seed):
+            return draw()
+
+    run = _build(tmp_path, sample, Node.new_buffer("c", ChaChaRng.key_words, dtypes.uint32), outputs=6)
     seeds = (bytes(range(32)), bytes(range(1, 33)))
     expected = b"".join(p.tobytes() for seed in seeds for p in draw(ChaChaRng("python", seed)))
     assert run(b"".join(seeds)) == expected
@@ -163,9 +161,10 @@ def test_precomputed_polynomial(tmp_path):
 def test_link_exports(tmp_path):
     ring = mixed_prime_ring(16, dtypes.uint32)
 
-    def sample_square(rng=None):
-        x = Poly.ternary(ring, rng=rng).ntt()
-        return x * x
+    def sample_square(seed):
+        with runtime_seed(seed):
+            x = Poly.ternary(ring).ntt()
+            return x * x
 
     def square(x):
         return (x * x).intt()
@@ -175,8 +174,9 @@ def test_link_exports(tmp_path):
         return (x + x).intt()
 
     seed = bytes(range(32))
-    x = sample_square(ChaChaRng("python", seed)).realize()
-    files = ren.export({"sample_square": (sample_square, ()), "square": (square, (x,))}, name="ops")
+    key = ChaChaRng(Device.DEFAULT, seed).key
+    x = sample_square(key).realize()
+    files = ren.export({"sample_square": (sample_square, (key,)), "square": (square, (x,))}, name="ops")
     files.update(ren.export(mod_add_u32, x))
     for name, source in files.items():
         (tmp_path / name).write_text(source)
@@ -187,10 +187,10 @@ def test_link_exports(tmp_path):
 #include <stdlib.h>
 
 int main(void) {
-  unsigned char seed[ren_ops_sample_square_seed_bytes];
-  if (!fread(seed, sizeof seed, 1, stdin)) return 1;
-  void *x = malloc(ren_ops_sample_square_slot0_bytes), *y = malloc(ren_ops_square_slot1_bytes);
-  ren_ops_sample_square((void *[]){x}, malloc(ren_ops_sample_square_scratch_bytes), seed);
+  void *seed = malloc(ren_ops_sample_square_slot0_bytes);
+  if (!fread(seed, ren_ops_sample_square_slot0_bytes, 1, stdin)) return 1;
+  void *x = malloc(ren_ops_sample_square_slot1_bytes), *y = malloc(ren_ops_square_slot1_bytes);
+  ren_ops_sample_square((void *[]){seed, x}, malloc(ren_ops_sample_square_scratch_bytes));
   ren_ops_square((void *[]){x, y}, malloc(ren_ops_square_scratch_bytes));
   return !fwrite(y, ren_ops_square_slot1_bytes, 1, stdout);
 }

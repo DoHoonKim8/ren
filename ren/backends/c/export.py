@@ -20,7 +20,7 @@ def export_c(name: str, entries: dict[str, Capture]) -> dict[str, str]:
     data: dict[Node, str] = {}
     header, functions = ["#pragma once"], []
 
-    for prefix, (linear, inputs, outputs, seed) in entries.items():
+    for prefix, (linear, inputs, outputs) in entries.items():
         slots = {slot: i for i, slot in enumerate(inputs + outputs)}
 
         def address(node: Node) -> str:
@@ -28,25 +28,15 @@ def export_c(name: str, entries: dict[str, Capture]) -> dict[str, str]:
             if base.op is Op.TABLE:
                 table = data.setdefault(base, f"data{len(data)}")
                 return f"{table} + {offset // base.dtype.itemsize}" if offset else table
-            if base.op is Op.PARAM:
-                ptr = "key" if base is seed else f"slots[{slots[base]}]"
-            else:
-                ptr = "scratch"
+            ptr = f"slots[{slots[base]}]" if base.op is Op.PARAM else "scratch"
             return f"(void *)((unsigned char *){ptr} + {offset})" if offset else ptr
 
         header.extend(f"#define {prefix}_slot{i}_bytes {nbytes(n)}" for n, i in slots.items())
         header.append(f"#define {prefix}_scratch_bytes {scratch_size(linear)}")
-        seed_arg = ""
-        if seed is not None:
-            header.append("// Generate a fresh secret seed with a cryptographic RNG for each run.")
-            header.append(f"#define {prefix}_seed_bytes {nbytes(seed)}")
-            seed_arg = f", const unsigned char seed[{prefix}_seed_bytes]"
-        signature = f"void {prefix}(void *const slots[], void *scratch{seed_arg})"
+        signature = f"void {prefix}(void *const slots[], void *scratch)"
         header.append(f"{signature};")
 
         functions.append(f"{signature} {{")
-        if seed is not None:
-            functions.extend([f"  {seed.dtype.name} key[{seed.size}];", "  memcpy(key, seed, sizeof key);"])
         for call in linear.src:
             if call.body.op is Op.STORE:
                 dst, src = call.inputs

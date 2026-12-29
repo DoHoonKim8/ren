@@ -10,18 +10,19 @@ from ren.ckks import CKKSKeySet, decode, decrypt, encode, encrypt, keygen
 from ren.context import getenv
 from ren.device import Device
 from ren.poly import Poly
+from ren.random import ChaChaRng, runtime_seed
 from tests.ckks.params import small_params
 from tests.utils import mixed_prime_ring
 
 
 @pytest.mark.requires_cuda
 def test_export_rejects_random_draw_on_another_device():
-    def draw():
-        with Device.scope("python"):
-            return Poly.uniform(mixed_prime_ring(64))
+    def draw(seed):
+        with runtime_seed(seed):
+            return Poly.uniform(mixed_prime_ring(64), device="python")
 
     with pytest.raises(ValueError, match="python"):
-        ren.export(draw, target=Device.DEFAULT)
+        ren.export(draw, ChaChaRng("python", bytes(32)).key, target=Device.DEFAULT)
 
 
 @pytest.mark.requires_cuda
@@ -36,8 +37,8 @@ def test_export_constant_output():
 def test_standalone_encryption_and_decryption(tmp_path):
     params = small_params()
 
-    def encrypt_message(pt, pk):
-        with CKKSKeySet(params, pk=pk).context():
+    def encrypt_message(pt, pk, seed):
+        with CKKSKeySet(params, pk=pk).context(), runtime_seed(seed):
             return encrypt(pt)
 
     def sample(message):
@@ -48,10 +49,11 @@ def test_standalone_encryption_and_decryption(tmp_path):
                 return encode([message], msg_bound=10, level=2).realize(), keys.pk.realize(), keys.sk.realize()
 
     pt, pk, sk = sample(1)
-    ct = encrypt_message(pt, pk).realize()
+    key = ChaChaRng("python", bytes(32)).key
+    ct = encrypt_message(pt, pk, key).realize()
     device = Device.DEFAULT
     files = ren.export(
-        {"encrypt": (encrypt_message, (pt, pk)), "decrypt": (lambda ct, sk: decrypt(ct, secret=sk), (ct, sk))},
+        {"encrypt": (encrypt_message, (pt, pk, key)), "decrypt": (lambda ct, sk: decrypt(ct, secret=sk), (ct, sk))},
         target=device,
         name="ops",
     )
@@ -81,13 +83,13 @@ int main(int argc, char **argv) {
   if (ren_ops_create(device, &ops) || ren_decrypt_create(device, &dec)) return 1;
   static unsigned char m[ren_ops_encrypt_input_0_bytes], pk_a[ren_ops_encrypt_input_1_bytes], pk_b[ren_ops_encrypt_input_2_bytes];
   unsigned char b[ren_ops_encrypt_output_1_bytes], sk[ren_ops_decrypt_input_2_bytes], out[ren_ops_decrypt_output_0_bytes];
-  static unsigned char seed[ren_ops_encrypt_seed_bytes];
-  const void *inputs[] = {m, pk_a, pk_b};
-  if (ren_ops_encrypt(ops, inputs, seed, next, NULL) != -1) return 3;
+  static unsigned char seed[ren_ops_encrypt_input_3_bytes];
+  const void *inputs[] = {m, pk_a, pk_b, seed};
+  if (ren_ops_encrypt(ops, inputs, next, NULL) != -1) return 3;
   while (fread(m, sizeof m, 1, stdin)) {
     if (!fread(pk_a, sizeof pk_a, 1, stdin) || !fread(pk_b, sizeof pk_b, 1, stdin) || !fread(sk, sizeof sk, 1, stdin)) return 2;
     if (!fread(seed, sizeof seed, 1, stdin)) return 2;
-    if (ren_ops_encrypt(ops, inputs, seed, next, b)) return 4;
+    if (ren_ops_encrypt(ops, inputs, next, b)) return 4;
     const void *args[] = {a, b, sk};
     unsigned char check[ren_decrypt_output_0_bytes];
     if (ren_ops_decrypt(ops, args, next, out) || ren_decrypt_run(dec, args, next, check) || memcmp(out, check, sizeof out)) return 5;
@@ -109,12 +111,12 @@ int main(int argc, char **argv) {
     # Reuse both handles across keys and vary the seed for the same message and public key.
     first, second = sample(2), sample(3)
     data, expected = bytearray(), bytearray()
-    for (pt, pk, sk), message in ((first, 2), (first, 2), (second, 3)):
+    for i, ((pt, pk, sk), message) in enumerate(((first, 2), (first, 2), (second, 3)), start=1):
         for p in ren.PolyContainer.polys(pt, pk, sk):
             data.extend(p.tobytes())
-        ren.random.seed()
-        data.extend(ren.random.global_rng("python").key.buffer.as_buffer())
-        ct = encrypt_message(pt, pk).realize()
+        seed = bytes([i]) * ChaChaRng.seed_size
+        data.extend(seed)
+        ct = encrypt_message(pt, pk, ChaChaRng("python", seed).key).realize()
         with CKKSKeySet(params, sk=sk).context():
             recovered = decrypt(ct)
             assert decode(recovered, 1)[0] == pytest.approx(message)

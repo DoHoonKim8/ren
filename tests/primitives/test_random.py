@@ -77,7 +77,8 @@ def test_draws_keep_their_stream_when_realized_in_reverse_order():
 
 def test_export_reserves_streams_in_draw_order():
     ring = mixed_prime_ring(64)
-    with runtime_seed(Device.DEFAULT, 0) as key:
+    key = ChaChaRng(Device.DEFAULT, bytes(32)).key
+    with runtime_seed(key):
         first, second = Poly.uniform(ring), Poly.uniform(ring)
     body, bindings = second.export(first)
     linear = Poly.compile(body)

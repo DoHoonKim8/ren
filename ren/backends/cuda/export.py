@@ -58,18 +58,13 @@ void {handle}_destroy({handle} *s);
             dims = ", ".join(map(str, (*grid, *block_size)))
         return f"cuLaunchKernel({fn}, {dims}, {info.shared_mem}, NULL, (void*[]){{{args}}}, NULL)"
 
-    for prefix, (linear, inputs, outputs, seed) in entries.items():
+    for prefix, (linear, inputs, outputs) in entries.items():
         if prefix in {f"{handle}_create", f"{handle}_destroy"}:
             raise ValueError(f"{prefix} is reserved for the CUDA handle")
         for kind, nodes in (("input", inputs), ("output", outputs)):
             header.extend(f"#define {prefix}_{kind}_{i}_bytes {nbytes(node)}" for i, node in enumerate(nodes))
-        seed_arg = ""
-        if seed is not None:
-            header.append("// Generate a fresh secret seed with a cryptographic RNG for each run.")
-            header.append(f"#define {prefix}_seed_bytes {nbytes(seed)}")
-            seed_arg = f", const unsigned char seed[{prefix}_seed_bytes]"
         function = f"{handle}_run" if prefix == handle else prefix
-        signature = f"int {function}({handle} *s, const void *const inputs[]{seed_arg}, void *(*next)(void *, size_t slot, size_t bytes), void *ctx)"
+        signature = f"int {function}({handle} *s, const void *const inputs[], void *(*next)(void *, size_t slot, size_t bytes), void *ctx)"
         header.append(signature + ";")
 
         linear = compile_programs(linear)
@@ -91,8 +86,6 @@ void {handle}_destroy({handle} *s);
             return f"scratch + {offsets[base] + offset}"
 
         run = [f"cuMemAlloc(&scratch, {scratch})"] if scratch else []
-        if seed is not None:
-            run.append(f"cuMemcpyHtoD({address(seed)}, seed, {nbytes(seed)})")
         for i, slot in enumerate(inputs):
             if slot in offsets:
                 run.append(f"cuMemcpyHtoD({address(slot)}, inputs[{i}], {nbytes(slot)})")
