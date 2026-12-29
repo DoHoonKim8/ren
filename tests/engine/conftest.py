@@ -34,12 +34,12 @@ def prepared_roots(monkeypatch: pytest.MonkeyPatch, schedule_cache) -> list[Node
 def scheduled_roots(monkeypatch: pytest.MonkeyPatch, schedule_cache) -> list[Node]:
     scheduler = importlib.import_module("ren.engine.schedule")
     roots: list[Node] = []
-    fuse_dots = scheduler.rules.fuse_dots
+    kernelize = scheduler.rules.kernelize
 
     def record(root: Node, tile_size: int):
-        result = fuse_dots(root, tile_size)
+        result = kernelize(root, tile_size)
         roots.append(result)
         return result
 
-    monkeypatch.setattr(scheduler.rules, "fuse_dots", record)
+    monkeypatch.setattr(scheduler.rules, "kernelize", record)
     return roots

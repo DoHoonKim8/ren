@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from ren.context import DEBUG, DOT_TILE
+from ren.context import DEBUG, POINTWISE_TILE
 from ren.engine import pattern, rules
 from ren.engine.pattern import Gate, pat, rewrite
 from ren.engine.rules.simplify import simplify_graph
@@ -28,7 +28,7 @@ def _schedule_calls() -> pattern.RuleSet:
         body = call.body
         if body.op is not Op.SINK or body.arg is not None:
             return None
-        linear, slots = _schedule_function(rules.domain.bind_inputs(call), DOT_TILE.value)
+        linear, slots = _schedule_function(rules.domain.bind_inputs(call), POINTWISE_TILE.value)
         bindings = list(call.inputs)
         for slot, ring, domain in slots:
             bindings[slot] = bindings[slot].as_ring(ring, domain)
@@ -56,9 +56,7 @@ def _prepare_body(root: Node) -> Node:
 
 @lru_cache(maxsize=256)
 def _schedule_body(root: Node, tile_size: int) -> Node:
-    root = rules.kernelize(root)
-    root = rules.fuse_dots(root, tile_size)
-
+    root = rules.kernelize(root, tile_size)
     return Node.linear(*(node for node in root.toposort() if node.op is Op.CALL))
 
 
@@ -82,7 +80,7 @@ def export(root: Node) -> tuple[Node, tuple[Node, ...]]:
 def schedule(body: Node) -> Node:
     """Schedule an exported body as a LINEAR of calls, leaving its EXTERN slots unbound."""
     assert body.op is Op.SINK
-    linear = _schedule_body(body, DOT_TILE.value)
+    linear = _schedule_body(body, POINTWISE_TILE.value)
     linear = rewrite(linear, rules.allocate, name="instantiate")
     linear = rewrite(linear, rules.resolve_calls, name="resolve_calls")
     calls = (node for node in linear.toposort() if node.op is Op.CALL)

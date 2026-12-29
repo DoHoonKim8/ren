@@ -569,7 +569,7 @@ def test_high_precision_bootstrap_jit_replays_meta_bootstrap_calls(monkeypatch: 
     def function_calls(root: Node) -> list[Node]:
         return [node for node in root.toposort() if node.op is Op.CALL and node.src[0].op is Op.LINEAR]
 
-    def track_compilation(root):
+    def track_compilation(root, tile_size):
         nonlocal outer_calls, outer_compilations
         # The caller invokes bootstrap bodies; each body invokes mod_reduce.
         if calls := function_calls(root):
@@ -577,7 +577,7 @@ def test_high_precision_bootstrap_jit_replays_meta_bootstrap_calls(monkeypatch: 
                 outer_calls += len(calls)
             else:
                 outer_compilations += 1
-        return kernelize(root)
+        return kernelize(root, tile_size)
 
     monkeypatch.setattr(scheduler.rules, "kernelize", track_compilation)
 

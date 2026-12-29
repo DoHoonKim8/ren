@@ -19,7 +19,6 @@ from ren.ir import AxisType, Op
 from ren.ir.node import KernelInfo, Node, ParamArg
 from ren.ir.call import get_output_slots
 from ren.poly import Poly
-from ren.ring import Domain
 from tests.utils import render_cuda, large_prime_ring, run_kernel
 
 
@@ -41,7 +40,7 @@ def test_generated_kernel_rejects_invalid_scalar_ir(case, invalid_op):
         value = value.replace(src=(*value.src, idx))
     elif case == "after_param":
         value = value.after(src)
-    ast = Node(Op.SINK, src=(dst.index(idx).store(value).end(idx),), arg=KernelInfo("cuda:0", ring, Domain.NTT))
+    ast = Node(Op.SINK, src=(dst.index(idx).store(value).end(idx),), arg=KernelInfo("cuda:0", ring))
     with pytest.raises(ValueError, match=rf"Invalid IR node: Op\.{invalid_op.name}\b"):
         lower_kernel(ast, CUDARenderer("sm_120"))
 
@@ -88,7 +87,7 @@ def test_cuda_kernel_rejects_unsupported_outputs_before_compilation(case, error,
     a, b, c, d = [s.index(idx).load() for s in slots[1:5]]
     dot = ((a * b).mod_reduce(None) + (c * d).mod_reduce(None)).mod_reduce(None)
     stores = [slots[i].index(idx).store(dot) for i in (0, 5)]
-    info = KernelInfo("cuda:0", ring, Domain.NTT)
+    info = KernelInfo("cuda:0", ring)
     if case in {"ntt_ntt", "ntt_dot", "dot_ntt"}:
         for i, kind in enumerate(case.split("_")):
             if kind == "ntt":
@@ -120,7 +119,7 @@ def test_cuda_kernel_rejects_unsupported_outputs_before_compilation(case, error,
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
-def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, cuda_backend, monkeypatch):
+def test_cuda_pointwise_body_owns_arguments_outputs_and_cache(dtype, cuda_backend, monkeypatch):
     backend, renderer = cuda_backend
     ring = large_prime_ring(128, dtype)[:3]
     idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
@@ -130,7 +129,7 @@ def test_cuda_dot_body_owns_arguments_outputs_and_cache(dtype, cuda_backend, mon
     ab, cd, ac, bd, ad, bc = [(x * y).mod_reduce(None) for x, y in ((a, b), (c, d), (a, c), (b, d), (a, d), (b, c))]
     first_store = bindings[4].index(idx).store((ab + cd).mod_reduce(None))
     asts = [
-        Node(Op.SINK, src=(Node.sink(first_store, bindings[7].index(idx).store(value)).end(idx),), arg=KernelInfo("cuda:0", ring, Domain.NTT))
+        Node(Op.SINK, src=(Node.sink(first_store, bindings[7].index(idx).store(value)).end(idx),), arg=KernelInfo("cuda:0", ring))
         for value in ((ac + bd).mod_reduce(None), (ad + bc).mod_reduce(None))
     ]
     slots = (0, 2, 4, 5, 7, 9)
@@ -184,7 +183,7 @@ def test_after_dependency_order_controls_source_and_cache(cuda_backend):
         g = (a * second.index(idx.after(f)).load()).mod_reduce(None)
         # g depends on f even though g is the left operand.
         value = (g + f).mod_reduce(None)
-        asts.append(Node(Op.SINK, src=(slots[0].index(idx).store(value).end(idx),), arg=KernelInfo("cuda:0", ring, Domain.NTT)))
+        asts.append(Node(Op.SINK, src=(slots[0].index(idx).store(value).end(idx),), arg=KernelInfo("cuda:0", ring)))
     ab, ac = (a * b).mod_reduce(None), (a * c).mod_reduce(None)
     inline = asts[0].replace(src=(slots[0].index(idx).store((ab + ac).mod_reduce(None)).end(idx),))
 
@@ -211,7 +210,7 @@ def test_cuda_materializes_shared_load_without_scheduling(dtype):
     a, b, x = [Node(Op.PARAM, dtype, arg=ParamArg(i, ring.storage_size, "cuda:0")) for i in range(3)]
     value = x.index(idx).load()
     stores = (a.index(idx).store(value), b.index(idx).store((value + value).mod_reduce(None)))
-    body = Node(Op.SINK, src=(Node.sink(*stores).end(idx),), arg=KernelInfo("cuda:0", ring, Domain.NTT))
+    body = Node(Op.SINK, src=(Node.sink(*stores).end(idx),), arg=KernelInfo("cuda:0", ring))
     source = render_cuda(body)
     assert source.count("__ldg(&buf2[") == 1
 
@@ -229,7 +228,7 @@ def test_cuda_single_output_scalar_after_executes_in_dependency_order(cuda_devic
     second = (a * slots[3].index(idx.after(first)).load()).mod_reduce(None)
     # first has no data consumer. Its definition must follow from AFTER alone.
     value = a.after(second) if chained else second
-    ast = Node(Op.SINK, src=(slots[0].index(idx).store(value).end(idx),), arg=KernelInfo(device, ring, Domain.NTT))
+    ast = Node(Op.SINK, src=(slots[0].index(idx).store(value).end(idx),), arg=KernelInfo(device, ring))
     source = render_cuda(ast)
     assert source.index("__ldg(&buf2[") < source.index("__ldg(&buf3[")
     if chained:
@@ -274,7 +273,7 @@ def test_cuda_mod_reduce_consumes_after_value(cuda_device, dtype, case):
         defined = value.after(dependency, value)
         reduced = value.mod_reduce(None)
         result = reduced.after(defined)
-    ast = Node(Op.SINK, src=(slots[0].index(idx).store(result).end(idx),), arg=KernelInfo(device, ring, Domain.NTT))
+    ast = Node(Op.SINK, src=(slots[0].index(idx).store(result).end(idx),), arg=KernelInfo(device, ring))
     np_dtype = np.uint32 if dtype is dtypes.uint32 else np.uint64
     left = np.concatenate([np.resize(np.array([0, 1, p - 1, p - 2], dtype=np_dtype), ring.n) for p in ring.moduli])
     right = np.concatenate([np.resize(np.array([0, p - 1, p - 1, 2], dtype=np_dtype), ring.n) for p in ring.moduli])
@@ -316,7 +315,7 @@ def test_cuda_rejects_split_modular_after(dtype, op, boundary):
         if boundary == "nested":
             value = value.after(b)
         value = value.mod_reduce(None)
-    ast = Node(Op.SINK, src=(slots[0].index(idx).store(value).end(idx),), arg=KernelInfo("cuda:0", ring, Domain.NTT))
+    ast = Node(Op.SINK, src=(slots[0].index(idx).store(value).end(idx),), arg=KernelInfo("cuda:0", ring))
     with pytest.raises(ValueError, match="AFTER cannot split a modular instruction"):
         render_cuda(ast)
 
@@ -331,9 +330,7 @@ def test_shared_lazy_prefix_can_feed_reduced_and_longer_outputs(dtype):
     products = [(a * x).mod_reduce(None) for x in xs]
     prefix = products[0] + products[1]
     values = [prefix.mod_reduce(None), (prefix + products[2]).mod_reduce(None)]
-    ast = Node(
-        Op.SINK, src=(Node.sink(*(s.index(idx).store(v) for s, v in zip(slots, values))).end(idx),), arg=KernelInfo(Device.DEFAULT, ring, Domain.NTT)
-    )
+    ast = Node(Op.SINK, src=(Node.sink(*(s.index(idx).store(v) for s, v in zip(slots, values))).end(idx),), arg=KernelInfo(Device.DEFAULT, ring))
     # The reduced output and longer row must share the same addition.
     assert sum(n.op is Op.ADD for n in ast.toposort()) == 2
     render_cuda(ast)
@@ -380,9 +377,9 @@ def test_sparse_dot_tile_gpu_replay(dtype, prune, graph, terms, function):
     for _ in range(3):
         xs = [Poly(rng.integers(-100, 100, ring.n), ring, "cuda:0").ntt() for _ in range(2 * terms)]
         ren.realize(*xs)
-        with Context(DOT_TILE=0, GRAPH=graph):
+        with Context(POINTWISE_TILE=0, GRAPH=graph):
             reference = baseline(*xs)
-        with Context(DOT_TILE=8, GRAPH=graph):
+        with Context(POINTWISE_TILE=8, GRAPH=graph):
             actual = tiled(*xs)
         actual_bytes = tuple(bytes(p.data()) for p in actual)
         assert actual_bytes == tuple(bytes(p.data()) for p in reference)

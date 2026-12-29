@@ -8,7 +8,6 @@ from ren.engine.deps import add_dependencies
 from ren.engine.memory import plan_memory
 from ren.engine.pattern import pat, rules
 from ren.ir.node import KernelInfo, Node, ParamArg
-from ren.ring import Domain
 from ren.engine.schedule import schedule
 from ren.engine.realize import call_buffers, link_linear, run_linear
 from ren.ir import AxisType, Op
@@ -45,7 +44,7 @@ def test_memory_planning_preserves_after_ast():
     idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     slots = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
     value = slots[1].index(idx).load()
-    ast = Node(Op.SINK, src=(slots[0].index(idx).store(value.after(value)).end(idx),), arg=KernelInfo("python", ring, Domain.NTT))
+    ast = Node(Op.SINK, src=(slots[0].index(idx).store(value.after(value)).end(idx),), arg=KernelInfo("python", ring))
     allocs = [Node.alloc("python", ring.storage_size, ring.dtype) for _ in slots]
     linear = Node(Op.LINEAR, src=(Node(Op.CALL, src=(ast, *allocs)),))
     (planned,) = plan(linear).src

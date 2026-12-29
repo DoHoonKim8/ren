@@ -58,7 +58,7 @@ def _generated() -> Node:
     idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     out, a, b = (_param(i, ring.dtype, ring.storage_size) for i in range(3))
     value = (a.index(idx).load() + b.index(idx).load()).mod_reduce(None)
-    return Node(Op.SINK, src=(out.index(idx).store(value).end(idx),), arg=KernelInfo("cuda:0", ring, Domain.NTT))
+    return Node(Op.SINK, src=(out.index(idx).store(value).end(idx),), arg=KernelInfo("cuda:0", ring))
 
 
 def test_generated_program():
@@ -72,11 +72,21 @@ def test_generated_program():
     assert f"void {sink.arg.name}(" in source.arg
 
 
+def test_addition_shares_cuda_source_across_domains():
+    x, y = (Node.new_buffer("cuda:0", RING.storage_size, RING.dtype) for _ in range(2))
+
+    def render(domain: Domain):
+        (call,) = schedule_for(x.as_ring(RING, domain) + y.as_ring(RING, domain)).src
+        return render_cuda(call.body)
+
+    assert render(Domain.COEFF) == render(Domain.NTT)
+
+
 def test_ntt_rotation_and_multiplication_share_cuda_source():
     ring = _ring(4, [31])
     x, y = (Poly(values, ring).ntt().realize() for values in ([1, 2, 3, 4], [4, 3, 2, 1]))
-    linear = schedule_for(x.rotate(1).node, (x * y).node)
-    rotate, mul = linear.src
+    (rotate,) = schedule_for(x.rotate(1).node).src
+    (mul,) = schedule_for((x * y).node).src
     assert render_cuda(rotate.body) == render_cuda(mul.body)
 
 

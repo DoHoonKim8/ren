@@ -71,7 +71,6 @@ class KernelInfo:
 
     device: str
     ring: RingSpec | None = None  # Ring for polynomial arithmetic and specialized ops
-    domain: Domain | None = None  # Dot fusion requires NTT inputs.
     name: str = "ren_kernel"
 
 

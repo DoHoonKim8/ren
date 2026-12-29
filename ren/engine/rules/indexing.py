@@ -5,16 +5,6 @@ from ren.ir import AxisType, GroupOp, Node, Op
 from ren.ring import Domain
 
 
-def index_offset(node: Node, idx: Node, n: int) -> int | None:
-    """Constant offset from the output index, aligned to an RNS limb."""
-    if node is idx:
-        return 0
-    if node.op is not Op.ADD or node.src[0] is not idx:
-        return None
-    offset = node.src[1].const_val
-    return offset if offset is not None and offset >= 0 and offset % n == 0 else None
-
-
 def _read(value: Node, idx: Node) -> Node:
     x = value.unwrap(Op.AS_RING)
     if x.op is not Op.CONST:

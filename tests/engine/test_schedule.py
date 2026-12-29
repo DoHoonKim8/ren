@@ -927,7 +927,7 @@ def test_kernel_rejects_invalid_store_structure(specialized, case):
         "indexed_target": (value.index(idx).store(value),),
         "index_arity": (Node(Op.INDEX, ring.dtype, src=(output,)).store(value),),
     }
-    ast = Node(Op.SINK, src=stores[case], arg=KernelInfo("python", ring, Domain.NTT))
+    ast = Node(Op.SINK, src=stores[case], arg=KernelInfo("python", ring))
     with pytest.raises(ValueError, match="Invalid IR node"):
         lower_kernel(ast, PythonRenderer())
 
@@ -964,7 +964,7 @@ def test_kernel_rejects_invalid_specialized_operation(build):
     source = Node(Op.PARAM, ring.dtype, arg=ParamArg(1, ring.storage_size, "python"))
     value = build(source, ring)
     output = Node(Op.PARAM, value.dtype, arg=ParamArg(0, ring.storage_size, "python"))
-    ast = Node.sink(output.store(value)).replace(arg=KernelInfo("python", ring, Domain.NTT))
+    ast = Node.sink(output.store(value)).replace(arg=KernelInfo("python", ring))
     with pytest.raises(ValueError, match="Invalid IR node"):
         lower_kernel(ast, PythonRenderer())
 
@@ -983,7 +983,7 @@ def test_kernel_rejects_incompatible_to_ring_parameters(src, input_size, output_
     source = Node(Op.PARAM, dst.dtype, arg=ParamArg(1, input_size, "python"))
     output = Node(Op.PARAM, dst.dtype, arg=ParamArg(0, output_size, "python"))
     value = Node(Op.TO_RING, dst.dtype, src=(source,), arg=ToRingArg(dst))
-    ast = Node.sink(output.store(value)).replace(arg=KernelInfo("python", src, Domain.COEFF))
+    ast = Node.sink(output.store(value)).replace(arg=KernelInfo("python", src))
     with pytest.raises(ValueError, match=message):
         spec.validate_kernel(tuple(ast.toposort()))
 
@@ -993,7 +993,7 @@ def test_generated_spec_rejects_sink_as_index():
     output, source = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
     idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     invalid_index = Node(Op.SINK, dtypes.index, src=(idx,))
-    ast = Node.sink(output.index(invalid_index).store(source.index(idx).load())).replace(arg=KernelInfo("python", ring, Domain.NTT))
+    ast = Node.sink(output.index(invalid_index).store(source.index(idx).load())).replace(arg=KernelInfo("python", ring))
     with pytest.raises(ValueError, match="Invalid IR node"):
         spec.validate(ast.toposort(), spec.modular)
 
@@ -1002,7 +1002,7 @@ def test_generated_kernel_requires_indexed_store():
     ring = large_prime_ring(8)[:1]
     output, source = [Node(Op.PARAM, ring.dtype, arg=ParamArg(i, ring.storage_size, "python")) for i in range(2)]
     value = source.index(Node.range(ring.storage_size, 0, AxisType.WEAK)).load()
-    ast = Node.sink(output.store(value)).replace(arg=KernelInfo("python", ring, Domain.NTT))
+    ast = Node.sink(output.store(value)).replace(arg=KernelInfo("python", ring))
     with pytest.raises(ValueError, match="Invalid IR node: Op.STORE"):
         lower_kernel(ast, PythonRenderer())
 
@@ -1012,7 +1012,7 @@ def test_kernel_rejects_conflicting_parameter_definitions():
     idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     output = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, ring.storage_size, "python"))
     inputs = [Node(Op.PARAM, ring.dtype, arg=ParamArg(1, size, "python")).index(idx).load() for size in (ring.storage_size, ring.storage_size * 2)]
-    ast = Node(Op.SINK, src=(output.index(idx).store(inputs[0] + inputs[1]).end(idx),), arg=KernelInfo("python", ring, Domain.NTT))
+    ast = Node(Op.SINK, src=(output.index(idx).store(inputs[0] + inputs[1]).end(idx),), arg=KernelInfo("python", ring))
     with pytest.raises(ValueError, match="one PARAM definition per slot"):
         lower_kernel(ast, PythonRenderer())
 
@@ -1040,7 +1040,7 @@ def test_execution_uses_bound_outputs_without_return_values(device, op):
         target, operand = Node.param(2, out), Node.param(0, src)
         idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
         store = target.index(idx).store(operand.index(idx).load())
-        ast = Node(Op.SINK, src=(store.end(idx),), arg=KernelInfo(device, ring, Domain.NTT))
+        ast = Node(Op.SINK, src=(store.end(idx),), arg=KernelInfo(device, ring))
         call = ast.call(src, Node.param(99, src), out)
     else:
         call = out.store_call(src)

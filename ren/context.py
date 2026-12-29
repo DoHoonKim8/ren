@@ -69,8 +69,8 @@ PROFILE = ContextVar("PROFILE", 0)
 NVTX = ContextVar("NVTX", 0)
 # Set GRAPH=0 to replay JIT calls in order without building a CUDA graph.
 GRAPH = ContextVar("GRAPH", 1)
-# Maximum pointwise dot outputs per CUDA register tile; 0 disables fusion.
-DOT_TILE = ContextVar("DOT_TILE", 16)
+# Maximum pointwise outputs per CUDA register tile; 0 disables fusion.
+POINTWISE_TILE = ContextVar("POINTWISE_TILE", 16)
 # Compiler cache: 1 = enabled (default), 0 = disabled.
 CCACHE = ContextVar("CCACHE", 1)
 # Cache directory for compiled CUDA kernels and other artifacts.

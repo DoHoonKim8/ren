@@ -12,7 +12,6 @@ from ren.engine.codegen import lower_kernel
 from ren.engine.rules.modular import mod_add, mod_sub, mont_mul
 from ren.ir import AxisType, Node, Op
 from ren.ir.node import KernelInfo, ParamArg
-from ren.ring import Domain
 from ren.ckks.utils import get_prev_prime
 from tests.utils import eval_scalar, mixed_prime_ring, run_kernel
 
@@ -24,7 +23,7 @@ def test_lower_kernel_folds_table_lookup(renderer):
     output = Node(Op.PARAM, ring.dtype, arg=ParamArg(0, ring.storage_size, "python"))
     value = table.index(Node.const(1, dtypes.index)).load()
     idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
-    ast = Node.sink(output.index(idx).store(value).end(idx)).replace(arg=KernelInfo("python", ring, Domain.NTT))
+    ast = Node.sink(output.index(idx).store(value).end(idx)).replace(arg=KernelInfo("python", ring))
     assert lower_kernel(ast, renderer).stores[0].src[1] is Node.const(97, ring.dtype)
 
 
@@ -53,7 +52,7 @@ def test_wide_scalar_support_does_not_allow_wide_buffers(specialized):
     idx = Node.range(ring.storage_size, 0, AxisType.WEAK)
     value = Node(Op.NTT, ring.dtype, src=(source,)) if specialized else source.index(idx).load().cast(ring.dtype)
     target = output if specialized else output.index(idx)
-    ast = Node.sink(target.store(value)).replace(arg=KernelInfo("cuda:0", ring, Domain.NTT))
+    ast = Node.sink(target.store(value)).replace(arg=KernelInfo("cuda:0", ring))
     with pytest.raises(ValueError, match=r"Invalid IR node: Op\.PARAM \(uint128\)"):
         lower_kernel(ast, CUDARenderer("sm_120"))
 
@@ -67,7 +66,7 @@ def test_modular_lowering_executes_mixed_prime_arithmetic(dtype):
     a, b = (slot.index(idx).load() for slot in slots[-2:])
     values = [(a + b).mod_reduce(None), (a - b).mod_reduce(None), (a * b).mod_reduce(None), (-a).mod_reduce(None)]
     stores = Node.sink(*(slot.index(idx).store(value) for slot, value in zip(slots, values)))
-    ast = Node.sink(stores.end(idx)).replace(arg=KernelInfo(device, ring, Domain.NTT))
+    ast = Node.sink(stores.end(idx)).replace(arg=KernelInfo(device, ring))
     backend = Device[device]
     lowered = lower_kernel(ast, Device.renderer_for(device))
     assert all(n.op is not Op.MOD_REDUCE for n in lowered.toposort())
