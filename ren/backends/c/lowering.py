@@ -48,10 +48,10 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
     ring = kernel.arg.ring
     key, stream_id = node.src
     rt = tables.ring(ring)
-    source, suffix = _source(ring, "random.c")
-    source = load_kernel("random.h") + "\n" + source
 
-    def launch(sampler: str, *args: Node) -> Node:
+    def launch(sampler: str, *args: Node, filename: str = "random.c", **sizes: int) -> Node:
+        source, suffix = _source(ring, filename, **sizes)
+        source = load_kernel("random.h") + "\n" + source
         return Node.linear(program(source, f"random_{sampler}_{suffix}", (out, key, *args), outs=(0,)))
 
     if isinstance(node.arg, UniformModQ):
@@ -74,15 +74,15 @@ def _lower_random(kernel: Node, out: Node, node: Node) -> Node:
         case DiscreteGaussian(stdev=stdev):
             gaussian = tables.discrete_gaussian(stdev)
             combination = gaussian.sample_combination_table
-            num_z = 1 if combination is None else combination.size
-            validate_chacha_blocks(ring.n << (num_z - 1))
-            sample_bits = dtype_word_bits(gaussian.base_sample_dtype)
-            gaussian_source, shape = _source(ring, "random_gaussian.c", REN_SAMPLE_BITS=sample_bits, REN_NUM_Z=num_z)
-            gaussian_source = load_kernel("random.h") + "\n" + gaussian_source
-            args = (out, key, *montgomery, stream_id, gaussian.base_sampler_table)
+            args = (*montgomery, stream_id, gaussian.base_sampler_table)
             if combination is None:
-                return Node.linear(program(gaussian_source, f"random_gaussian_{shape}", args, outs=(0,)))
-            return Node.linear(program(gaussian_source, f"random_large_gaussian_{shape}", (*args, combination), outs=(0,)))
+                sampler, num_z = "gaussian", 1
+            else:
+                sampler, num_z = "large_gaussian", combination.size
+                args += (combination,)
+            validate_chacha_blocks(ring.n << (num_z - 1))
+            bits = dtype_word_bits(gaussian.base_sample_dtype)
+            return launch(sampler, *args, filename="random_gaussian.c", REN_SAMPLE_BITS=bits, REN_NUM_Z=num_z)
         case _:
             raise NotImplementedError(f"Unsupported distribution: {node.arg}")
 

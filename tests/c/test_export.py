@@ -1,3 +1,4 @@
+from fractions import Fraction
 import shlex
 import shutil
 import struct
@@ -13,6 +14,7 @@ from ren.device import Device
 from ren.dtype import dtypes
 from ren.ir import Node
 from ren.poly import Poly
+from ren.polydist import DiscreteGaussian
 from ren.random import ChaChaRng
 from tests.ckks.params import small_params
 from tests.utils import mixed_prime_ring
@@ -50,7 +52,7 @@ int main(void) {{
   }}
 }}
 """)
-    subprocess.run([*CC, "-std=c11", "-O2", "caller.c", "test.c", "-o", "caller"], cwd=tmp_path, check=True)
+    subprocess.run([*CC, "-std=c11", "-O2", "-Werror=incompatible-pointer-types", "caller.c", "test.c", "-o", "caller"], cwd=tmp_path, check=True)
 
     def run(data):
         return subprocess.run(["./caller"], cwd=tmp_path, input=data, stdout=subprocess.PIPE, check=True).stdout
@@ -68,9 +70,11 @@ def test_random_draws_match_python(tmp_path, dtype):
             Poly.sparse_ternary(ring, h=5, rng=rng),
             Poly.uniform_on_interval(ring, bound=1 << 40, rng=rng),
             Poly.uniform(ring, rng=rng),
+            Poly.rand(DiscreteGaussian(ring.n, Fraction(16, 5)), ring, rng=rng),
+            Poly.rand(DiscreteGaussian(ring.n, Fraction(1 << 130)), ring, rng=rng),
         )
 
-    run = _build(tmp_path, draw, outputs=4)
+    run = _build(tmp_path, draw, outputs=6)
     seeds = (bytes(range(32)), bytes(range(1, 33)))
     expected = b"".join(p.tobytes() for seed in seeds for p in draw(ChaChaRng("python", seed)))
     assert run(b"".join(seeds)) == expected
