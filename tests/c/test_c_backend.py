@@ -1,5 +1,6 @@
 from fractions import Fraction
 from math import prod
+from random import Random
 import subprocess
 from unittest.mock import patch
 
@@ -7,20 +8,83 @@ import pytest
 
 from ren import tables
 from ren.backends.c.compiler import CCompiler
+from ren.backends.c.lowering import _source
+from ren.backends.lowering import program
 from ren.context import Context
 from ren.device import Device
 from ren.dtype import dtypes
-from ren.engine.codegen import to_program
+from ren.engine.codegen import lower_calls, to_program
+from ren.engine.compile import compile_linear
 from ren.engine.realize import link_linear, run_linear
-from ren.ir import Op
+from ren.ir import AxisType, Op
 from ren.ir.node import KernelInfo, Node
+from ren.ir.ranges import split_work_range
 from ren.poly import Poly
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.random import ChaChaRng
+from ren.ring import Domain
 
-from tests.utils import _ring, eval_scalar, mixed_prime_ring, neg_convolve_naive, rand_int_arr
+from tests.utils import _ring, eval_scalar, mixed_prime_ring, neg_convolve_naive, rand_int_arr, schedule_for
 
 pytestmark = pytest.mark.skipif(not CCompiler().is_available(), reason="requires a C compiler")
+
+
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+@pytest.mark.parametrize("n,k", [(1, 1), (2, 3), (16, 4), (256, 2), pytest.param(65536, 4, marks=pytest.mark.slow)])
+@pytest.mark.parametrize("inverse", [False, True])
+def test_generated_ntt_matches_handwritten(dtype, n, k, inverse):
+    bits = dtype.itemsize * 8
+    ring = _ring(n, [bits - 1] * k, dtype=dtype)
+    raw = bytearray(Random(2027).randbytes(ring.nbytes))
+    for i, p in enumerate(ring.moduli):
+        for j, value in enumerate([(1 << bits) - 1, p + 1, p, p - 1, 0, 1][:n]):
+            offset = (i * n + j) * dtype.itemsize
+            raw[offset : offset + dtype.itemsize] = value.to_bytes(dtype.itemsize, "little")
+    x = Poly.frombytes(raw, ring=ring, domain=Domain.NTT if inverse else Domain.COEFF, device="c").realize()
+    result = x.intt() if inverse else x.ntt()
+    (call,) = lower_calls(schedule_for(result.node)).src
+    assert call.body.op is Op.SINK
+    loops = [node for node in call.body.toposort() if node.op is Op.RANGE]
+    assert sum(loop.axis_type is AxisType.WEAK for loop in loops) == 1
+    assert sum(loop.axis_type is AxisType.LOOP for loop in loops) == (5 if inverse else 4)
+    assert all(node.op is not Op.BUFFER for node in call.body.toposort())
+
+    rt = tables.ring(ring)
+    dst = Node.new_buffer("c", ring.storage_size, dtype)
+    factors = (rt.ntt_psis_inv, rt.n_inv) if inverse else (rt.ntt_psis,)
+    args = (x.node.base, dst, rt.primes, rt.mont_p_inv, *factors)
+    source, suffix = _source(ring, "ntt.c")
+    reference = program(source, f"{'intt' if inverse else 'ntt'}_{suffix}", args, outs=(1,))
+    run_linear(link_linear(compile_linear(Node.linear(reference))))
+    assert result.realize().tobytes() == bytes(dst.buffer.as_buffer())
+    assert x.tobytes() == raw
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+def test_generated_ntt_initializes_and_stays_in_each_prime_row(inverse):
+    ring = _ring(8, [31, 30, 29])
+    x = Poly.frombytes(bytes(ring.nbytes), ring=ring, domain=Domain.NTT if inverse else Domain.COEFF, device="c").realize()
+    (call,) = lower_calls(schedule_for((x.intt() if inverse else x.ntt()).node)).src
+    prime, _ = split_work_range(call.body)
+    assert prime is not None and prime.src[0].const_val == len(ring.moduli)
+    init = call.body.stores[0].src[0]
+    dst = init.src[0]
+    assert dst.op is Op.PARAM
+
+    def addresses(index):
+        loop = next((n for n in index.toposort() if n.op is Op.RANGE), None)
+        if loop is None:
+            yield index.const_val
+        else:
+            for i in range(loop.src[0].const_val):
+                yield from addresses(index.substitute({loop: Node.const(i, dtypes.index)}))
+
+    for p in range(len(ring.moduli)):
+        row = set(range(p * ring.n, (p + 1) * ring.n))
+        for ptr in call.body.toposort():
+            if ptr.op is Op.INDEX and ptr.src[0].base is dst:
+                touched = set(addresses(ptr.src[1].substitute({prime: Node.const(p, dtypes.index)})))
+                assert touched == row if ptr is init else touched <= row
 
 
 def test_native_calls():
