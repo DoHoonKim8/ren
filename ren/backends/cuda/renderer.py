@@ -29,8 +29,7 @@ class CUDARenderer(CStyleRenderer):
             (pat(Op.GIDX), lambda values: "idx"),
             (pat.n(Op.SPECIAL), _coordinate),
             (pat(Op.BARRIER), lambda values: "__syncthreads()"),
-            # Registers and shared arrays are read directly. Only global memory uses __ldg.
-            (pat.ptr(Op.INDEX, (pat(Op.BUFFER).unwrap(Op.AFTER), pat())).load(), lambda ptr, values: values[ptr]),
+            # Writable loads have already been handled by render_body.
             (pat.ptr.load(), lambda ptr, values: f"__ldg(&{values[ptr]})"),
             (pat.n(Op.BITREVERSE, pat.x), lambda n, x, values: f"(__brevll({values[x]}) >> (64 - {n.arg}))"),
         ])

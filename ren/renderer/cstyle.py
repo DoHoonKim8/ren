@@ -135,6 +135,7 @@ class CStyleRenderer:
                 indent = indent[2:]
                 lines.append(f"{indent}}}")
                 continue
+            mutable_load = n.op is Op.LOAD and n.src[0].src[0].base in writable
             if n.op is Op.CAST:
                 x = n.src[0]
                 if x.op is Op.CONST:
@@ -144,6 +145,9 @@ class CStyleRenderer:
                     src = f"((long long){expr_for[x]})" if x.dtype is dtypes.index and n.dtype is dtypes.uint128 else expr_for[x]
                     expr = f"(({dtype}){src})"
             elif n.op is Op.AFTER:
+                expr = expr_for[n.src[0]]
+            elif mutable_load:
+                # Writable storage must not use CUDA's read-only cache.
                 expr = expr_for[n.src[0]]
             else:
                 render = self._rules.dispatch(n)
@@ -156,13 +160,7 @@ class CStyleRenderer:
             if n.dtype is dtypes.void:
                 lines.append(f"{indent}{expr};")
             # Snapshot mutable loads before a later STORE can change the result.
-            elif (
-                n.op is Op.CALL
-                or n in materialize
-                or child_count[n] > 1
-                or (n in hoisted and n.const_val is None)
-                or (n.op is Op.LOAD and n.src[0].src[0].base in writable)
-            ):
+            elif n.op is Op.CALL or mutable_load or n in materialize or child_count[n] > 1 or (n in hoisted and n.const_val is None):
                 var = f"t{len(lines)}"
                 lines.append(f"{indent}{dtype} {var} = {expr};")
                 expr_for[n] = var

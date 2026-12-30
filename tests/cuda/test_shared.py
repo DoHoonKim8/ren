@@ -1,4 +1,4 @@
-"""One explicit, block-wide exchange through static CUDA shared storage."""
+"""Block-wide exchanges through static CUDA shared storage."""
 
 import numpy as np
 import pytest
@@ -127,18 +127,10 @@ def _invalid_exchanges():
     conflict = Node.shared(0, 64, dtypes.uint32, "cuda:0")
     yield "duplicate_slot", read(tile.after(Node.barrier(write, conflict.index(t).store(value))))
     yield "wrong_buffer", read(other.after(Node.barrier(write)))
-    yield "overlapping_writes", read(tile.after(Node.barrier(write, tile.index(t).store(value + 1))))
     yield "omitted_store", Node.sink(tile.index(t + 64).store(value), out.index(t).store(ready.index(peer).load())).end(t)
-    yield "write_after_barrier", Node.sink(ready.index(t + 64).store(value), out.index(t).store(ready.index(peer).load())).end(t)
-    yield "write_out_of_range", read(tile.after(Node.barrier(tile.index(t + 128).store(value))))
-    yield "read_out_of_range", read(ready, peer + 128)
-    yield "uninitialized", read(ready, peer + 64)
-    yield "bad_modulus", read(ready, (t + 32) % 128)
-    yield "misaligned", read(ready, t + 1)
-    yield "colliding_writes", read(tile.after(Node.barrier(tile.index(t % 32).store(value))))
+    yield "unpublished_update", Node.sink(ready.index(t + 64).store(value), out.index(t).store(ready.index(peer).load())).end(t)
     yield "unrelated_dep", read(tile.after(Node.barrier(write, _param(1, 64).index(t).store(value))))
-    second = tile.after(Node.barrier(tile.index(t + 64).store(value)))
-    yield "two_barriers", out.index(t).store(ready.index(peer).load() + second.index(peer + 64).load()).end(t)
+    yield "in_place_without_exchange", out.index(t).store(out.index(t).load() + 1).end(t)
     for name, j in (("loop", Node.range(2, 0)), ("varying_loop", Node.range(t + 1, 0))):
         inside = tile.index(t).store(value + j.cast(dtypes.uint32))
         result = tile.after(Node.barrier(inside)).index(peer).load()

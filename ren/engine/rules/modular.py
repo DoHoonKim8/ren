@@ -80,22 +80,22 @@ def mod_sub(a: Node, b: Node, p: Node) -> Node:
     return (a < b).where(a + p - b, a - b)
 
 
-def mont_reduce(product: Node, p: Node, p_inv: Node) -> Node:
-    """product / R mod p for a double-word product below p*R and p < R/2."""
+def mont_reduce(product: Node, p: Node, p_inv: Node, *, lazy: bool = False) -> Node:
+    """product / R mod p for product < p*R, p < R/2. Lazy results are below 2p."""
     word, wide = p.dtype, product.dtype
     correction = product.cast(word) * p_inv
     total = product + correction.cast(wide) * p.cast(wide)
     r = (total >> (word.itemsize * 8)).cast(word)
-    return (r < p).where(r, r - p)
+    return r if lazy else (r < p).where(r, r - p)
 
 
-def mont_mul(a: Node, b: Node, p: Node, p_inv: Node) -> Node:
+def mont_mul(a: Node, b: Node, p: Node, p_inv: Node, *, lazy: bool = False) -> Node:
     """a * b / R mod p for a*b < p*R and p < R/2, where R = 2^word_bits."""
     # Order the operands so a*b and b*a share one product within the kernel.
     if b.tuplize < a.tuplize:
         a, b = b, a
     wide = dtypes.uint64 if a.dtype is dtypes.uint32 else dtypes.uint128
-    return mont_reduce(a.cast(wide) * b.cast(wide), p, p_inv)
+    return mont_reduce(a.cast(wide) * b.cast(wide), p, p_inv, lazy=lazy)
 
 
 def lower_modular(nodes: Sequence[Node]) -> Node:

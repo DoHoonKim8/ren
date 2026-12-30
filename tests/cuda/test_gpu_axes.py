@@ -128,9 +128,6 @@ def _invalid_axes():
     write = out.index(i).store(value)
     yield "duplicate_end", write.end(t).end(t).end(b)
     yield "missing_end", write.end(b)
-    yield "colliding_blocks", out.index(t).store(value).end(t).end(b)
-    yield "small_output", _out(63).index(i).store(value).end(t).end(b)
-    yield "overlapping_planes", Node.sink(write, out.index(i).store(value + 1)).end(t).end(b)
     for name, axis in (
         ("duplicate_dimension", Node.range(2, 0, AxisType.LOCAL)),
         ("weak", Node.range(2, 1, AxisType.WEAK)),

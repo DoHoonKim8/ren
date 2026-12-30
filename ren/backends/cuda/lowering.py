@@ -9,7 +9,7 @@ from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounde
 from ren.random import validate_chacha_blocks
 
 from .kernels import load_kernel
-from .ntt import _build_merge_ntt_schedule, _build_radix8_ntt_schedule
+from .ntt import _build_merge_ntt_schedule, _build_radix8_ntt_schedule, _radix8_phase
 
 
 def _tpl(name: str, *args: str) -> str:
@@ -26,14 +26,19 @@ def _lower_ntt(kernel: Node, out: Node, node: Node, *, arch: str) -> Node:
     src = node.src[0]
     rt = tables.ring(ring)
     inverse = node.op is Op.INTT
-    # Measured on RTX PRO 6000 with 256-thread uint32 / 128-thread uint64 row tiles.
+    # Preserve the handwritten kernels' selection on RTX PRO 6000 until the generated kernels are benchmarked.
     use_radix8 = arch == "sm_120" and ring.n == 65536 and (ring.dtype is dtypes.uint32 or len(ring.moduli) >= 5)
-    schedule = _build_radix8_ntt_schedule if use_radix8 else _build_merge_ntt_schedule
-    n_power = _i32(ring.n.bit_length() - 1)
     ring_tables = (rt.ntt_psis_inv, rt.primes, rt.mont_p_inv, rt.n_inv) if inverse else (rt.ntt_psis, rt.primes, rt.mont_p_inv)
+    if use_radix8:
+        lazy = all(q < (1 << (8 * ring.dtype.itemsize - 2)) for q in ring.moduli)
+        phases = _build_radix8_ntt_schedule(ring, inverse=inverse)
+        return Node.linear(
+            *(_radix8_phase(ring, phase, src if i == 0 else out, out, ring_tables, inverse=inverse, lazy=lazy) for i, phase in enumerate(phases))
+        )
+    n_power = _i32(ring.n.bit_length() - 1)
     source = load_kernel("ntt.cu")
     calls = []
-    for phase in schedule(ring, inverse=inverse):
+    for phase in _build_merge_ntt_schedule(ring, inverse=inverse):
         args = (src, out, *ring_tables, n_power, _i32(phase.logm), _i32(phase.outer_count))
         grid = (*phase.grid_xy, len(ring.moduli))
         call = program(source, phase.kernel_name, args, outs=(1,), global_size=grid, local_size=phase.block, shared_mem=phase.shared_bytes)

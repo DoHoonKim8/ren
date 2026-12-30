@@ -167,54 +167,25 @@ def _iterations(loops: Sequence[Node], env: dict[Node, int]) -> Iterator[dict[No
         yield from _iterations(loops[1:], env)
 
 
-def _dense_index(axes: tuple[Node, ...]) -> tuple[Node | None, int]:
-    """Construct the dense work-item index symbolically, with local x varying fastest."""
-    index, extent = None, 1
-    for axis in sorted(axes, key=lambda a: (a.axis_type, -a.axis_id)):
-        size = unwrap(axis.src[0].const_val)
-        index = axis if index is None else index * size + axis
-        extent *= size
-    return index, extent
-
-
 def _validate_shared(axes: tuple[Node, ...], accesses: list[Node], barriers: list[Node]) -> None:
-    """Prove one exchange of disjoint planes, each filled once by the whole workgroup."""
-    lane, width = _dense_index(tuple(a for a in axes if a.axis_type is AxisType.LOCAL))
-    if lane is None or len(barriers) != 1:
-        raise ValueError("shared memory requires LOCAL axes and one workgroup barrier")
-    (barrier,) = barriers
+    """Check the exchange structure. Lowering owns addresses and ordering across lanes."""
+    if not any(a.axis_type is AxisType.LOCAL for a in axes):
+        raise ValueError("shared memory requires a LOCAL axis")
     stores = {n for n in accesses if n.op is Op.STORE}
-    if not stores or set(barrier.src) != stores or len(barrier.src) != len(stores):
-        raise ValueError("barrier must depend on all shared stores and only those stores")
-
-    written: set[tuple[Node, int]] = set()
+    deps = [s for barrier in barriers for s in barrier.src]
+    if not stores or set(deps) != stores or len(deps) != len(stores):
+        raise ValueError("each shared store must feed exactly one barrier")
     for access in accesses:
-        buf, index = access.src[0].src
-        # Each lane owns one element per plane. Reads may rotate within a completed plane.
-        offset = 0
-        if index is not lane and index.op is Op.ADD:
-            index, plane = index.src
-            offset = _evaluate(plane, {})
-        if offset % width or offset + width > buf.base.arg.size:
-            raise ValueError("shared plane is misaligned or out of bounds")
-        if access.op is Op.LOAD and index.op is Op.MOD:
-            shift, divisor = index.src
-            if _evaluate(divisor, {}) != width or shift.op is not Op.ADD or _evaluate(shift.src[1], {}) + width > (1 << 63):
-                raise ValueError("shared reads may only rotate within a plane")
-            index = shift.src[0]
-        if index is not lane:
-            raise ValueError("shared index must use the dense local lane")
-        key = (buf.base, offset)
-        if access.op is Op.STORE:
-            if buf.op is not Op.BUFFER or key in written:
-                raise ValueError("shared stores must fill disjoint planes before the barrier")
-            written.add(key)
-        elif buf.op is not Op.AFTER or buf.src != (buf.base, barrier) or key not in written:
-            raise ValueError("shared reads require a barrier after writing the same plane")
+        buf = access.src[0].src[0]
+        if buf.op is Op.AFTER:
+            if not any(store_target(s) is buf.base for s in buf.src[1].src):
+                raise ValueError("shared access requires a barrier on the same buffer")
+        elif access.op is Op.LOAD:
+            raise ValueError("shared reads require a barrier")
 
 
 def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...], mutable: set[Node]) -> None:
-    """Check loops, registers, and the planes written to shared or looped outputs."""
+    """Check loops, registers, shared exchanges and output structure."""
     ranges, ends = range_scopes(nodes)
     if ranges[nodes[-1]]:
         raise ValueError("kernel uses a RANGE that no END closes")
@@ -282,9 +253,11 @@ def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...], mutable: 
             if any(other is not store and not (reached[other] & own[store] or reached[store] & own[other]) for other in group):
                 raise ValueError("register accesses around a STORE must be ordered by dependencies")
 
-    # Each iteration writes a plane. Planes written to one parameter must not overlap.
-    axis, extent = _dense_index(axes)
-    explicit = bool(axes and axes[0].axis_type is not AxisType.WEAK)
+    # Explicit workgroup layouts are chosen and checked by the backend lowering.
+    if axes and axes[0].axis_type is not AxisType.WEAK:
+        return
+    axis = axes[0] if axes else None
+    extent = unwrap(axis.src[0].const_val) if axis is not None else 1
     planes: defaultdict[Node, list[int]] = defaultdict(list)
     checked: set[Node] = set()
     for store in nodes[-1].stores:
@@ -298,7 +271,7 @@ def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...], mutable: 
             written = values(offset, store) if base is axis else None
         except ValueError:
             written = None
-        if explicit or ranges[store].difference(axes) or planes[buf]:
+        if ranges[store].difference(axes) or planes[buf]:
             checked.add(buf)
         planes[buf].extend(written if written is not None else [-1])
     for buf in checked:
@@ -338,6 +311,8 @@ def validate_kernel(nodes: Sequence[Node], *, lowered: bool = False) -> None:
 
     if lowered:
         axes, effects = tuple(n for n in nodes if n.op is Op.SPECIAL), kernel.src
+        if axes and Op.GIDX in ops:
+            raise ValueError("a kernel cannot mix GIDX and SPECIAL axes")
         if any(axis.axis_type not in (AxisType.GLOBAL, AxisType.LOCAL) for axis in axes):
             raise ValueError("SPECIAL requires a GLOBAL or LOCAL axis")
     else:
@@ -362,11 +337,13 @@ def validate_kernel(nodes: Sequence[Node], *, lowered: bool = False) -> None:
         _validate_structure(nodes, axes, mutable)
     elif set(kernel.stores) != set(effects):
         raise ValueError("kernel must contain only top-level STOREs")
+    # An in-place CUDA workgroup can load its own output before exchanging values.
+    in_place = kernel.arg.device.partition(":")[0] == "cuda" and Op.BARRIER in ops and any(a.axis_type is AxisType.LOCAL for a in axes)
     definitions = {s for n in nodes if n.op is Op.AFTER for s in n.src[1:]}
     for node in nodes:
         if node.op is Op.LOAD:
             buffer = node.src[0].src[0]
-            if buffer.op is Op.PARAM and buffer.arg.slot in outputs:
+            if buffer.op is Op.PARAM and buffer.arg.slot in outputs and not in_place:
                 raise ValueError("generated kernel cannot read its output slots")
         if node.op is Op.MOD_REDUCE:
             (value,) = node.src

@@ -2,7 +2,9 @@ import pytest
 
 from ren.backends.cuda.lowering import call_lowering
 from ren.backends.cuda.ntt import NTTLaunchConfig, _build_merge_ntt_schedule, _build_radix8_ntt_schedule
+from ren.backends.cuda.renderer import CUDARenderer
 from ren.dtype import dtypes
+from ren.engine.codegen import render_kernel
 from ren.ir import Op
 from ren.ir.node import KernelInfo, Node, ParamArg
 from ren import tables
@@ -34,7 +36,7 @@ def test_ntt_schedule_kernel_contract(build, dtype, logn, inverse):
     direction = "inverse" if inverse else "forward"
     for i, phase in enumerate(schedule):
         if build is _build_radix8_ntt_schedule:
-            assert phase.kernel_name == f"ren_ntt_{direction}_radix8_phase{i}<{dtype.name},{str(dtype is dtypes.uint64).lower()}>"
+            assert phase.kernel_name == f"ren_ntt_{direction}_radix8_phase{i}"
             values = 512 if i == (0 if inverse else 1) else 8192 // dtype.itemsize
             assert phase.block[0] * phase.block[1] * 8 == values
             assert phase.shared_bytes == values * dtype.itemsize
@@ -66,8 +68,9 @@ def test_merge_schedule_at_65536(dtype, inverse):
 
 @pytest.mark.parametrize("arch", ["sm_89", "sm_120"])
 @pytest.mark.parametrize("inverse", [False, True])
-def test_ntt_calls_bind_each_phase(arch, inverse):
-    ring = _ring(65536, [31] * 5)
+@pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
+def test_ntt_calls_bind_each_phase(arch, inverse, dtype):
+    ring = _ring(65536, [31] * 5, dtype=dtype)
     rules = call_lowering(arch)
     build = _build_radix8_ntt_schedule if arch == "sm_120" else _build_merge_ntt_schedule
     phases = build(ring, inverse=inverse)
@@ -77,15 +80,34 @@ def test_ntt_calls_bind_each_phase(arch, inverse):
         calls, rebound = (_ntt_calls(rules, ring, inverse, device=device, out_slot=slot) for slot in (1, 2))
         args = (rt.ntt_psis_inv, rt.primes, rt.mont_p_inv, rt.n_inv) if inverse else (rt.ntt_psis, rt.primes, rt.mont_p_inv)
         for i, (call, other_call, phase) in enumerate(zip(calls, rebound, phases, strict=True)):
-            program = call.body
-            assert_matches_signature(call)
-            assert program is other_call.body and program.src[0].arg.name == phase.kernel_name
-            assert [arg.arg.slot for arg in call.inputs[:2]] == [0 if i == 0 else 1, 1]
-            assert [arg.arg.slot for arg in other_call.inputs[:2]] == [0 if i == 0 else 2, 2]
-            assert call.inputs[2:-3] == args
-            assert [arg.const_val for arg in call.inputs[-3:]] == [16, phase.logm, phase.outer_count]
-            assert (program.arg.global_size, program.arg.local_size, program.arg.shared_mem) == ((*phase.grid_xy, 5), phase.block, phase.shared_bytes)
-            assert program.arg.threads == 0
+            assert call.body is other_call.body
+            program = render_kernel(call.body, CUDARenderer(arch))
+            assert_matches_signature(program.call(*call.inputs))
+            info = program.arg
+            assert program.src[0].arg.name == phase.kernel_name
+            assert info.threads == 0 and info.global_size == (*phase.grid_xy, 5)
+            if build is _build_radix8_ntt_schedule:
+                assert call.body.op is Op.SINK and info.outs == (1 - i,)
+                assert info.local_size == (*phase.block, 1) and info.shared_mem == 0
+                assert call.inputs[2 - i :] == (args if i else args[:3])
+                # Reuse the tile only at the eight addresses this lane has just read.
+                nodes = call.body.toposort()
+                first, second = (n for n in nodes if n.op is Op.BARRIER)
+                (ready,) = (n for n in nodes if n.op is Op.AFTER and n.src[1] is first)
+                reads = {n.src[0] for n in nodes if n.op is Op.LOAD and n.src[0].src[0] is ready}
+                assert len(reads) == 8 and reads == {store.src[0] for store in second.src}
+                source = program.src[1].arg
+                assert source.count("__syncthreads()") == 2
+                assert f"__shared__ {dtype.name} tile0[{phase.shared_bytes // dtype.itemsize}];" in source
+                assert ("__ldg(&buf0[" in source) == (i == 0)
+                assert [arg.arg.slot for arg in call.inputs[: 2 - i]] == [0, 1][i:]
+                assert [arg.arg.slot for arg in other_call.inputs[: 2 - i]] == [0, 2][i:]
+            else:
+                assert info.local_size == phase.block and info.shared_mem == phase.shared_bytes
+                assert [arg.arg.slot for arg in call.inputs[:2]] == [0 if i == 0 else 1, 1]
+                assert [arg.arg.slot for arg in other_call.inputs[:2]] == [0 if i == 0 else 2, 2]
+                assert call.inputs[2:-3] == args
+                assert [arg.const_val for arg in call.inputs[-3:]] == [16, phase.logm, phase.outer_count]
 
 
 @pytest.mark.parametrize(
@@ -118,9 +140,15 @@ def test_ntt_schedule_lazy_prime_boundary(arch, n, dtype, prime_sizes, arithmeti
     """A single wide prime disables lazy arithmetic without changing the radix schedule."""
     ring = _ring(n, prime_sizes, dtype=dtype)
     monkeypatch.setattr(tables, "ring", lambda _: stand_in_ring_tables(dtype))
-    names = [call.body.src[0].arg.name for call in _ntt_calls(call_lowering(arch), ring, inverse)]
+    calls = _ntt_calls(call_lowering(arch), ring, inverse)
     direction = "inverse" if inverse else "forward"
     if arithmetic == "merge":
+        names = [call.body.src[0].arg.name for call in calls]
         assert names == [f"ren_ntt_{direction}_merge<{dtype.name}>"] * 2
     else:
-        assert names == [f"ren_ntt_{direction}_radix8_phase{i}<{dtype.name},{arithmetic}>" for i in range(2)]
+        for i, call in enumerate(calls):
+            assert call.body.arg.name == f"ren_ntt_{direction}_radix8_phase{i}"
+            nodes = call.body.toposort()
+            # Only lazy butterflies form the bound 2p.
+            (p,) = (n for n in nodes if n.op is Op.LOAD and n.src[0].src[0].op is Op.PARAM and n.src[0].src[0].arg.slot == 3 - i)
+            assert (p + p in nodes) == (arithmetic == "true")
