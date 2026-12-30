@@ -8,13 +8,10 @@ import pytest
 
 from ren import tables
 from ren.backends.c.compiler import CCompiler
-from ren.backends.c.lowering import _source
-from ren.backends.lowering import program
 from ren.context import Context
 from ren.device import Device
 from ren.dtype import dtypes
 from ren.engine.codegen import lower_calls, to_program
-from ren.engine.compile import compile_linear
 from ren.engine.realize import link_linear, run_linear
 from ren.ir import AxisType, Op
 from ren.ir.node import KernelInfo, Node
@@ -32,7 +29,7 @@ pytestmark = pytest.mark.skipif(not CCompiler().is_available(), reason="requires
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
 @pytest.mark.parametrize("n,k", [(1, 1), (2, 3), (16, 4), (256, 2), pytest.param(65536, 4, marks=pytest.mark.slow)])
 @pytest.mark.parametrize("inverse", [False, True])
-def test_generated_ntt_matches_handwritten(dtype, n, k, inverse):
+def test_generated_ntt_matches_python(dtype, n, k, inverse):
     bits = dtype.itemsize * 8
     ring = _ring(n, [bits - 1] * k, dtype=dtype)
     raw = bytearray(Random(2027).randbytes(ring.nbytes))
@@ -40,7 +37,9 @@ def test_generated_ntt_matches_handwritten(dtype, n, k, inverse):
         for j, value in enumerate([(1 << bits) - 1, p + 1, p, p - 1, 0, 1][:n]):
             offset = (i * n + j) * dtype.itemsize
             raw[offset : offset + dtype.itemsize] = value.to_bytes(dtype.itemsize, "little")
-    x = Poly.frombytes(raw, ring=ring, domain=Domain.NTT if inverse else Domain.COEFF, device="c").realize()
+    data = bytes(raw)
+    domain = Domain.NTT if inverse else Domain.COEFF
+    x = Poly.frombytes(data, ring=ring, domain=domain, device="c").realize()
     result = x.intt() if inverse else x.ntt()
     (call,) = lower_calls(schedule_for(result.node)).src
     assert call.body.op is Op.SINK
@@ -49,15 +48,10 @@ def test_generated_ntt_matches_handwritten(dtype, n, k, inverse):
     assert sum(loop.axis_type is AxisType.LOOP for loop in loops) == (5 if inverse else 4)
     assert all(node.op is not Op.BUFFER for node in call.body.toposort())
 
-    rt = tables.ring(ring)
-    dst = Node.new_buffer("c", ring.storage_size, dtype)
-    factors = (rt.ntt_psis_inv, rt.n_inv) if inverse else (rt.ntt_psis,)
-    args = (x.node.base, dst, rt.primes, rt.mont_p_inv, *factors)
-    source, suffix = _source(ring, "ntt.c")
-    reference = program(source, f"{'intt' if inverse else 'ntt'}_{suffix}", args, outs=(1,))
-    run_linear(link_linear(compile_linear(Node.linear(reference))))
-    assert result.realize().tobytes() == bytes(dst.buffer.as_buffer())
-    assert x.tobytes() == raw
+    y = Poly.frombytes(data, ring=ring, domain=domain, device="python").realize()
+    reference = y.intt() if inverse else y.ntt()
+    assert result.realize().tobytes() == reference.tobytes()
+    assert x.tobytes() == y.tobytes() == raw
 
 
 @pytest.mark.parametrize("inverse", [False, True])
