@@ -62,9 +62,9 @@ def _lower_ntt(kernel: Node, out: Node, node: Node) -> Node:
     b = a + t
     row = dst.after(init)
     butterfly = inverse_butterfly if inverse else forward_butterfly
-    x, y = butterfly(row.index(base + a).load(), row.index(base + b).load(), w, p, pinv)
-    first = row.index(base + a).store(x)
-    done = dst.after(first).index(base + b).store(y).end(k).end(i).end(stage)
+    lo, hi = row.index(base + a), row.index(base + b)
+    x, y = butterfly(lo.load(), hi.load(), w, p, pinv)
+    done = Node.sink(lo.store(x), hi.store(y)).end(k).end(i).end(stage)
 
     if inverse:
         j = Node.range(n, 5)

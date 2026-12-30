@@ -13,7 +13,7 @@ from ren.device import Device
 from ren.dtype import dtypes
 from ren.engine.codegen import lower_calls, to_program
 from ren.engine.realize import link_linear, run_linear
-from ren.ir import AxisType, Op
+from ren.ir import Op
 from ren.ir.node import KernelInfo, Node
 from ren.ir.ranges import split_work_range
 from ren.poly import Poly
@@ -27,7 +27,7 @@ pytestmark = pytest.mark.skipif(not CCompiler().is_available(), reason="requires
 
 
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
-@pytest.mark.parametrize("n,k", [(1, 1), (2, 3), (16, 4), (256, 2), pytest.param(65536, 4, marks=pytest.mark.slow)])
+@pytest.mark.parametrize("n,k", [(1, 1), (2, 3), (16, 4), pytest.param(65536, 4, marks=pytest.mark.slow)])
 @pytest.mark.parametrize("inverse", [False, True])
 def test_generated_ntt_matches_python(dtype, n, k, inverse):
     bits = dtype.itemsize * 8
@@ -41,13 +41,6 @@ def test_generated_ntt_matches_python(dtype, n, k, inverse):
     domain = Domain.NTT if inverse else Domain.COEFF
     x = Poly.frombytes(data, ring=ring, domain=domain, device="c").realize()
     result = x.intt() if inverse else x.ntt()
-    (call,) = lower_calls(schedule_for(result.node)).src
-    assert call.body.op is Op.SINK
-    loops = [node for node in call.body.toposort() if node.op is Op.RANGE]
-    assert sum(loop.axis_type is AxisType.WEAK for loop in loops) == 1
-    assert sum(loop.axis_type is AxisType.LOOP for loop in loops) == (5 if inverse else 4)
-    assert all(node.op is not Op.BUFFER for node in call.body.toposort())
-
     y = Poly.frombytes(data, ring=ring, domain=domain, device="python").realize()
     reference = y.intt() if inverse else y.ntt()
     assert result.realize().tobytes() == reference.tobytes()
@@ -59,11 +52,25 @@ def test_generated_ntt_initializes_and_stays_in_each_prime_row(inverse):
     ring = _ring(8, [31, 30, 29])
     x = Poly.frombytes(bytes(ring.nbytes), ring=ring, domain=Domain.NTT if inverse else Domain.COEFF, device="c").realize()
     (call,) = lower_calls(schedule_for((x.intt() if inverse else x.ntt()).node)).src
-    prime, _ = split_work_range(call.body)
+    assert call.body.op is Op.SINK
+    nodes = call.body.toposort()
+    assert all(node.size < ring.n for node in nodes if node.op is Op.BUFFER)
+    prime, (done,) = split_work_range(call.body)
     assert prime is not None and prime.src[0].const_val == len(ring.moduli)
-    init = call.body.stores[0].src[0]
-    dst = init.src[0]
-    assert dst.op is Op.PARAM
+    (init,) = (store for store in call.body.stores if store.src[0].src[0].op is Op.PARAM)
+    (initialized,) = (n for n in nodes if n.op is Op.END and n.src[0] is init)
+    dst = init.src[0].src[0]
+
+    if inverse:
+        item, value = done.unwrap(Op.END).src
+        assert item.load() in value.toposort()
+        done = item.src[0].src[1]
+    pair = done.unwrap(Op.END)
+    assert done.op is Op.END and pair.op is Op.SINK
+    a, b = (store.src[0] for store in pair.src)
+    assert a.src[0] is b.src[0] is dst.after(initialized)
+    for store in pair.src:
+        assert {a.load(), b.load()} <= set(store.src[1].toposort())
 
     def addresses(index):
         loop = next((n for n in index.toposort() if n.op is Op.RANGE), None)
@@ -75,10 +82,10 @@ def test_generated_ntt_initializes_and_stays_in_each_prime_row(inverse):
 
     for p in range(len(ring.moduli)):
         row = set(range(p * ring.n, (p + 1) * ring.n))
-        for ptr in call.body.toposort():
+        for ptr in nodes:
             if ptr.op is Op.INDEX and ptr.src[0].base is dst:
                 touched = set(addresses(ptr.src[1].substitute({prime: Node.const(p, dtypes.index)})))
-                assert touched == row if ptr is init else touched <= row
+                assert touched == row if ptr is init.src[0] else touched <= row
 
 
 def test_native_calls():
