@@ -26,18 +26,21 @@ def test_wasm(tmp_path):
     files = export({"sample": (sample, (a,)), "combine": (combine, (x, y))}, name="ops", target="wasm")
     for filename, content in files.items():
         (tmp_path / filename).write_text(content)
-    cc = "emcc ops.c -O3 --no-entry -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sINITIAL_HEAP=0 -fvisibility=default -Wl,--export-dynamic -o ops.wasm"
-    subprocess.run(cc.split(), cwd=tmp_path, check=True)
+    subprocess.run(["emcc", "@ops.rsp"], cwd=tmp_path, check=True)
     (tmp_path / "test.mjs").write_text("""
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
+import {readFileSync, renameSync} from "node:fs";
 import {load} from "./ops.mjs";
 
-const ops = await load(readFileSync("ops.wasm"));
 const seeds = readFileSync(0);
+const local = await load();
+const [x] = local.sample(seeds.subarray(0, 32));
+
+// The second load must use the supplied bytes even when ops.wasm is gone.
+renameSync("ops.wasm", "other.wasm");
+const ops = await load(readFileSync("other.wasm"));
 assert.throws(() => ops.sample(), TypeError);
 assert.throws(() => ops.sample(seeds), TypeError);
-const [x] = ops.sample(seeds.subarray(0, 32));
 const [y] = ops.sample(seeds.subarray(32));
 const outputs = ops.combine(x, y);
 assert.throws(() => ops.combine(x, y.subarray(1)), TypeError);

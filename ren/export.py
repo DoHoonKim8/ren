@@ -64,17 +64,17 @@ def export(fn: Callable | Mapping[str, tuple[Callable, tuple]], /, *args, target
     as the second argument. The header gives the buffer sizes in bytes.
     Use separate buffers aligned for their element types.
 
-    With `target="wasm"`, Ren also generates JavaScript bindings. To compile
-    `ops.c` to WebAssembly with Emscripten, run
+    With `target="wasm"`, Ren also generates JavaScript bindings and a file
+    of Emscripten arguments. Run `emcc @ops.rsp` in the output directory
+    to build `ops.mjs` and `ops.wasm`.
 
-        emcc ops.c -O3 --no-entry -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sINITIAL_HEAP=0 -fvisibility=default -Wl,--export-dynamic -o ops.wasm
-
-    Import `load` from `ops.mjs` and pass it the bytes of `ops.wasm`.
-    `const ops = await load(bytes)` gives you `ops.square` and `ops.add`.
+    Import `load` from `ops.mjs`. `const ops = await load()` loads the
+    adjacent `ops.wasm` and gives you `ops.square` and `ops.add`.
+    If you already have the Wasm bytes, pass them to `load(bytes)`.
     A single function uses its export name. Pass one `Uint8Array` per input.
     Each call returns an array of `Uint8Array` copies, one per distinct
-    output in return order. Each instance keeps enough memory for its
-    largest call and reuses the workspace without clearing it between calls.
+    output in return order. After copying the outputs, the module frees the
+    workspace for reuse without clearing its contents.
 
     For CUDA, create one handle for the module and pass it to each function
     along with an array of host inputs. Single functions use ren_<name>_run.

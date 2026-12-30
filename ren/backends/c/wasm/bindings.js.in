@@ -1,0 +1,25 @@
+function bindings(m) {
+  function bind(fn, inputs, outputs, scratchSize) {
+    const sizes = [4 * (inputs.length + outputs.length), scratchSize, ...inputs, ...outputs];
+    return (...args) => {
+      if (args.length !== inputs.length) throw new TypeError("wrong number of input buffers");
+      inputs.forEach((n, i) => {
+        if (!(args[i] instanceof Uint8Array) || args[i].length !== n) throw new TypeError("expected " + n + " bytes for argument " + i);
+      });
+
+      return withBuffers(m, sizes, (slots, scratch, ...ptrs) => {
+        new Uint32Array(m.HEAPU8.buffer, slots, ptrs.length).set(ptrs);
+        args.forEach((arg, i) => m.HEAPU8.set(arg, ptrs[i]));
+        fn(slots, scratch);
+        return outputs.map((n, i) => {
+          const ptr = ptrs[inputs.length + i];
+          return m.HEAPU8.slice(ptr, ptr + n);
+        });
+      });
+    };
+  }
+
+  return {
+$functions
+  };
+}
