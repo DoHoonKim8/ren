@@ -27,8 +27,8 @@ scheduled_call = rules([
 ])
 
 
-# AFTER orders the accesses to a register without changing what it names.
-_register = pat(Op.BUFFER).unwrap(Op.AFTER)
+# AFTER orders accesses without changing the storage they name.
+_buffer = pat({Op.BUFFER, Op.PARAM}).unwrap(Op.AFTER)
 
 
 _storage = rules([
@@ -43,12 +43,12 @@ _storage = rules([
 _scalar = pat(GroupOp.Elementwise | {Op.LOAD, Op.CONST, Op.AFTER, Op.RANGE, Op.SPECIAL})
 scalar = _storage + rules([
     (pat.n(Op.CONST, (), dtype=dtypes.weakint), lambda n: isinstance(n.arg, int)),
-    (pat.n(Op.INDEX, (pat.buf({Op.PARAM, Op.CONST_ARRAY}), pat(dtype=dtypes.index))), lambda n, buf: n.dtype is buf.dtype),
-    (pat(Op.PARAM).index(pat(dtype=dtypes.index)).store(_scalar), lambda: True),
+    (pat.n(Op.INDEX, (pat.buf(Op.CONST_ARRAY), pat(dtype=dtypes.index))), lambda n, buf: n.dtype is buf.dtype),
+    (pat.n(Op.INDEX, (_buffer, pat(dtype=dtypes.index))), lambda n: n.dtype is n.src[0].dtype),
+    (_buffer.index(pat(dtype=dtypes.index)).store(_scalar), lambda: True),
+    (pat.n(Op.AFTER, (pat.dst(Op.PARAM), pat({Op.END, Op.STORE}))), lambda n, dst: n.dtype is dst.dtype),
     # Registers hold one word type; wider values stay temporaries of a single iteration.
     (pat.n(Op.BUFFER, (), dtype=dtypes.uints), lambda n: isinstance(n.arg, ParamArg) and n.arg.addrspace is AddrSpace.REG and n.arg.buffer is None),
-    (pat.n(Op.INDEX, (_register, pat(dtype=dtypes.index))), lambda n: n.dtype is n.src[0].dtype),
-    (_register.index(pat(dtype=dtypes.index)).store(_scalar), lambda: True),
     (
         pat.n(Op.AFTER),
         lambda n: (
@@ -144,27 +144,38 @@ def _evaluate(node: Node, env: dict[Node, int]) -> int:
     return node.dtype.const(value)
 
 
-def _iterations(loops: Sequence[Node], env: dict[Node, int]) -> Iterator[dict[Node, int]]:
+def _iterations(loops: Sequence[Node], env: dict[Node, int], last_only: set[Node]) -> Iterator[dict[Node, int]]:
     """Assign the loop variables in turn, outermost first."""
     if not loops:
         yield env
         return
-    for value in range(_evaluate(loops[0].src[0], env)):
-        env[loops[0]] = value
-        yield from _iterations(loops[1:], env)
+    loop = loops[0]
+    indices = range(_evaluate(loop.src[0], env))
+    for value in indices[-1:] if loop in last_only else indices:
+        env[loop] = value
+        yield from _iterations(loops[1:], env, last_only)
 
 
-def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...]) -> None:
+def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...], mutable: Node | None) -> None:
     """Check loops, registers, and the planes written to shared or looped outputs."""
     ranges, ends = range_scopes(nodes)
     if ranges[nodes[-1]]:
         raise ValueError("kernel uses a RANGE that no END closes")
 
-    def values(expr: Node, user: Node | None = None) -> list[int]:
+    def values(expr: Node, user: Node | None = None, *, bounds_only: bool = False) -> list[int]:
         """Enumerate the serial iterations only. Each work item uses the same offset."""
         active = ranges[expr if user is None else user].difference(axes)
         loops = sorted(active, key=ends.__getitem__, reverse=True)
-        return [_evaluate(expr, env) for env in _iterations(loops, {})]
+        # An index using a loop variable only in nonnegative index adds/multiplies
+        # is largest on its last iteration. Keep enumerating dependent bounds.
+        last_only = set(loops) if bounds_only else set()
+        if last_only:
+            for node in expr.toposort():
+                if node.op is Op.RANGE:
+                    last_only.difference_update(ranges[node.src[0]])
+                elif node.dtype is not dtypes.index or node.op not in {Op.ADD, Op.MUL}:
+                    last_only.difference_update(ranges[node])
+        return [_evaluate(expr, env) for env in _iterations(loops, {}, last_only)]
 
     register_slots = []
     for pos, node in enumerate(nodes):
@@ -180,28 +191,42 @@ def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...]) -> None:
     for loop in ends:
         values(loop.src[0])
 
-    # Two accesses to a register, one of them a STORE, need a dependency path between
-    # them. Every valid order then reads and writes the register in the same sequence.
+    # Lowering owns initialization, bounds and work-item isolation for mutable
+    # outputs. Here we check that AFTER orders accesses from one initial STORE.
+    if mutable is not None and (nodes[-1].arg.device != "c" or len(axes) != 1 or axes[0].axis_type is not AxisType.WEAK):
+        raise ValueError("mutable output requires an outer work range in a C kernel")
+
+    # Two accesses to mutable storage, one of them a STORE, need a dependency path.
     accesses: defaultdict[Node, list[Node]] = defaultdict(list)
     own: dict[Node, int] = {}
     reached: dict[Node, int] = {}  # Accesses a node depends on, as a set of their bits.
-    for node in nodes if register_slots else ():
+    for node in nodes if register_slots or mutable is not None else ():
         seen = 0
         for i, source in enumerate(node.src):
             seen |= reached[source]
             if source.op in {Op.BUFFER, Op.AFTER} and source.base.op is Op.BUFFER and (i or node.op not in {Op.INDEX, Op.AFTER}):
                 raise ValueError("a register can only be indexed or ordered with AFTER")
-        if node.op in {Op.LOAD, Op.STORE} and node.src[0].op is Op.INDEX and (reg := node.src[0].src[0].base).op is Op.BUFFER:
-            if not all(0 <= i < reg.arg.size for i in values(node.src[0].src[1])):
+            if source.op is Op.AFTER and source.base is mutable and (i or node.op is not Op.INDEX):
+                raise ValueError("a mutable output must be indexed after AFTER")
+        if node.op is Op.AFTER and node.base is mutable:
+            prev = node.src[1].unwrap(Op.END)
+            if prev.op is not Op.STORE or store_target(prev) is not mutable:
+                raise ValueError("AFTER must follow a STORE to the same output")
+        if node.op in {Op.LOAD, Op.STORE} and ((buf := node.src[0].src[0].base).op is Op.BUFFER or buf is mutable):
+            ptr, idx = node.src[0].src
+            if buf is mutable:
+                if ptr is mutable and (node.op is not Op.STORE or accesses[buf] or axes[0] not in ranges[node]):
+                    raise ValueError("mutable output requires one direct STORE per work item")
+            elif not all(0 <= i < buf.arg.size for i in values(idx, bounds_only=True)):
                 raise ValueError("register index out of range")
             own[node] = 1 << len(own)
             seen |= own[node]
-            accesses[reg].append(node)
+            accesses[buf].append(node)
         reached[node] = seen
     for group in accesses.values():
         for store in (node for node in group if node.op is Op.STORE):
             if any(other is not store and not (reached[other] & own[store] or reached[store] & own[other]) for other in group):
-                raise ValueError("register accesses around a STORE must be ordered by dependencies")
+                raise ValueError("accesses around a STORE must be ordered by dependencies")
 
     # Each iteration writes a plane. Planes written to one parameter must not overlap.
     # Construct the dense work-item index symbolically, with local x varying fastest.
@@ -211,11 +236,17 @@ def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...]) -> None:
         axis = a if axis is None else axis * size + a
         extent *= size
     explicit = bool(axes and axes[0].axis_type is not AxisType.WEAK)
+    outputs = [s for s in nodes[-1].stores if (buf := store_target(s)).op is Op.PARAM and buf is not mutable]
+    # A single contiguous row per work item is also disjoint by construction.
+    if not explicit and axis is not None and len(outputs) == 1 and len(serial := ranges[outputs[0]] - {axis}) == 1:
+        (loop,) = serial
+        length, store = loop.src[0].const_val, outputs[0]
+        if length and extent * length <= min(store_target(store).arg.size, 1 << 63) and store.src[0].src[1] is axis * length + loop:
+            return
     planes: defaultdict[Node, list[int]] = defaultdict(list)
     checked: set[Node] = set()
-    for store in nodes[-1].stores:
-        if (buf := store_target(store)).op is not Op.PARAM:
-            continue
+    for store in outputs:
+        buf = store_target(store)
         idx = store.src[0].src[1]
         base, offset = idx, Node.const(0, dtypes.index)
         if idx is not axis and idx.op is Op.ADD:
@@ -281,8 +312,11 @@ def validate_kernel(nodes: Sequence[Node], *, lowered: bool = False) -> None:
     if Op.MOD_REDUCE in ops and (not weak or axes[0].src[0].const_val != kernel.arg.ring.storage_size):
         raise ValueError("work range must match the ring's storage size for modular arithmetic")
     outputs = set(get_output_slots(kernel))
-    if Op.BUFFER in ops or inner_axes or (axes and not weak) or len(outputs) != len(kernel.stores):
-        _validate_structure(nodes, axes)
+    ordered = {n.base for n in nodes if n.op is Op.AFTER and n.base.op is Op.PARAM}
+    if ordered and (len(ordered) != 1 or outputs != {p.arg.slot for p in ordered}):
+        raise ValueError("AFTER requires a single mutable output")
+    if ordered or Op.BUFFER in ops or inner_axes or (axes and not weak) or len(outputs) != len(kernel.stores):
+        _validate_structure(nodes, axes, next(iter(ordered), None))
     elif set(kernel.stores) != set(effects):
         raise ValueError("kernel must contain only top-level STOREs")
     definitions = {s for n in nodes if n.op is Op.AFTER for s in n.src[1:]}

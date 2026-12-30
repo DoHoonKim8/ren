@@ -1,7 +1,10 @@
 from ren.backends.lowering import program, specialized, u64
-from ren.dtype import dtype_word_bits
+from ren.dtype import dtype_word_bits, dtypes
 from ren.engine.pattern import rules
-from ren.ir import Node, Op
+from ren.engine.rules.modular import mont_mul
+from ren.engine.rules.ntt import forward_butterfly, inverse_butterfly
+from ren.ir import AxisType, Node, Op
+from ren.ir.node import KernelInfo
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.random import validate_chacha_blocks
 from ren.ring import RingSpec
@@ -13,7 +16,6 @@ from .kernels import load_kernel
 def _source(ring: RingSpec, filename: str, **sizes: int) -> tuple[str, str]:
     """Specialize a kernel file once per coefficient type and shape.
 
-    NTT and INTT share one source so the compiler builds one library.
     The exporter deduplicates by source, so equal names must produce identical code.
     """
     tag = f"u{dtype_word_bits(ring.dtype)}"
@@ -36,12 +38,40 @@ def _source(ring: RingSpec, filename: str, **sizes: int) -> tuple[str, str]:
 
 
 def _lower_ntt(kernel: Node, out: Node, node: Node) -> Node:
-    ring = kernel.arg.ring
+    """One prime per work item, iterating groups of radix-2 butterflies in place."""
+    ring, device = kernel.arg.ring, kernel.arg.device
+    n, inverse = ring.n, node.op is Op.INTT
     rt = tables.ring(ring)
-    source, suffix = _source(ring, "ntt.c")
-    factors = (rt.ntt_psis,) if node.op is Op.NTT else (rt.ntt_psis_inv, rt.n_inv)
-    args = (node.src[0], out, rt.primes, rt.mont_p_inv, *factors)
-    return Node.linear(program(source, f"{node.op.name.lower()}_{suffix}", args, outs=(1,)))
+    factors = (rt.ntt_psis_inv, rt.n_inv) if inverse else (rt.ntt_psis,)
+    inputs = (node.src[0], out, rt.primes, rt.mont_p_inv, *factors)
+    src, dst, primes, pinvs, roots, *scales = (Node.param(slot, arg) for slot, arg in enumerate(inputs))
+
+    prime = Node.range(len(ring.moduli), 0, AxisType.WEAK)
+    base = prime * n
+    p, pinv = primes.index(prime).load(), pinvs.index(prime).load()
+    j = Node.range(n, 1)
+    init = dst.index(base + j).store(src.index(base + j).load() % p).end(j)
+
+    stage = Node.range(n.bit_length() - 1, 2)
+    m, t = Node.const(1, dtypes.index) << stage, Node.const(n // 2, dtypes.index) >> stage
+    if inverse:
+        m, t = t, m
+    i, k = Node.range(m, 3), Node.range(t, 4)
+    w = roots.index(base + m + i).load()
+    a = 2 * t * i + k
+    b = a + t
+    row = dst.after(init)
+    butterfly = inverse_butterfly if inverse else forward_butterfly
+    x, y = butterfly(row.index(base + a).load(), row.index(base + b).load(), w, p, pinv)
+    first = row.index(base + a).store(x)
+    done = dst.after(first).index(base + b).store(y).end(k).end(i).end(stage)
+
+    if inverse:
+        j = Node.range(n, 5)
+        item = dst.after(done).index(base + j)
+        done = item.store(mont_mul(item.load(), scales[0].index(prime).load(), p, pinv)).end(j)
+    info = KernelInfo(device, name=kernel.arg.name)
+    return Node.linear(kernel.replace(src=(done.end(prime),), arg=info).call(*inputs))
 
 
 def _lower_random(kernel: Node, out: Node, node: Node) -> Node:

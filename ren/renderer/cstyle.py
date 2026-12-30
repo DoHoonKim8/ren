@@ -150,13 +150,13 @@ class CStyleRenderer:
                 continue
             if n.dtype is dtypes.void:
                 lines.append(f"{indent}{expr};")
-            # Evaluate calls and register reads once, before later effects can change the result.
+            # Snapshot mutable loads before a later STORE can change the result.
             elif (
                 n.op is Op.CALL
                 or n in materialize
                 or child_count[n] > 1
                 or (n in hoisted and n.const_val is None)
-                or (n.op is Op.LOAD and n.src[0].src[0].base.op is Op.BUFFER)
+                or (n.op is Op.LOAD and n.src[0].src[0].base in writable)
             ):
                 var = f"t{len(lines)}"
                 lines.append(f"{indent}{dtype} {var} = {expr};")

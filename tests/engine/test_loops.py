@@ -7,7 +7,7 @@ from ren.buffer import Buffer
 from ren.device import Device
 from ren.dtype import dtypes
 from ren.engine import compile_linear, link_linear, run_linear
-from ren.engine.codegen import linearize, lower_kernel, to_program
+from ren.engine.codegen import linearize, lower_kernel, render_kernel, to_program
 from ren.engine.schedule import export, schedule
 from ren.ir import AxisType, Node, Op
 from ren.ir.call import get_output_slots
@@ -188,7 +188,73 @@ def test_cuda_reads_a_loop_invariant_value_before_the_loop():
     assert source.index("__ldg(&buf1[idx])") < source.index("for (")
 
 
+def test_write_only_contiguous_row_per_work_item():
+    dst = _param(0, 16, dtypes.uint64, "c")
+    p, j = Node.range(2, 0, AxisType.WEAK), Node.range(8, 1)
+    kernel = _sink("c", dst.index(p * 8 + j).store(j.cast(dtypes.uint64)).end(j).end(p))
+    assert render_kernel(kernel, Device.renderer_for("c")).arg.outs == (0,)
+
+
+@pytest.mark.parametrize("layout", ["partial", "interleaved", "direct"])
+def test_mutable_output_order_is_independent_of_layout(layout):
+    out = _param(0, 9 if layout == "direct" else 8, dtypes.uint32, "c")
+    p, one = Node.range(2, 0, AxisType.WEAK), Node.const(1, dtypes.uint32)
+    if layout == "direct":
+        init, index = out.index(p).store(one), p
+    elif layout == "partial":
+        j = Node.range(3, 1)
+        init, index = out.index(p * 4 + j).store(one).end(j), p * 4 + 2
+    else:
+        j = Node.range(4, 1)
+        init, index = out.index(p + 2 * j).store(one).end(j), p + 6
+    item = out.after(init).index(index)
+    kernel = _sink("c", item.store(item.load() + 1).end(p))
+    assert render_kernel(kernel, Device.renderer_for("c")).arg.outs == (0,)
+
+
+def test_mutable_output_load_is_snapshotted_before_update():
+    out = _param(0, 8, dtypes.uint32, "c")
+    i, j = Node.range(2, 0, AxisType.WEAK), Node.range(4, 1)
+    init = out.index(i * 4 + j).store(j.cast(dtypes.uint32)).end(j)
+    item = out.after(init).index(i * 4 + 1)
+    kernel = _sink("c", item.store(item.load() + 1).end(i))
+    source = render_kernel(kernel, Device.renderer_for("c")).src[1].arg
+    assert " = buf0[" in source
+
+
+def _invalid_mutable_outputs():
+    dtype = dtypes.uint32
+    out = _param(0, 8, dtype, "c")
+    i, j = Node.range(2, 0, AxisType.WEAK), Node.range(4, 1)
+    base, value = i * 4, Node.const(1, dtype)
+    init = out.index(base + j).store(value).end(j)
+    row = out.after(init)
+    item = row.index(base + 1)
+
+    def sink(*effects):
+        return _sink("c", Node.sink(*effects).end(i))
+
+    for device in ("python", "cuda:0"):
+        kernel = _sink(device, item.store(item.load()).end(i))
+        yield f"mutable_{device}", kernel, "in a C kernel"
+
+    outside = out.index(Node.const(0, dtypes.index)).store(value)
+    yield "outside_work_item", sink(out.after(outside).index(i).store(value)), "direct STORE"
+    yield "no_work_range", _sink("c", out.after(outside).index(Node.const(0, dtypes.index)).store(value)), "outer work range"
+    yield "bare_store", sink(out.index(base + 1).store(item.load())), "direct STORE"
+    yield "bare_load", sink(item.store(out.index(base + 1).load())), "direct STORE"
+    yield "unmarked", sink(out.index(i).store(out.index(i).load())), "cannot read its output"
+    yield "unordered", sink(item.store(value), row.index(base + 2).store(item.load())), "ordered by dependencies"
+    yield "wrapper", sink(item.store(row + value)), "must be indexed"
+
+    reg = Node.register(0, 1, dtype, "c")
+    unrelated = reg.index(Node.const(0, dtypes.index)).store(value)
+    yield "unrelated", sink(init, out.after(unrelated).index(base + 1).store(value)), "same output"
+
+
 def _invalid_kernels():
+    yield from _invalid_mutable_outputs()
+
     extent = 128
     out, src = _param(0, 3 * extent, dtypes.uint32, "python"), _param(1, extent, dtypes.uint32, "python")
     idx, first = Node.range(extent, 0, AxisType.WEAK), Node.const(0, dtypes.index)
@@ -217,6 +283,24 @@ def _invalid_kernels():
 
     by_item = reg.index(idx).store(value)
     yield "register_index_per_work_item", sink(out.index(idx).store(reg.after(by_item).index(idx).load())), "differs between work items"
+
+    overlap = out.index(idx * 2 + r).store(value).end(r)
+    yield "overlapping_rows", sink(overlap), "disjoint in-bounds stores"
+    wide_row = Node.range(4, 1)
+    past_output = out.index(idx * 4 + wide_row).store(value).end(wide_row)
+    yield "rows_past_the_buffer", sink(past_output), "disjoint in-bounds stores"
+
+    length = 16
+    j = Node.range(length, 1)
+    row = Node.register(0, length, dtypes.uint32, "python")
+    middle = row.index(j * (length - 1 - j)).store(value).end(j)
+    yield "nonmonotone_index", sink(out.index(idx).store(row.after(middle).index(first).load())), "register index out of range"
+
+    stage = Node.range(4, 1)
+    m, t = Node.const(1, dtypes.index) << stage, Node.const(length // 2, dtypes.index) >> stage
+    group, lane = Node.range(m, 2), Node.range(t, 3)
+    too_far = row.index(2 * t * group + lane + t + 1).store(value).end(lane).end(group).end(stage)
+    yield "dependent_bounds", sink(out.index(idx).store(row.after(too_far).index(first).load())), "register index out of range"
 
     past_end = reg.after(r).index(r).store(value).end(r)
     yield "register_index_out_of_range", sink(out.index(idx).store(reg.after(past_end).index(first).load())), "register index out of range"
