@@ -82,6 +82,11 @@ class CStyleRenderer:
     def render_dtype(cls, dtype: DType) -> str:
         return cls.type_map.get(dtype, dtype.name)
 
+    def render_buffer(self, n: Node) -> tuple[str, str]:
+        """Return the buffer name and its declaration."""
+        name = f"reg{n.arg.slot}"
+        return name, f"{self.render_dtype(n.dtype)} {name}[{n.arg.size}];"
+
     def render_body(self, nodes: Sequence[Node]) -> tuple[list[str], list[str], list[str]]:
         """Return the table declarations, the parameter list, and the kernel statements."""
         writable = {store_target(n) for n in nodes if n.op is Op.STORE}
@@ -118,8 +123,8 @@ class CStyleRenderer:
             if n.op in {Op.CONST, Op.SINK}:
                 continue
             if n.op is Op.BUFFER:
-                expr_for[n] = f"reg{n.arg.slot}"
-                lines.append(f"{indent}{dtype} reg{n.arg.slot}[{n.arg.size}];")
+                expr_for[n], declaration = self.render_buffer(n)
+                lines.append(indent + declaration)
                 continue
             if n.op is Op.RANGE:
                 var = expr_for[n] = f"i{n.axis_id}"

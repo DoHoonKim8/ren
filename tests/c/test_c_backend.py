@@ -15,7 +15,7 @@ from ren.engine.codegen import lower_calls, to_program
 from ren.engine.realize import link_linear, run_linear
 from ren.ir import Op
 from ren.ir.node import KernelInfo, Node
-from ren.ir.ranges import split_work_range
+from ren.ir.ranges import split_work_ranges
 from ren.poly import Poly
 from ren.polydist import DiscreteGaussian, SparseTernary, Ternary, UniformBounded, UniformModQ
 from ren.random import ChaChaRng
@@ -55,8 +55,8 @@ def test_generated_ntt_initializes_and_stays_in_each_prime_row(inverse):
     assert call.body.op is Op.SINK
     nodes = call.body.toposort()
     assert all(node.size < ring.n for node in nodes if node.op is Op.BUFFER)
-    prime, (done,) = split_work_range(call.body)
-    assert prime is not None and prime.src[0].const_val == len(ring.moduli)
+    (prime,), (done,) = split_work_ranges(call.body)
+    assert prime.src[0].const_val == len(ring.moduli)
     (init,) = (store for store in call.body.stores if store.src[0].src[0].op is Op.PARAM)
     (initialized,) = (n for n in nodes if n.op is Op.END and n.src[0] is init)
     dst = init.src[0].src[0]

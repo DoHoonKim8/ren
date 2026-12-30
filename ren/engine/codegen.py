@@ -6,11 +6,12 @@ from ren.device import Device
 from ren.dtype import dtypes
 from ren.engine import rules
 from ren.engine.pattern import rewrite
-from ren.ir import Node, Op, spec
+from ren.ir import AxisType, Node, Op, spec
 from ren.ir.call import get_output_slots, kernel_params
-from ren.ir.node import ProgramInfo
-from ren.ir.ranges import iteration_size, range_scopes, split_work_range
+from ren.ir.node import AddrSpace, ProgramInfo
+from ren.ir.ranges import iteration_size, range_scopes, split_work_ranges
 from ren.prof import trace
+from ren.utils import unwrap
 
 
 def lower_calls(linear: Node) -> Node:
@@ -63,10 +64,33 @@ def render_kernel(body: Node, renderer: Renderer) -> Node:
     """Render a kernel or a PROGRAM whose SINK is already lowered."""
     if body.op is Op.PROGRAM and body.arg is not None:
         return body
-    sink = body.src[0] if body.op is Op.PROGRAM else lower_kernel(body, renderer)
+    if body.op is Op.PROGRAM:
+        sink = body.src[0]
+        # A bare PROGRAM bypasses lower_kernel. Validate its workgroup axes before linearization.
+        lowered = tuple(sink.toposort())
+        if any(
+            n.op in {Op.SPECIAL, Op.BARRIER}
+            or (n.op is Op.RANGE and n.axis_type in (AxisType.GLOBAL, AxisType.LOCAL))
+            or (n.op is Op.BUFFER and n.arg.addrspace is AddrSpace.LOCAL)
+            for n in lowered
+        ):
+            spec.validate_kernel(lowered, lowered=True)
+    else:
+        sink = lower_kernel(body, renderer)
     nodes = linearize(sink)
     params = kernel_params(nodes)
-    info = ProgramInfo(params, get_output_slots(body.unwrap(Op.PROGRAM)), threads=iteration_size(nodes))
+    outs = get_output_slots(body.unwrap(Op.PROGRAM))
+    if threads := iteration_size(nodes):
+        info = ProgramInfo(params, outs, threads=threads)
+    else:
+        if not renderer.supports_special:
+            raise ValueError("renderer does not support explicit workgroup axes")
+        grid, block = [1, 1, 1], [1, 1, 1]
+        for node in nodes:
+            if node.op is Op.SPECIAL:
+                sizes = grid if node.axis_type is AxisType.GLOBAL else block
+                sizes[node.axis_id] = unwrap(node.src[0].const_val)
+        info = ProgramInfo(params, outs, global_size=tuple(grid), local_size=tuple(block))
     ordered = (*params, *(n for n in nodes if n.op is not Op.PARAM))
     source = renderer.render(ordered)
     return Node(Op.PROGRAM, src=(sink,) if source is None else (sink, Node(Op.SOURCE, arg=source)), arg=info)
@@ -100,12 +124,19 @@ def lower_kernel(kernel: Node, renderer: Renderer) -> Node:
     if not {n.dtype for n in nodes} <= supported | {dtypes.weakint, dtypes.void}:
         raise ValueError("Unsupported kernel dtype")
 
-    if not renderer.supports_gidx:
+    axes, effects = split_work_ranges(kernel)
+    if not axes:
         return kernel
-    idx, effects = split_work_range(kernel)
-    if idx is None:
-        return kernel
-    return kernel.replace(src=effects).substitute({idx: idx.replace(op=Op.GIDX, arg=None)})
+    if axes[0].axis_type is AxisType.WEAK:
+        if not renderer.supports_gidx:
+            return kernel
+        (idx,) = axes
+        indices = {idx: idx.replace(op=Op.GIDX, arg=None)}
+    else:
+        if not renderer.supports_special:
+            raise ValueError("renderer does not support explicit workgroup axes")
+        indices = {axis: axis.replace(op=Op.SPECIAL) for axis in axes}
+    return kernel.replace(src=effects).substitute(indices)
 
 
 def linearize(sink: Node) -> tuple[Node, ...]:

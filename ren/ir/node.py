@@ -101,6 +101,7 @@ class AddrSpace(IntEnum):
 
     GLOBAL = auto()  # Device memory shared by every work item
     REG = auto()  # Private to one work item of a kernel
+    LOCAL = auto()  # Shared by all work items in one workgroup
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -228,6 +229,16 @@ class Node(ScalarMixin, metaclass=CacheMeta):
         return Node(Op.BUFFER, dtype, arg=ParamArg(slot, size, device, addrspace=AddrSpace.REG))
 
     @staticmethod
+    def shared(slot: int, size: int, dtype: DType, device: str) -> Node:
+        """A workgroup's fixed-size array of `size` elements."""
+        return Node(Op.BUFFER, dtype, arg=ParamArg(slot, size, device, addrspace=AddrSpace.LOCAL))
+
+    @staticmethod
+    def barrier(*deps: Node) -> Node:
+        """Synchronize the workgroup after its shared stores."""
+        return Node(Op.BARRIER, src=deps)
+
+    @staticmethod
     def range(bound: Node | int, axis: int, axis_type: AxisType = AxisType.LOOP) -> Node:
         """Count from 0 below bound. The axis ID distinguishes loops with the same bound."""
         if not isinstance(bound, Node):
@@ -236,12 +247,12 @@ class Node(ScalarMixin, metaclass=CacheMeta):
 
     @property
     def axis_type(self) -> AxisType:
-        assert self.op is Op.RANGE
+        assert self.op in {Op.RANGE, Op.SPECIAL}
         return self.arg[0]
 
     @property
     def axis_id(self) -> int:
-        assert self.op is Op.RANGE
+        assert self.op in {Op.RANGE, Op.SPECIAL}
         return self.arg[1]
 
     def end(self, loop: Node) -> Node:
