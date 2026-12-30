@@ -11,6 +11,16 @@ import tempfile
 
 from ren.context import CACHE_DIR, CCACHE, getenv
 
+_CC_ARGS = (*shlex.split(getenv("CC", "cc")), "-shared", "-fPIC", "-O2", "-DREN_KERNEL=", "-x", "c", "-")
+
+
+def library_path(src: str) -> Path | None:
+    if not CCACHE:
+        return None
+    key = "\0".join([sys.platform, platform.machine(), *_CC_ARGS, src])
+    digest = hashlib.sha256(key.encode()).hexdigest()[:16]
+    return Path(CACHE_DIR.value).absolute() / f"c_{digest}.so"
+
 
 class CCompiler:
     """
@@ -19,20 +29,12 @@ class CCompiler:
     Compiled libraries are cached to disk by default. Disable with CCACHE=0.
     """
 
-    def __init__(self) -> None:
-        self.args = [*shlex.split(getenv("CC", "cc")), "-shared", "-fPIC", "-O2", "-DREN_KERNEL=", "-x", "c", "-"]
-
     def is_available(self) -> bool:
-        return shutil.which(self.args[0]) is not None
-
-    def _cache_path(self, src: str) -> Path:
-        key = "\0".join([sys.platform, platform.machine(), *self.args, src])
-        digest = hashlib.sha256(key.encode()).hexdigest()[:16]
-        return Path(CACHE_DIR.value).absolute() / f"c_{digest}.so"
+        return shutil.which(_CC_ARGS[0]) is not None
 
     def _compile(self, src: str, directory: str) -> Path:
         out = Path(directory) / "kernel.so"
-        result = subprocess.run([*self.args, "-o", str(out)], input=src.encode(), capture_output=True)
+        result = subprocess.run([*_CC_ARGS, "-o", str(out)], input=src.encode(), capture_output=True)
         if result.returncode != 0:
             raise RuntimeError(f"C compilation failed:\n{result.stderr.decode()}")
         return out
@@ -43,11 +45,10 @@ class CCompiler:
 
     @cache
     def _compile_library(self, src: str) -> bytes:
-        if not CCACHE:
+        if (path := library_path(src)) is None:
             with tempfile.TemporaryDirectory() as tmp:
                 return self._compile(src, tmp).read_bytes()
 
-        path = self._cache_path(src)
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=path.parent) as tmp:

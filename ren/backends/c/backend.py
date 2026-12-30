@@ -11,6 +11,8 @@ from ren.backends.native import kernel_argtypes
 from ren.dtype import dtypes
 from ren.ir.node import Node
 
+from .compiler import library_path
+
 
 @dataclass(frozen=True, slots=True)
 class CProgram:
@@ -42,15 +44,17 @@ class CBackend(Backend):
 
     @cache
     def runtime(self, body: Node) -> CProgram:
-        sink, _, binary = body.src
-        func = getattr(self._library(binary.arg), sink.arg.name)
+        sink, source, binary = body.src
+        func = getattr(self._library(source.arg, binary.arg), sink.arg.name)
         func.argtypes = kernel_argtypes(body.arg.params)
         func.restype = ctypes.c_int if sink.dtype is dtypes.int32 else None
         return CProgram(func)
 
     @staticmethod
     @cache
-    def _library(binary: bytes) -> ctypes.CDLL:
+    def _library(src: str, binary: bytes) -> ctypes.CDLL:
+        if (path := library_path(src)) is not None and path.is_file():
+            return ctypes.CDLL(str(path))
         with tempfile.NamedTemporaryFile(suffix=".so") as f:
             f.write(binary)
             f.flush()
