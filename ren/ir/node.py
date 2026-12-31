@@ -236,12 +236,12 @@ class Node(ScalarMixin, metaclass=CacheMeta):
 
     @property
     def axis_type(self) -> AxisType:
-        assert self.op is Op.RANGE
+        assert self.op in {Op.RANGE, Op.SPECIAL}
         return self.arg[0]
 
     @property
     def axis_id(self) -> int:
-        assert self.op is Op.RANGE
+        assert self.op in {Op.RANGE, Op.SPECIAL}
         return self.arg[1]
 
     def end(self, loop: Node) -> Node:

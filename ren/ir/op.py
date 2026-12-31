@@ -4,6 +4,8 @@ from enum import IntEnum, Enum, auto
 class AxisType(IntEnum):
     WEAK = auto()  # Independent iterations may run in parallel.
     LOOP = auto()  # Iterations run in order.
+    GLOBAL = auto()  # Workgroup coordinate in the grid.
+    LOCAL = auto()  # Work item coordinate in the workgroup.
 
 
 class Op(IntEnum):
@@ -46,6 +48,7 @@ class Op(IntEnum):
     PARAM = auto()  # Positional storage or by-value scalar parameter in a call body
     CONST_ARRAY = auto()  # Immutable typed values addressed by INDEX/LOAD
     GIDX = auto()  # Global work item index, src=(size,)
+    SPECIAL = auto()  # Hardware coordinate, src=(extent,), arg=(GLOBAL or LOCAL, dimension)
     INDEX = auto()  # Pointer arithmetic: INDEX(slot, idx_expr) computes address
     GETADDR = auto()  # Address of storage or an indexed element
     LOAD = auto()  # Dereference: LOAD(INDEX(...)) reads from buffer
@@ -93,7 +96,7 @@ class GroupOp:
     Elementwise = ALU | {Op.CAST}
 
     Conversion = frozenset({Op.NTT, Op.INTT, Op.TO_RNS, Op.FROM_RNS, Op.TO_RING, Op.RESCALE})
-    Memory = frozenset({Op.PARAM, Op.GIDX, Op.INDEX, Op.LOAD, Op.STORE})
+    Memory = frozenset({Op.PARAM, Op.GIDX, Op.SPECIAL, Op.INDEX, Op.LOAD, Op.STORE})
     Defines = frozenset({Op.TABLE, Op.BUFFER, Op.ALLOC, Op.PARAM, Op.EXTERN})
     Metadata = frozenset({Op.AS_RING, Op.AFTER})
 

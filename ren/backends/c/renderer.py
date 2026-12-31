@@ -33,6 +33,7 @@ class CRenderer(CStyleRenderer):
     compiler = CCompiler()
     call_lowering = lowering.call_lowering
     supports_gidx = False
+    supports_special = False
     supported_dtypes = CStyleRenderer.supported_dtypes | {dtypes.uint128}
     _rules = (
         rules([
