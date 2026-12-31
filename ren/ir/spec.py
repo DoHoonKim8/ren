@@ -64,6 +64,7 @@ scalar = _storage + rules([
             and len(n.arg) == 2
             and isinstance(n.axis_type, AxisType)
             and isinstance(n.axis_id, int)
+            and (n.op is Op.RANGE or n.arg == (AxisType.WEAK, 0) or n.axis_type in (AxisType.GLOBAL, AxisType.LOCAL))
             and (n.axis_type is AxisType.LOOP or (size.const_val or 0) > 0)
         ),
     ),
@@ -264,8 +265,6 @@ def validate_kernel(nodes: Sequence[Node], *, lowered: bool = False) -> None:
 
     if lowered:
         axes, effects = tuple(n for n in nodes if n.op is Op.SPECIAL), kernel.src
-        if any(axis.axis_type not in (AxisType.GLOBAL, AxisType.LOCAL) for axis in axes):
-            raise ValueError("SPECIAL requires a GLOBAL or LOCAL axis")
     else:
         if Op.SPECIAL in ops:
             raise ValueError("SPECIAL is only valid in a lowered kernel")

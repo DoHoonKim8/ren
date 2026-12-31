@@ -66,10 +66,12 @@ def render_kernel(body: Node, renderer: Renderer) -> Node:
         return body
     if body.op is Op.PROGRAM:
         sink = body.src[0]
-        # A bare PROGRAM bypasses lower_kernel. Validate its workgroup axes before linearization.
+        # A bare PROGRAM bypasses lower_kernel. Validate its axes before linearization.
         lowered = tuple(sink.toposort())
         if any(n.op is Op.SPECIAL or (n.op is Op.RANGE and n.axis_type in (AxisType.GLOBAL, AxisType.LOCAL)) for n in lowered):
             spec.validate_kernel(lowered, lowered=True)
+            if any(n.op is Op.SPECIAL and n.axis_type not in renderer.supported_special_axes for n in lowered):
+                raise ValueError("renderer does not support these workgroup axes")
     else:
         sink = lower_kernel(body, renderer)
     nodes = linearize(sink)
@@ -78,8 +80,6 @@ def render_kernel(body: Node, renderer: Renderer) -> Node:
     if threads := iteration_size(nodes):
         info = ProgramInfo(params, outs, threads=threads)
     else:
-        if not renderer.supports_special:
-            raise ValueError("renderer does not support explicit workgroup axes")
         grid, block = [1, 1, 1], [1, 1, 1]
         for node in nodes:
             if node.op is Op.SPECIAL:
@@ -123,12 +123,12 @@ def lower_kernel(kernel: Node, renderer: Renderer) -> Node:
     if not axes:
         return kernel
     if axes[0].axis_type is AxisType.WEAK:
-        if not renderer.supports_gidx:
+        if AxisType.WEAK not in renderer.supported_special_axes:
             return kernel
         (idx,) = axes
-        indices = {idx: idx.replace(op=Op.GIDX, arg=None)}
+        indices = {idx: idx.replace(op=Op.SPECIAL, arg=(AxisType.WEAK, 0))}
     else:
-        if not renderer.supports_special:
+        if any(axis.axis_type not in renderer.supported_special_axes for axis in axes):
             raise ValueError("renderer does not support explicit workgroup axes")
         indices = {axis: axis.replace(op=Op.SPECIAL) for axis in axes}
     return kernel.replace(src=effects).substitute(indices)

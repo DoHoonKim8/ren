@@ -148,20 +148,34 @@ def test_invalid_explicit_axes(effect):
         render_kernel(_sink(effect), CUDARenderer("sm_120"))
 
 
-def _gidx_program(size):
-    i = Node.range(size, 0, AxisType.WEAK).replace(op=Op.GIDX, arg=None)
+def test_flat_launch():
+    i = Node.range(257, 3, AxisType.WEAK)
+    body = _sink(_out(257).index(i).store(i.cast(dtypes.uint32)).end(i))
+    cuda = render_kernel(body, CUDARenderer("sm_120"))
+    for program in (cuda, render_kernel(body, Device.renderer_for("python"))):
+        (axis,) = (n for n in program.src[0].toposort() if n.op is Op.SPECIAL)
+        assert axis.arg == (AxisType.WEAK, 0) and axis.src == i.src
+        assert program.arg.threads == 257 and not program.arg.global_size and not program.arg.local_size
+    assert "idx = blockIdx.x * blockDim.x + threadIdx.x;" in cuda.src[1].arg and "if (idx >= 257ULL) return;" in cuda.src[1].arg
+    assert render_kernel(body, Device.renderer_for("c")).src[0] is body
+    with pytest.raises(ValueError, match="renderer"):
+        render_kernel(Node(Op.PROGRAM, src=(cuda.src[0],)), Device.renderer_for("c"))
+
+
+def _flat_program(size):
+    i = Node.range(size, 0, AxisType.WEAK).replace(op=Op.SPECIAL)
     sink = _sink(_out(1).index(i).store(i.cast(dtypes.uint32)))
     return Node(Op.PROGRAM, src=(sink,))
 
 
 @pytest.mark.parametrize("size", [0, -1, pytest.param(_out(1, 1).index(Node.const(0, dtypes.index)).load().cast(dtypes.index), id="dynamic")])
-def test_bare_program_requires_positive_constant_gidx(size):
-    with pytest.raises(ValueError, match="GIDX"):
-        render_kernel(_gidx_program(size), CUDARenderer("sm_120"))
+def test_bare_program_requires_positive_constant_extent(size):
+    with pytest.raises(ValueError, match="SPECIAL"):
+        render_kernel(_flat_program(size), CUDARenderer("sm_120"))
 
 
-def test_bare_program_keeps_single_item_gidx_guard():
-    program = render_kernel(_gidx_program(1), CUDARenderer("sm_120"))
+def test_bare_program_keeps_single_item_guard():
+    program = render_kernel(_flat_program(1), CUDARenderer("sm_120"))
     assert program.arg.threads == 1 and not program.arg.global_size and not program.arg.local_size
     source = program.src[1].arg
     assert "unsigned long long idx =" in source and "if (idx >= 1ULL) return;" in source
@@ -169,8 +183,14 @@ def test_bare_program_keeps_single_item_gidx_guard():
 
 def test_bare_program_cannot_bypass_workgroup_validation():
     t = Node.range(32, 0, AxisType.LOCAL).replace(op=Op.SPECIAL)
-    gidx = t.replace(op=Op.GIDX, arg=None)
-    for i in (t + gidx, gidx + t, t.replace(arg=(AxisType.LOCAL, -1)), t + Node.range(2, 0, AxisType.LOCAL).replace(op=Op.SPECIAL)):
+    flat = t.replace(arg=(AxisType.WEAK, 0))
+    for i in (
+        t + flat,
+        flat + t,
+        t.replace(arg=(AxisType.WEAK, 1)),
+        t.replace(arg=(AxisType.LOCAL, -1)),
+        t + Node.range(2, 0, AxisType.LOCAL).replace(op=Op.SPECIAL),
+    ):
         body = _sink(_out(64).index(i).store(i.cast(dtypes.uint32)))
         with pytest.raises(ValueError):
             render_kernel(Node(Op.PROGRAM, src=(body,)), CUDARenderer("sm_120"))

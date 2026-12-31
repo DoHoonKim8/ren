@@ -1,6 +1,6 @@
 from ren.dtype import dtypes
 from ren.engine.pattern import pat, rules
-from ren.ir import Node, Op
+from ren.ir import AxisType, Node, Op
 from ren.renderer.cstyle import CStyleRenderer, cstyle_rules
 
 from .compiler import CCompiler
@@ -32,8 +32,7 @@ def _render_native(call: Node, fn: Node, values: dict[Node, str]) -> str:
 class CRenderer(CStyleRenderer):
     compiler = CCompiler()
     call_lowering = lowering.call_lowering
-    supports_gidx = False
-    supports_special = False
+    supported_special_axes: frozenset[AxisType] = frozenset()
     supported_dtypes = CStyleRenderer.supported_dtypes | {dtypes.uint128}
     _rules = (
         rules([

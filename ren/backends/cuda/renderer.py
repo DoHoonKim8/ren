@@ -15,18 +15,18 @@ _THREAD_IDX_1D = "blockIdx.x * blockDim.x + threadIdx.x"
 
 
 def _coordinate(n: Node, values) -> str:
+    if n.axis_type is AxisType.WEAK:
+        return "idx"
     # Widen CUDA's 32-bit coordinates before multiplying them by the stride.
     base = "blockIdx" if n.axis_type is AxisType.GLOBAL else "threadIdx"
     return f"((unsigned long long){base}.{'xyz'[n.axis_id]})"
 
 
 class CUDARenderer(CStyleRenderer):
-    supports_gidx = True
-    supports_special = True
+    supported_special_axes = frozenset({AxisType.WEAK, AxisType.GLOBAL, AxisType.LOCAL})
     supported_dtypes = CStyleRenderer.supported_dtypes | {dtypes.uint128}
     _rules = (
         rules([
-            (pat(Op.GIDX), lambda values: "idx"),
             (pat.n(Op.SPECIAL), _coordinate),
             # A register is local to the thread, so only buffer reads go through __ldg.
             (pat.ptr(Op.INDEX, (pat(Op.BUFFER).unwrap(Op.AFTER), pat())).load(), lambda ptr, values: values[ptr]),

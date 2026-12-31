@@ -4,7 +4,7 @@ from typing import ClassVar
 
 from ren.dtype import DType, dtypes
 from ren.engine.pattern import pat, rules
-from ren.ir import Op
+from ren.ir import AxisType, Op
 from ren.ir.node import Node
 from ren.ir.call import program_bindings, store_target
 
@@ -146,7 +146,9 @@ class CStyleRenderer:
                     raise NotImplementedError(f"Unsupported scalar operation: {n.op}")
                 expr = render(values=expr_for)
             expr_for[n] = expr
-            if n.op in {Op.INDEX, Op.GIDX} or (n.op is Op.AFTER and (n.src[0] in materialize or n.base.op in {Op.BUFFER, Op.PARAM})):
+            if n.op is Op.INDEX or (n.op is Op.SPECIAL and n.axis_type is AxisType.WEAK):
+                continue
+            if n.op is Op.AFTER and (n.src[0] in materialize or n.base.op in {Op.BUFFER, Op.PARAM}):
                 continue
             if n.dtype is dtypes.void:
                 lines.append(f"{indent}{expr};")

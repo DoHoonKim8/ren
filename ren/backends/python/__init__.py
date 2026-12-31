@@ -12,7 +12,7 @@ from ren.backend import Backend
 from ren.dtype import DType, dtypes, to_np_dtype
 from ren.engine.codegen import linearize
 from ren.engine.pattern import pat, rules
-from ren.ir import Node, Op
+from ren.ir import AxisType, Node, Op
 from ren.backends.python.random import rand
 from ren.ring import RingSpec
 from ren import tables
@@ -31,7 +31,7 @@ _handlers = rules([
     (pat.n(Op.BUFFER), lambda n: ((), lambda k, src: [None] * n.arg.size)),
     (pat.n(Op.RANGE), lambda n: (n.src, lambda k, src: int(src[0]))),
     (pat.n(Op.END), lambda n: ((), lambda k, src: None)),
-    (pat.n(Op.GIDX), lambda n: (n.src, lambda k, src: np.arange(int(src[0]), dtype=to_np_dtype(dtypes.index)))),
+    (pat.n(Op.SPECIAL, arg=(AxisType.WEAK, 0)), lambda n: (n.src, lambda k, src: np.arange(int(src[0]), dtype=to_np_dtype(dtypes.index)))),
     (pat.n(Op.CAST, pat(Op.CONST)), lambda n: ((), lambda k, src, value=np.asarray(n.const_val, dtype=to_np_dtype(n.dtype)): value)),
     (pat.n(Op.CAST), lambda n: (n.src, lambda k, src: src[0])),
     (pat.n(Op.CONST_ARRAY), lambda n: ((), lambda k, src, value=np.asarray(n.arg, dtype=to_np_dtype(n.dtype)): value)),
@@ -152,8 +152,7 @@ class PythonProgram:
 class PythonRenderer:
     call_lowering = None
     compiler = None
-    supports_gidx = True
-    supports_special = False
+    supported_special_axes = frozenset({AxisType.WEAK})
     supported_dtypes = frozenset({dtypes.bool, dtypes.index, dtypes.uint32, dtypes.uint64})
 
     def render(self, nodes: tuple[Node, ...]) -> None:

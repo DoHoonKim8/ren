@@ -7,6 +7,7 @@ from ren.buffer import Buffer
 from ren.dtype import DType
 from ren.engine.pattern import RuleSet
 from ren.ir.node import Node
+from ren.ir.op import AxisType
 
 
 class Compiler(Protocol):
@@ -17,8 +18,7 @@ class Compiler(Protocol):
 
 class Renderer(Hashable, Protocol):
     supported_dtypes: frozenset[DType]
-    supports_gidx: bool
-    supports_special: bool
+    supported_special_axes: frozenset[AxisType]
 
     @property
     def call_lowering(self) -> RuleSet | None: ...
