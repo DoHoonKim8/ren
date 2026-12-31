@@ -52,8 +52,10 @@ def _lower_ntt(kernel: Node, out: Node, node: Node) -> Node:
     j = Node.range(n, 1)
     init = dst.index(base + j).store(src.index(base + j).load() % p).end(j)
 
-    stage = Node.range(n.bit_length() - 1, 2)
-    m, t = Node.const(1, dtypes.index) << stage, Node.const(n // 2, dtypes.index) >> stage
+    log_n = n.bit_length() - 1
+    stage = Node.range(log_n, 2)
+    one = Node.const(1, dtypes.index)
+    m, t = one << stage, one << (log_n - stage - 1)
     if inverse:
         m, t = t, m
     i, k = Node.range(m, 3), Node.range(t, 4)
