@@ -123,6 +123,8 @@ just fix                           # Apply lint fixes and format code
 
 Run `just` to list all commands. `just test-all` includes slow tests. When CUDA is selected, `just test` also runs the native CUDA tests and requires `nvcc` on PATH.
 
+CUDA NTT and INTT expect canonical Montgomery residues in `[0, p)` for each modulus `p`. When importing raw data with `Poly.frombytes`, the caller must supply values in that range.
+
 For N = 65536, `CUDA_NTT=generated`, `CUDA_NTT=handwritten` and `CUDA_NTT=merge` select the CUDA implementation at compile time. The default keeps the existing handwritten dispatch. Other sizes use merge.
 Run `DEV=cuda uv run python -m tests.cuda.bench_radix8 --output samples.csv` to compare all three. The benchmark checks each result against C and times batches of both launches on the GPU using the same input and device buffers.
 

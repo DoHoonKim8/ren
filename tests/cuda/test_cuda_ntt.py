@@ -150,12 +150,14 @@ def test_ntt_matches_merge_and_roundtrip(cuda_device: CUDABackend, n, moduli, dt
 @pytest.mark.requires_cuda
 @pytest.mark.parametrize("inverse", [False, True])
 @pytest.mark.parametrize("dtype,bits", [(dtypes.uint32, [29]), (dtypes.uint32, [30, 31]), (dtypes.uint64, [62]), (dtypes.uint64, [60, 63])])
-def test_ntt_noncanonical_words_match_c(cuda_device: CUDABackend, dtype, bits, inverse):
+def test_ntt_canonical_inputs_match_c(cuda_device: CUDABackend, dtype, bits, inverse):
     ring = _ring(65536, bits, dtype=dtype)
     word = np.uint32 if dtype is dtypes.uint32 else np.uint64
-    values = np.frombuffer(np.random.default_rng(2027).bytes(ring.nbytes), dtype=word).copy().reshape(len(bits), ring.n)
+    rng = np.random.default_rng(2027)
+    values = np.empty((len(bits), ring.n), dtype=word)
     for row, p in zip(values, ring.moduli, strict=True):
-        row[:7] = [0, 1, p - 1, p, p + 1, 2 * p, np.iinfo(word).max]
+        row[:] = rng.integers(0, p, ring.n, dtype=word)
+        row[:6] = [0, 1, p // 2, p // 2 + 1, p - 2, p - 1]
     data = values.tobytes()
 
     def transform(device):

@@ -7,15 +7,8 @@
 
 #include "common.cuh"
 
-// At N=65536 the first launch accepts any word as a Montgomery residue.
-// Subsequent launches, and merge kernels for other sizes, expect x < q.
-template <typename T> __device__ __forceinline__ T ren_ntt_input(T x, T q) {
-  return x < q ? x : x % q;
-}
-
-// Ordinary butterflies require a,b,w < q < R/2. Lazy butterflies require
-// w < q < R/4 and keep a,b below 4q (NTT) or 2q (INTT). Each launch writes
-// canonical representatives even when its butterflies use lazy reduction.
+// Lazy changes only phase-internal representatives; phase input/output and
+// twiddles stay canonical. With q<R/4, NTT/INTT live values stay below 4q/2q.
 template <typename T, bool Lazy>
 __device__ __forceinline__ void ren_ntt_butterfly(T &a, T &b, T w, T q,
                                                   T pinv) {
@@ -68,8 +61,7 @@ __device__ __forceinline__ void ren_intt_butterfly(T &a, T &b, T w, T q,
  *   [__--==>>__--==>>    (blank)     ] each symbol is a different block - 4 blocks / group < block is block_idx
  *    ^ tg 1  ^ tg 2      ^ blank as each thread operates on two elements
  *
- * Twiddles and outputs are canonical Montgomery residues. At N=65536 the
- * first launch also reduces noncanonical inputs before the first butterfly.
+ * Inputs, twiddles, and outputs are all stored in canonical Montgomery form.
  * That means the kernel body is still the usual Cooley-Tukey schedule, but the
  * twiddle multiply is now a same-modulus Montgomery multiply instead of a
  * Barrett multiply.
@@ -138,15 +130,12 @@ ren_ntt_forward_merge(const T *src, T *dst, const T *__restrict__ roots,
   const int shared_addr = thread_idx + thread_grp * blockDim.x;
   const int offset_s = blockDim.x * blockDim.y;
 
+#if DEBUG >= 1
+  assert(src[global_addr] < q && src[global_addr + offset_g] < q);
+#endif
+
   T U = src[global_addr];
   T V = src[global_addr + offset_g];
-  if (logn == 16 && logm == 0) {
-    U = ren_ntt_input(U, q);
-    V = ren_ntt_input(V, q);
-  }
-#if DEBUG >= 1
-  assert(U < q && V < q);
-#endif
   shared[shared_addr] = U;
   shared[shared_addr + offset_s] = V;
 
@@ -280,7 +269,7 @@ ren_ntt_forward_radix8_phase0(const T *src, T *dst, const T *__restrict__ roots,
   T local[8];
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
-    local[j] = ren_ntt_input(src[base + (row_thread + 16 * j) * 512], q);
+    local[j] = src[base + (row_thread + 16 * j) * 512];
 #if DEBUG >= 1
     assert(local[j] < q);
 #endif
@@ -476,15 +465,12 @@ ren_ntt_inverse_merge(const T *src, T *dst, const T *__restrict__ roots_inv,
   const int shared_addr = thread_idx + thread_grp * blockDim.x;
   const int offset_s = blockDim.x * blockDim.y;
 
+#if DEBUG >= 1
+  assert(src[global_addr] < q && src[global_addr + offset_g] < q);
+#endif
+
   T U = src[global_addr];
   T V = src[global_addr + offset_g];
-  if (logn == 16 && logm_final + outer_iteration_count == logn) {
-    U = ren_ntt_input(U, q);
-    V = ren_ntt_input(V, q);
-  }
-#if DEBUG >= 1
-  assert(U < q && V < q);
-#endif
   shared[shared_addr] = U;
   shared[shared_addr + offset_s] = V;
 
@@ -587,9 +573,11 @@ ren_ntt_inverse_radix8_phase0(const T *src, T *dst, const T *__restrict__ roots,
   ren_ntt_load4(src + base + tid * 8, local[0], local[1], local[2], local[3]);
   ren_ntt_load4(src + base + tid * 8 + 4, local[4], local[5], local[6],
                 local[7]);
+#if DEBUG >= 1
 #pragma unroll
   for (int j = 0; j < 8; ++j)
-    local[j] = ren_ntt_input(local[j], q);
+    assert(local[j] < q);
+#endif
   ren_intt_radix8<T, Lazy>(local, roots, 8192 + (tile << 6) + tid, q, pinv);
 #pragma unroll
   for (int j = 0; j < 8; ++j)

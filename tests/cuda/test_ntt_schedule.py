@@ -166,6 +166,8 @@ def test_ntt_schedule_lazy_prime_boundary(arch, n, dtype, prime_sizes, arithmeti
         # Only lazy butterflies form the bound 2p.
         (p,) = (n for n in nodes if n.op is Op.LOAD and n.src[0].src[0].op is Op.PARAM and n.src[0].src[0].arg.slot == 3 - i)
         assert (p + p in nodes) == (max(prime_sizes) <= dtype.itemsize * 8 - 2)
+        # Inputs are canonical. Only address arithmetic needs a remainder.
+        assert not any(n.op is Op.MOD and n.src[1] is p for n in nodes)
 
 
 def test_unknown_ntt_mode_is_rejected():

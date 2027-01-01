@@ -95,7 +95,7 @@ def _radix8_groups(phase: NTTLaunchConfig, lane: Node, row: Node | int) -> list[
 
 
 def _radix8_phase(ring: RingSpec, phase: NTTLaunchConfig, src: Node, out: Node, tables: tuple[Node, ...], *, inverse: bool, lazy: bool) -> Node:
-    """Build one 128-row or 512-column transform. The second launch updates out in place."""
+    """Each launch reads and writes canonical Montgomery residues in [0, p). The second runs in place."""
     scale = inverse and phase.logm == 0
     inputs = (out,) if src is out else (src, out)
     params = tuple(Node.param(i, arg) for i, arg in enumerate(inputs))
@@ -116,7 +116,6 @@ def _radix8_phase(ring: RingSpec, phase: NTTLaunchConfig, src: Node, out: Node, 
     c = t % columns
     base = origin + block * (columns if dim == 0 else span) + c
     groups = _radix8_groups(phase, t // columns, block if dim else 0)
-    first_launch = stride == 1 if inverse else phase.logm == 0
     if inverse:
         groups.reverse()
     butterfly = inverse_butterfly if inverse else forward_butterfly
@@ -124,13 +123,7 @@ def _radix8_phase(ring: RingSpec, phase: NTTLaunchConfig, src: Node, out: Node, 
     for group, (start, step, first, count) in enumerate(groups):
         indices = [start + step * j for j in range(8)]
         slots = [ready.index(i * columns + c) for i in indices]
-        if group:
-            local = [slot.load() for slot in slots]
-        else:
-            local = [src.index(base + i * stride).load() for i in indices]
-            if first_launch:
-                # External buffers may contain any word. Later launches read canonical residues.
-                local = [(v < p).where(v, v % p) for v in local]
+        local = [slot.load() for slot in slots] if group else [src.index(base + i * stride).load() for i in indices]
         for s in reversed(range(count)) if inverse else range(count):
             d = 1 << (count - 1 - s)
             for g in range(4 // d):
