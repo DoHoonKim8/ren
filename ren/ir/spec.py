@@ -2,6 +2,8 @@
 
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
+from functools import cache
+from math import prod
 
 from ren.dtype import dtypes
 from ren.engine.pattern import RuleSet, pat, rules
@@ -167,24 +169,155 @@ def _iterations(loops: Sequence[Node], env: dict[Node, int]) -> Iterator[dict[No
         yield from _iterations(loops[1:], env)
 
 
-def _validate_shared(axes: tuple[Node, ...], accesses: list[Node], barriers: list[Node]) -> None:
-    """Check the exchange structure. Lowering owns addresses and ordering across lanes."""
-    if not any(a.axis_type is AxisType.LOCAL for a in axes):
-        raise ValueError("shared memory requires a LOCAL axis")
-    stores = {n for n in accesses if n.op is Op.STORE}
+type _Layout = tuple[tuple[int, ...], tuple[int, ...]]
+
+
+class _Workgroup:
+    """Prove addresses as a grid stride per GLOBAL axis and an offset per LOCAL lane."""
+
+    def __init__(self, axes: tuple[Node, ...]):
+        self.grid = {a: unwrap(a.src[0].const_val) for a in axes if a.axis_type is AxisType.GLOBAL}
+        local = {a: unwrap(a.src[0].const_val) for a in axes if a.axis_type is AxisType.LOCAL}
+        self.width = prod(local.values())
+        if self.width > 1024:
+            raise ValueError("a workgroup supports at most 1024 lanes")
+        self.zeros = (0,) * len(self.grid)
+        self.layouts: dict[Node, _Layout] = {}
+        for axis in self.grid:
+            self.layouts[axis] = tuple(int(a is axis) for a in self.grid), (0,) * self.width
+        step = 1
+        for axis, size in local.items():
+            self.layouts[axis] = self.zeros, tuple(i // step % size for i in range(self.width))
+            step *= size
+
+    def _maximum(self, strides: tuple[int, ...], offsets: tuple[int, ...]) -> int:
+        return max(offsets) + sum(s * (size - 1) for s, size in zip(strides, self.grid.values(), strict=True))
+
+    def layout(self, n: Node) -> _Layout:
+        if n in self.layouts:
+            return self.layouts[n]
+        if n.op is Op.SHL:
+            shift = _evaluate(n.src[1], {})
+            if not 0 <= shift < 63:
+                raise ValueError("invalid shift in workgroup address")
+            return self.layout(n.src[0] * (1 << shift))
+        if n.op not in (Op.ADD, Op.MUL, Op.IDIV, Op.MOD):
+            # Includes casts and constants. Reject expressions with unmodelled lane or grid dependencies.
+            return self.zeros, (_evaluate(n, {}),) * self.width
+        (sx, x), (sy, y) = map(self.layout, n.src)
+        if n.op is Op.ADD:
+            strides = tuple(a + b for a, b in zip(sx, sy, strict=True))
+        elif not any(sx) and not any(sy):
+            strides = self.zeros
+        elif n.op is Op.MUL and not any(sy) and min(y) == max(y):
+            strides = tuple(a * y[0] for a in sx)
+        elif n.op is Op.MUL and not any(sx) and min(x) == max(x):
+            strides = tuple(b * x[0] for b in sy)
+        else:
+            raise ValueError("workgroup addresses must be affine in grid coordinates")
+        if n.op in (Op.IDIV, Op.MOD) and 0 in y:
+            raise ValueError("division by zero in workgroup address")
+        offsets = tuple(map(python_alu[n.op], x, y))
+        if self._maximum(strides, offsets) >= 1 << 63:
+            raise ValueError("workgroup index overflow")
+        self.layouts[n] = strides, offsets
+        return strides, offsets
+
+    def address(self, access: Node) -> _Layout:
+        buf, idx = access.src[0].src
+        strides, offsets = self.layout(idx)
+        if self._maximum(strides, offsets) >= buf.base.arg.size:
+            raise ValueError("workgroup access out of bounds")
+        if buf.base.op is Op.BUFFER and any(strides):
+            raise ValueError("shared offsets must be independent of the block")
+        return strides, offsets
+
+
+def _validate_shared(group: _Workgroup, shared: list[Node], barriers: list[Node]) -> None:
+    writes = {n for n in shared if n.op is Op.STORE}
     deps = [s for barrier in barriers for s in barrier.src]
-    if not stores or set(deps) != stores or len(deps) != len(stores):
+    if not writes or set(deps) != writes or len(deps) != len(writes):
         raise ValueError("each shared store must feed exactly one barrier")
-    for access in accesses:
-        buf = access.src[0].src[0]
-        if buf.op is Op.AFTER:
-            if not any(store_target(s) is buf.base for s in buf.src[1].src):
-                raise ValueError("shared access requires a barrier on the same buffer")
-        elif access.op is Op.LOAD:
+
+    # A barrier publishes one round. Later rounds reuse exactly the same locations.
+    writers: list[dict[tuple[Node, int], tuple[int, Node]]] = []
+    for r, barrier in enumerate(barriers):
+        current = {}
+        for store in barrier.src:
+            buf = store.src[0].src[0]
+            expected = buf.base.after(barriers[r - 1]) if r else buf.base
+            if buf is not expected:
+                raise ValueError("shared stores must follow the previous barrier")
+            _, offsets = group.address(store)
+            for lane, offset in enumerate(offsets):
+                key = (buf.base, offset)
+                if key in current:
+                    raise ValueError("shared stores must be disjoint")
+                current[key] = lane, store
+        if r and current.keys() != writers[-1].keys():
+            raise ValueError("shared reuse must preserve the initialized locations")
+        writers.append(current)
+
+    @cache
+    def dependencies(store: Node):
+        return store.toposort()
+
+    for read in shared:
+        if read.op is not Op.LOAD:
+            continue
+        buf = read.src[0].src[0]
+        if buf.op is not Op.AFTER:
             raise ValueError("shared reads require a barrier")
+        r = barriers.index(buf.src[1])
+        _, offsets = group.address(read)
+        for lane, offset in enumerate(offsets):
+            key = (buf.base, offset)
+            if key not in writers[r]:
+                raise ValueError("shared reads must address a published location")
+            if r + 1 < len(writers):
+                owner, store = writers[r + 1][key]
+                if lane != owner or read not in dependencies(store):
+                    raise ValueError("a reused location must be read by its next writer before overwrite")
 
 
-def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...], mutable: set[Node]) -> None:
+def _validate_global(group: _Workgroup, nodes: Sequence[Node], barriers: list[Node], reads: set[Node]) -> None:
+    if reads:
+        # A common barrier must depend on every old value and precede every global write.
+        stores = [s for s in nodes[-1].stores if store_target(s).op is Op.PARAM]
+        before = [b for b in barriers if reads.issubset(b.toposort())]
+        if not any(all(b in s.toposort() for s in stores) for b in before):
+            raise ValueError("in-place output reads and writes must be separated by a common barrier")
+
+    # Each grid coordinate occupies its own mixed-radix digit. Local offsets must leave these digits clear.
+    layouts = {}
+    owned: defaultdict[Node, set[int]] = defaultdict(set)
+    loaded: defaultdict[Node, set[int]] = defaultdict(set)
+    for access in nodes:
+        if access.op not in (Op.STORE, Op.LOAD) or (buf := access.src[0].src[0]).op is not Op.PARAM:
+            continue
+        strides, offsets = group.address(access)
+        if access.op is Op.LOAD and access not in reads:
+            continue
+        if layouts.setdefault(buf, strides) != strides:
+            raise ValueError("output accesses require consistent block strides")
+        if access.op is Op.LOAD:
+            loaded[buf].update(offsets)
+            continue
+        prev = 1
+        for stride, extent in sorted(zip(strides, group.grid.values(), strict=True)):
+            if extent == 1:
+                continue
+            if not stride or stride % prev or any(offset // stride % extent for offset in offsets):
+                raise ValueError("output addresses must be disjoint across blocks")
+            prev = stride * extent
+        if len(set(offsets)) != group.width or not owned[buf].isdisjoint(offsets):
+            raise ValueError("output stores overlap within the block")
+        owned[buf].update(offsets)
+    if any(owned[buf] != offsets for buf, offsets in loaded.items()):
+        raise ValueError("in-place reads must match the locations owned by the writing block")
+
+
+def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...], mutable: set[Node], reads: set[Node]) -> None:
     """Check loops, registers, shared exchanges and output structure."""
     ranges, ends = range_scopes(nodes)
     if ranges[nodes[-1]]:
@@ -246,18 +379,30 @@ def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...], mutable: 
                 seen |= own[node]
                 accesses[buf].append(node)
         reached[node] = seen
-    if shared or barriers:
-        _validate_shared(axes, shared, barriers)
     for group in accesses.values():
         for store in (node for node in group if node.op is Op.STORE):
             if any(other is not store and not (reached[other] & own[store] or reached[store] & own[other]) for other in group):
                 raise ValueError("register accesses around a STORE must be ordered by dependencies")
 
-    # Explicit workgroup layouts are chosen and checked by the backend lowering.
-    if axes and axes[0].axis_type is not AxisType.WEAK:
-        return
-    axis = axes[0] if axes else None
-    extent = unwrap(axis.src[0].const_val) if axis is not None else 1
+    explicit = bool(axes and axes[0].axis_type is not AxisType.WEAK)
+    if shared or barriers or explicit:
+        if reads and loops:
+            raise ValueError("in-place workgroups do not support serial loops")
+        workgroup = _Workgroup(axes)
+        if shared or barriers:
+            if not any(a.axis_type is AxisType.LOCAL for a in axes):
+                raise ValueError("shared memory requires a LOCAL axis")
+            _validate_shared(workgroup, shared, barriers)
+        if not loops:
+            _validate_global(workgroup, nodes, barriers, reads)
+            return
+
+    # Serial loops may write separate planes of the dense work-item index.
+    axis, extent = None, 1
+    for a in sorted(axes, key=lambda a: (a.axis_type, -a.axis_id)):
+        size = unwrap(a.src[0].const_val)
+        axis = a if axis is None else axis * size + a
+        extent *= size
     planes: defaultdict[Node, list[int]] = defaultdict(list)
     checked: set[Node] = set()
     for store in nodes[-1].stores:
@@ -271,7 +416,7 @@ def _validate_structure(nodes: Sequence[Node], axes: tuple[Node, ...], mutable: 
             written = values(offset, store) if base is axis else None
         except ValueError:
             written = None
-        if ranges[store].difference(axes) or planes[buf]:
+        if explicit or ranges[store].difference(axes) or planes[buf]:
             checked.add(buf)
         planes[buf].extend(written if written is not None else [-1])
     for buf in checked:
@@ -333,18 +478,15 @@ def validate_kernel(nodes: Sequence[Node], *, lowered: bool = False) -> None:
     mutable = {n.base for n in nodes if n.op is Op.AFTER and n.base.op is Op.PARAM}
     if any(p.arg.slot not in outputs for p in mutable):
         raise ValueError("AFTER requires an output parameter")
+    reads = {n for n in nodes if n.op is Op.LOAD and (buf := n.src[0].src[0]).op is Op.PARAM and buf.arg.slot in outputs}
+    if reads and (kernel.arg.device.partition(":")[0] != "cuda" or Op.BARRIER not in ops):
+        raise ValueError("generated kernel cannot read its output slots")
     if mutable or Op.BUFFER in ops or Op.BARRIER in ops or inner_axes or (axes and not weak) or len(outputs) != len(kernel.stores):
-        _validate_structure(nodes, axes, mutable)
+        _validate_structure(nodes, axes, mutable, reads)
     elif set(kernel.stores) != set(effects):
         raise ValueError("kernel must contain only top-level STOREs")
-    # An in-place CUDA workgroup can load its own output before exchanging values.
-    in_place = kernel.arg.device.partition(":")[0] == "cuda" and Op.BARRIER in ops and any(a.axis_type is AxisType.LOCAL for a in axes)
     definitions = {s for n in nodes if n.op is Op.AFTER for s in n.src[1:]}
     for node in nodes:
-        if node.op is Op.LOAD:
-            buffer = node.src[0].src[0]
-            if buffer.op is Op.PARAM and buffer.arg.slot in outputs and not in_place:
-                raise ValueError("generated kernel cannot read its output slots")
         if node.op is Op.MOD_REDUCE:
             (value,) = node.src
             if value.base.op in GroupOp.ReducedInputs and (value.op is Op.AFTER or value in definitions):

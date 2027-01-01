@@ -84,6 +84,13 @@ def test_explicit_axes_preserve_serial_planes_and_multiple_outputs():
     assert "blockIdx.x" in source and "threadIdx.x" in source
 
 
+def test_explicit_plane_with_constant_expression():
+    t = Node.range(32, 0, AxisType.LOCAL)
+    for offset in (Node.const(1, dtypes.index) << 5, Node.const(32, dtypes.uint32).cast(dtypes.index)):
+        body = _sink(_out(64).index(t + offset).store(t.cast(dtypes.uint32)).end(t))
+        assert render_kernel(body, CUDARenderer("sm_120")).arg.local_size == (32, 1, 1)
+
+
 @pytest.mark.requires_cuda
 def test_serial_plane_values(cuda_device):
     first, second = (Buffer(cuda_device.device, size * 4) for size in (192, 64))
@@ -128,6 +135,17 @@ def _invalid_axes():
     write = out.index(i).store(value)
     yield "duplicate_end", write.end(t).end(t).end(b)
     yield "missing_end", write.end(b)
+    yield "colliding_blocks", out.index(t).store(value).end(t).end(b)
+    yield "small_output", _out(63).index(i).store(value).end(t).end(b)
+    yield "small_input", out.index(i).store(_out(63, 1).index((b << 5) + t).load()).end(t).end(b)
+    yield "overflow_shift", out.index((b << 63) + t).store(value).end(t).end(b)
+    yield "overlapping_planes", Node.sink(write, out.index(i).store(value + 1)).end(t).end(b)
+    yield "overlapping_blocks", out.index(b * 16 + t).store(value).end(t).end(b)
+    yield "overflow", out.index(i + (1 << 62) * b * 4).store(value).end(t).end(b)
+    y = Node.range(2, 1, AxisType.GLOBAL)
+    yield "aliased_grid", _out(128).index((b + y) * 32 + t).store(value).end(t).end(y).end(b)
+    wide = Node.range(1025, 0, AxisType.LOCAL)
+    yield "too_many_lanes", _out(1025).index(wide).store(wide.cast(dtypes.uint32)).end(wide)
     for name, axis in (
         ("duplicate_dimension", Node.range(2, 0, AxisType.LOCAL)),
         ("weak", Node.range(2, 1, AxisType.WEAK)),

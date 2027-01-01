@@ -127,9 +127,18 @@ def _invalid_exchanges():
     conflict = Node.shared(0, 64, dtypes.uint32, "cuda:0")
     yield "duplicate_slot", read(tile.after(Node.barrier(write, conflict.index(t).store(value))))
     yield "wrong_buffer", read(other.after(Node.barrier(write)))
+    yield "overlapping_writes", read(tile.after(Node.barrier(write, tile.index(t).store(value + 1))))
     yield "omitted_store", Node.sink(tile.index(t + 64).store(value), out.index(t).store(ready.index(peer).load())).end(t)
     yield "unpublished_update", Node.sink(ready.index(t + 64).store(value), out.index(t).store(ready.index(peer).load())).end(t)
+    yield "write_out_of_range", read(tile.after(Node.barrier(tile.index(t + 128).store(value))))
+    yield "read_out_of_range", read(ready, peer + 128)
+    yield "uninitialized", read(ready, peer + 64)
+    yield "bad_modulus", read(ready, (t + 32) % 128)
+    yield "misaligned", read(ready, t + 1)
+    yield "colliding_writes", read(tile.after(Node.barrier(tile.index(t % 32).store(value))))
     yield "unrelated_dep", read(tile.after(Node.barrier(write, _param(1, 64).index(t).store(value))))
+    second = tile.after(Node.barrier(tile.index(t + 64).store(value)))
+    yield "two_barriers", out.index(t).store(ready.index(peer).load() + second.index(peer + 64).load()).end(t)
     yield "in_place_without_exchange", out.index(t).store(out.index(t).load() + 1).end(t)
     for name, j in (("loop", Node.range(2, 0)), ("varying_loop", Node.range(t + 1, 0))):
         inside = tile.index(t).store(value + j.cast(dtypes.uint32))
@@ -161,3 +170,50 @@ def test_shared_requires_workgroup_support(device):
     for graph in (body, Node(Op.PROGRAM, src=(lowered,))):
         with pytest.raises(ValueError, match="workgroup"):
             render_kernel(graph, Device.renderer_for(device))
+
+
+def _invalid_workgroups():
+    t, b = Node.range(4, 0, AxisType.LOCAL), Node.range(2, 0, AxisType.GLOBAL)
+    i, peer = b * 4 + t, (t + 1) % 4
+    out = _param(0, 8)
+    tile = Node.shared(0, 4, dtypes.uint32, "cuda:0")
+
+    def exchange(value):
+        return tile.after(Node.barrier(tile.index(t).store(value)))
+
+    def write(value):
+        return out.index(i).store(value).end(t).end(b)
+
+    ready = exchange(t.cast(dtypes.uint32))
+    read = ready.index(peer).load()
+    yield "unrelated_barrier", write(read + out.index(i).load())
+    yield "cross_block_read", write(exchange(out.index((1 - b) * 4 + t).load()).index(peer).load())
+    yield "different_block_stride", write(exchange(out.index(b * 2 + t).load()).index(peer).load())
+    yield "missing_block_stride", write(exchange(out.index(t).load()).index(peer).load())
+    yield "partial_footprint", write(exchange(out.index(b * 4 + t % 2).load()).index(peer).load())
+    early = out.index(i).store(t.cast(dtypes.uint32))
+    late = _param(1, 8).index(i).store(exchange(out.index(i).load()).index(peer).load())
+    yield "early_output", Node.sink(early, late).end(t).end(b)
+    yield "unsafe_reuse", write(tile.after(Node.barrier(ready.index(t).store(read))).index(t).load())
+    yield "unordered_reuse", write(read + tile.after(Node.barrier(ready.index(peer).store(t.cast(dtypes.uint32)))).index(t).load())
+    reused = tile.after(Node.barrier(ready.index(peer).store(read)))
+    yield "stale_read", write(ready.index(t).load() + reused.index(t).load())
+
+
+@pytest.mark.parametrize("effect", [pytest.param(effect, id=name) for name, effect in _invalid_workgroups()])
+def test_reject_workgroup_races(effect):
+    with pytest.raises(ValueError):
+        render_kernel(_sink(effect), CUDARenderer("sm_120"))
+
+
+def test_ordered_in_place_exchange_and_reuse():
+    b, t = Node.range(2, 0, AxisType.GLOBAL), Node.range(4, 0, AxisType.LOCAL)
+    out = _param(0, 8)
+    i, peer = b * 4 + t, (t + 1) % 4
+    tile = Node.shared(0, 4, dtypes.uint32, "cuda:0")
+    ready = tile.after(Node.barrier(tile.index(t).store(out.index(i).load())))
+    next_tile = tile.after(Node.barrier(ready.index(peer).store(ready.index(peer).load() + 1)))
+    body = _sink(out.index(i).store(next_tile.index(t).load()).end(t).end(b))
+    program = render_kernel(body, CUDARenderer("sm_120"))
+    assert program.src[1].arg.count("__syncthreads()") == 2
+    assert render_kernel(Node(Op.PROGRAM, src=(program.src[0],)), CUDARenderer("sm_120")) is program
