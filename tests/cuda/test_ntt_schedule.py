@@ -1,8 +1,9 @@
 import pytest
 
 from ren.backends.cuda.lowering import call_lowering
-from ren.backends.cuda.ntt import NTTLaunchConfig, _build_merge_ntt_schedule, _build_radix8_ntt_schedule
+from ren.backends.cuda.ntt import NTTLaunchConfig, _build_merge_ntt_schedule, _build_radix8_ntt_schedule, _radix8_groups
 from ren.backends.cuda.renderer import CUDARenderer
+from ren.context import Context
 from ren.dtype import dtypes
 from ren.engine.codegen import render_kernel
 from ren.ir import Op
@@ -67,26 +68,32 @@ def test_merge_schedule_at_65536(dtype, inverse):
 
 
 @pytest.mark.parametrize("arch", ["sm_89", "sm_120"])
+@pytest.mark.parametrize("mode", ["default", "generated", "handwritten", "merge"])
 @pytest.mark.parametrize("inverse", [False, True])
 @pytest.mark.parametrize("dtype", [dtypes.uint32, dtypes.uint64])
-def test_ntt_calls_bind_each_phase(arch, inverse, dtype):
+def test_ntt_calls_bind_each_phase(arch, mode, inverse, dtype):
     ring = _ring(65536, [31] * 5, dtype=dtype)
     rules = call_lowering(arch)
-    build = _build_radix8_ntt_schedule if arch == "sm_120" else _build_merge_ntt_schedule
+    use_radix8 = mode in ("handwritten", "generated") or (mode == "default" and arch == "sm_120")
+    build = _build_radix8_ntt_schedule if use_radix8 else _build_merge_ntt_schedule
     phases = build(ring, inverse=inverse)
     assert len(phases) > 1
     rt = tables.ring(ring)
     for device in ("cuda:0", "cuda:1"):
-        calls, rebound = (_ntt_calls(rules, ring, inverse, device=device, out_slot=slot) for slot in (1, 2))
+        with Context(CUDA_NTT=mode):
+            calls, rebound = (_ntt_calls(rules, ring, inverse, device=device, out_slot=slot) for slot in (1, 2))
         args = (rt.ntt_psis_inv, rt.primes, rt.mont_p_inv, rt.n_inv) if inverse else (rt.ntt_psis, rt.primes, rt.mont_p_inv)
         for i, (call, other_call, phase) in enumerate(zip(calls, rebound, phases, strict=True)):
             assert call.body is other_call.body
             program = render_kernel(call.body, CUDARenderer(arch))
             assert_matches_signature(program.call(*call.inputs))
             info = program.arg
-            assert program.src[0].arg.name == phase.kernel_name
+            name = phase.kernel_name
+            if use_radix8 and mode != "generated":
+                name += f"<{dtype.name},{str(dtype is dtypes.uint64).lower()}>"
+            assert program.src[0].arg.name == name
             assert info.threads == 0 and info.global_size == (*phase.grid_xy, 5)
-            if build is _build_radix8_ntt_schedule:
+            if mode == "generated":
                 assert call.body.op is Op.SINK and info.outs == (1 - i,)
                 assert info.local_size == (*phase.block, 1) and info.shared_mem == 0
                 assert call.inputs[2 - i :] == (args if i else args[:3])
@@ -140,15 +147,55 @@ def test_ntt_schedule_lazy_prime_boundary(arch, n, dtype, prime_sizes, arithmeti
     """A single wide prime disables lazy arithmetic without changing the radix schedule."""
     ring = _ring(n, prime_sizes, dtype=dtype)
     monkeypatch.setattr(tables, "ring", lambda _: stand_in_ring_tables(dtype))
-    calls = _ntt_calls(call_lowering(arch), ring, inverse)
+    with Context(CUDA_NTT="default"):
+        calls = _ntt_calls(call_lowering(arch), ring, inverse)
     direction = "inverse" if inverse else "forward"
+    names = [call.body.src[0].arg.name for call in calls]
     if arithmetic == "merge":
-        names = [call.body.src[0].arg.name for call in calls]
         assert names == [f"ren_ntt_{direction}_merge<{dtype.name}>"] * 2
     else:
-        for i, call in enumerate(calls):
-            assert call.body.arg.name == f"ren_ntt_{direction}_radix8_phase{i}"
-            nodes = call.body.toposort()
-            # Only lazy butterflies form the bound 2p.
-            (p,) = (n for n in nodes if n.op is Op.LOAD and n.src[0].src[0].op is Op.PARAM and n.src[0].src[0].arg.slot == 3 - i)
-            assert (p + p in nodes) == (arithmetic == "true")
+        assert names == [f"ren_ntt_{direction}_radix8_phase{i}<{dtype.name},{arithmetic}>" for i in range(2)]
+    with Context(CUDA_NTT="generated"):
+        generated = _ntt_calls(call_lowering(arch), ring, inverse)
+    if n != 65536:
+        assert [call.body.src[0].arg.name for call in generated] == names
+        return
+    for i, call in enumerate(generated):
+        assert call.body.arg.name == f"ren_ntt_{direction}_radix8_phase{i}"
+        nodes = call.body.toposort()
+        # Only lazy butterflies form the bound 2p.
+        (p,) = (n for n in nodes if n.op is Op.LOAD and n.src[0].src[0].op is Op.PARAM and n.src[0].src[0].arg.slot == 3 - i)
+        assert (p + p in nodes) == (max(prime_sizes) <= dtype.itemsize * 8 - 2)
+
+
+def test_unknown_ntt_mode_is_rejected():
+    with Context(CUDA_NTT="typo"), pytest.raises(ValueError, match="CUDA_NTT"):
+        _ntt_calls(call_lowering("sm_120"), _ring(65536, [31]), False)
+
+
+def test_radix8_groups_cover_radix2_stages():
+    """Check the lane schedule against the global radix-2 pair and twiddle definitions."""
+    ring = _ring(65536, [31])
+    for phase in _build_radix8_ntt_schedule(ring, inverse=False):
+        length = 1 << phase.outer_count
+        stride = ring.n >> (phase.logm + phase.outer_count)
+        for row in {0, (1 << phase.logm) - 1}:
+            seen = [set() for _ in range(phase.outer_count)]
+            for lane in range(length // 8):
+                offset = 0
+                for start, step, first, count in _radix8_groups(phase, Node.const(lane, dtypes.index), row):
+                    assert start.const_val is not None and first.const_val is not None
+                    for s in range(count):
+                        stage = phase.logm + offset + s
+                        distance = ring.n >> (stage + 1)
+                        d = 1 << (count - 1 - s)
+                        assert step * d * stride == distance
+                        for j in range(8):
+                            if j & d:
+                                continue
+                            a = (row * length + start.const_val + step * j) * stride
+                            assert a & distance == 0
+                            assert (first.const_val << s) + j // (2 * d) == (1 << stage) + a // (2 * distance)
+                            seen[offset + s].update((a, a + distance))
+                    offset += count
+            assert all(addresses == {i * stride for i in range(row * length, (row + 1) * length)} for addresses in seen)

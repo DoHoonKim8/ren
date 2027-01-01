@@ -71,6 +71,8 @@ NVTX = ContextVar("NVTX", 0)
 GRAPH = ContextVar("GRAPH", 1)
 # Maximum pointwise outputs per CUDA register tile; 0 disables fusion.
 POINTWISE_TILE = ContextVar("POINTWISE_TILE", 16)
+# Compare N=65536 CUDA transforms with the default dispatch, handwritten radix-8, generated radix-8 or merge.
+CUDA_NTT = ContextVar("CUDA_NTT", "default")
 # Compiler cache: 1 = enabled (default), 0 = disabled.
 CCACHE = ContextVar("CCACHE", 1)
 # Cache directory for compiled CUDA kernels and other artifacts.

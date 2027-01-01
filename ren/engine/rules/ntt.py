@@ -1,4 +1,10 @@
-"""Scalar radix-2 butterflies. Lazy arithmetic requires 4p to fit in one word."""
+"""Scalar radix-2 butterflies with a canonical Montgomery twiddle w < p.
+
+For a word of radix R, p < R/2 and ordinary butterflies map [0, p) to [0, p).
+Lazy butterflies require 4p < R. The forward range is [0, 4p) and the inverse
+range is [0, 2p), for both inputs and outputs. Each product with w is below
+R*p, so its lazy Montgomery reduction is below 2p.
+"""
 
 from ren.engine.rules.modular import mod_add, mod_sub, mont_mul
 from ren.ir import Node

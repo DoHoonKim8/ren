@@ -2,6 +2,7 @@ from functools import partial
 
 from ren import tables
 from ren.backends.lowering import program, specialized, u64
+from ren.context import CUDA_NTT
 from ren.dtype import DType, dtypes
 from ren.engine.pattern import RuleSet, rules
 from ren.ir import Node, Op
@@ -26,22 +27,32 @@ def _lower_ntt(kernel: Node, out: Node, node: Node, *, arch: str) -> Node:
     src = node.src[0]
     rt = tables.ring(ring)
     inverse = node.op is Op.INTT
-    # Preserve the handwritten kernels' selection on RTX PRO 6000 until the generated kernels are benchmarked.
-    use_radix8 = arch == "sm_120" and ring.n == 65536 and (ring.dtype is dtypes.uint32 or len(ring.moduli) >= 5)
     ring_tables = (rt.ntt_psis_inv, rt.primes, rt.mont_p_inv, rt.n_inv) if inverse else (rt.ntt_psis, rt.primes, rt.mont_p_inv)
-    if use_radix8:
-        lazy = all(q < (1 << (8 * ring.dtype.itemsize - 2)) for q in ring.moduli)
+    mode = CUDA_NTT.value
+    if mode not in ("default", "handwritten", "generated", "merge"):
+        raise ValueError(f"unknown CUDA_NTT mode: {mode}")
+    # Only the handwritten kernels have a measured dispatch policy on RTX PRO 6000.
+    measured = arch == "sm_120" and (ring.dtype is dtypes.uint32 or len(ring.moduli) >= 5)
+    radix8 = ring.n == 65536 and (measured if mode == "default" else mode != "merge")
+    suffix = ""
+    if radix8:
         phases = _build_radix8_ntt_schedule(ring, inverse=inverse)
-        return Node.linear(
-            *(_radix8_phase(ring, phase, src if i == 0 else out, out, ring_tables, inverse=inverse, lazy=lazy) for i, phase in enumerate(phases))
-        )
+        lazy = all(4 * q < 1 << (8 * ring.dtype.itemsize) for q in ring.moduli)
+        if mode == "generated":
+            return Node.linear(
+                *(_radix8_phase(ring, phase, src if i == 0 else out, out, ring_tables, inverse=inverse, lazy=lazy) for i, phase in enumerate(phases))
+            )
+        suffix = f"<{ring.dtype.name},{str(lazy).lower()}>"
+    else:
+        phases = _build_merge_ntt_schedule(ring, inverse=inverse)
     n_power = _i32(ring.n.bit_length() - 1)
     source = load_kernel("ntt.cu")
     calls = []
-    for phase in _build_merge_ntt_schedule(ring, inverse=inverse):
+    for phase in phases:
         args = (src, out, *ring_tables, n_power, _i32(phase.logm), _i32(phase.outer_count))
         grid = (*phase.grid_xy, len(ring.moduli))
-        call = program(source, phase.kernel_name, args, outs=(1,), global_size=grid, local_size=phase.block, shared_mem=phase.shared_bytes)
+        name = phase.kernel_name + suffix
+        call = program(source, name, args, outs=(1,), global_size=grid, local_size=phase.block, shared_mem=phase.shared_bytes)
         calls.append(call)
         src = out
     return Node.linear(*calls)

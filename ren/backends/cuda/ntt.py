@@ -79,6 +79,21 @@ def _build_radix8_ntt_schedule(ring: RingSpec, *, inverse: bool) -> tuple[NTTLau
     )
 
 
+def _radix8_groups(phase: NTTLaunchConfig, lane: Node, row: Node | int) -> list[tuple[Node, int, Node, int]]:
+    """Partition the scheduled stages into groups of up to three radix-2 stages per exchange."""
+    groups = []
+    for offset in range(0, phase.outer_count, 3):
+        count = min(3, phase.outer_count - offset)
+        # Each lane owns eight equally spaced values. A short final group packs
+        # several independent butterflies, each with its own starting twiddle.
+        step = 1 << (phase.outer_count - offset - count)
+        group = lane // step
+        start = group * (8 * step) + lane % step
+        first = group * (8 >> count) + (((1 << phase.logm) + row) << offset)
+        groups.append((start, step, first, count))
+    return groups
+
+
 def _radix8_phase(ring: RingSpec, phase: NTTLaunchConfig, src: Node, out: Node, tables: tuple[Node, ...], *, inverse: bool, lazy: bool) -> Node:
     """Build one 128-row or 512-column transform. The second launch updates out in place."""
     scale = inverse and phase.logm == 0
@@ -92,18 +107,16 @@ def _radix8_phase(ring: RingSpec, phase: NTTLaunchConfig, src: Node, out: Node, 
     t = Node.range(phase.block[0], 0, AxisType.LOCAL)
     p, pinv = primes.index(z).load(), pinvs.index(z).load()
     origin = z * ring.n
-    # Each group specifies its first element, spacing, first twiddle and stage count.
-    if phase.logm == 0:
-        block = Node.range(phase.grid_xy[0], 0, AxisType.GLOBAL)
-        columns = 512 // phase.grid_xy[0]
-        r, c = t // columns, t % columns
-        base, stride = origin + block * columns + c, 512
-        groups = [(r, 16, 1, 3), (r // 2 * 16 + r % 2, 2, 8 + r // 2, 3), (8 * r, 1, 64 + 4 * r, 1)]
-    else:
-        block = Node.range(phase.grid_xy[1], 1, AxisType.GLOBAL)
-        columns, c = 1, 0
-        base, stride = origin + block * 512, 1
-        groups = [(t, 64, 128 + block, 3), (t // 8 * 64 + t % 8, 8, 1024 + block * 8 + t // 8, 3), (8 * t, 1, 8192 + block * 64 + t, 3)]
+    # The phase transforms 2**outer_count values in each of 2**logm regions.
+    span = ring.n >> phase.logm
+    stride = span >> phase.outer_count
+    columns = stride // phase.grid_xy[0]
+    dim = 0 if phase.logm == 0 else 1
+    block = Node.range(phase.grid_xy[dim], dim, AxisType.GLOBAL)
+    c = t % columns
+    base = origin + block * (columns if dim == 0 else span) + c
+    groups = _radix8_groups(phase, t // columns, block if dim else 0)
+    first_launch = stride == 1 if inverse else phase.logm == 0
     if inverse:
         groups.reverse()
     butterfly = inverse_butterfly if inverse else forward_butterfly
@@ -111,7 +124,13 @@ def _radix8_phase(ring: RingSpec, phase: NTTLaunchConfig, src: Node, out: Node, 
     for group, (start, step, first, count) in enumerate(groups):
         indices = [start + step * j for j in range(8)]
         slots = [ready.index(i * columns + c) for i in indices]
-        local = [slot.load() for slot in slots] if group else [src.index(base + i * stride).load() for i in indices]
+        if group:
+            local = [slot.load() for slot in slots]
+        else:
+            local = [src.index(base + i * stride).load() for i in indices]
+            if first_launch:
+                # External buffers may contain any word. Later launches read canonical residues.
+                local = [(v < p).where(v, v % p) for v in local]
         for s in reversed(range(count)) if inverse else range(count):
             d = 1 << (count - 1 - s)
             for g in range(4 // d):
@@ -119,7 +138,7 @@ def _radix8_phase(ring: RingSpec, phase: NTTLaunchConfig, src: Node, out: Node, 
                 for j in range(d):
                     a = 2 * d * g + j
                     local[a], local[a + d] = butterfly(local[a], local[a + d], w, p, pinv, lazy=lazy)
-        if group < 2:
+        if group + 1 < len(groups):
             # Reuse only the eight slots this lane just read. The barrier transfers ownership.
             ready = tile.after(Node.barrier(*(slot.store(v) for slot, v in zip(slots, local, strict=True))))
 
