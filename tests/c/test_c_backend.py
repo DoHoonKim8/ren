@@ -108,6 +108,16 @@ def test_native_calls():
     assert dst.buffer.as_buffer().cast("I")[3] == 7
 
 
+def test_inline_literals_preserve_types_and_unary_minus():
+    index = Node.const(-1, dtypes.index)
+    minimum = Node.const(-(1 << 31), dtypes.int32)
+    flag = Node.const(1, dtypes.bool)
+    check = Node.inline("if ({0} != 2ULL || {1} < 1U || sizeof({2}) != sizeof(bool)) return 1").call(-index - index, minimum, flag)
+    sink = Node.sink(check).replace(dtype=dtypes.int32, arg=KernelInfo("c", name="check_literals"))
+    program = to_program(Node(Op.PROGRAM, src=(sink,)), Device.renderer_for("c"))
+    Device["c"].runtime(program)([])
+
+
 def test_shared_table_view_links_on_each_consuming_device():
     ring = _ring(16, [27] * 3)
     primes = tables.ring(ring).primes

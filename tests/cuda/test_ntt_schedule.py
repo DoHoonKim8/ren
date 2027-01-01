@@ -67,6 +67,20 @@ def test_merge_schedule_at_65536(dtype, inverse):
     assert baseline == (expected[::-1] if inverse else expected)
 
 
+@pytest.mark.parametrize("inverse", [False, True])
+def test_generated_ntt_shares_source_across_modulus_counts(inverse):
+    renderer = CUDARenderer("sm_120")
+
+    def phases(k):
+        calls = _ntt_calls(renderer.call_lowering, _ring(65536, [61] * k), inverse)
+        return tuple(render_kernel(call.body, renderer) for call in calls)
+
+    with Context(CUDA_NTT="generated"):
+        for a, b in zip(phases(4), phases(5), strict=True):
+            assert (a.arg.global_size[2], b.arg.global_size[2]) == (4, 5)
+            assert a.src[1].arg == b.src[1].arg
+
+
 @pytest.mark.parametrize("arch", ["sm_89", "sm_120"])
 @pytest.mark.parametrize("mode", ["default", "generated", "handwritten", "merge"])
 @pytest.mark.parametrize("inverse", [False, True])

@@ -12,10 +12,11 @@ from ren.ir.call import program_bindings, store_target
 def _literal(n: Node) -> str:
     value = n.const_val
     assert value is not None
-    if n.dtype is dtypes.bool:
-        return "true" if value else "false"
-    if n.dtype is dtypes.int32:
-        return str(value)
+    # C's true/false can be ints, and -2147483648 can be wider than int.
+    if n.dtype in (dtypes.bool, dtypes.int32):
+        return f"(({n.dtype.name}){value})"
+    if n.dtype is dtypes.index and value < 0:
+        return f"({value}ULL)"  # Keep a surrounding negation from forming a -- token.
     if n.dtype is dtypes.uint128:
         return f"((((unsigned __int128){value >> 64}ULL) << 64) + {value & ((1 << 64) - 1)}ULL)"
     return f"{value}{'U' if n.dtype is dtypes.uint32 else 'ULL'}"
@@ -139,11 +140,11 @@ class CStyleRenderer:
             if n.op is Op.CAST:
                 x = n.src[0]
                 if x.op is Op.CONST:
-                    expr = _literal(n)
-                else:
-                    # Index arithmetic wraps as unsigned. Widen through a signed cast to preserve negative indices.
-                    src = f"((long long){expr_for[x]})" if x.dtype is dtypes.index and n.dtype is dtypes.uint128 else expr_for[x]
-                    expr = f"(({dtype}){src})"
+                    expr_for[n] = _literal(n)
+                    continue
+                # Index arithmetic wraps as unsigned. Widen through a signed cast to preserve negative indices.
+                src = f"((long long){expr_for[x]})" if x.dtype is dtypes.index and n.dtype is dtypes.uint128 else expr_for[x]
+                expr = f"(({dtype}){src})"
             elif n.op is Op.AFTER:
                 expr = expr_for[n.src[0]]
             elif mutable_load:
